@@ -1,0 +1,184 @@
+# The C interface
+
+`include/glyphlight.h` is the whole interface. It works from C11, C++17 and any language that can call C.
+
+## Build and link
+
+`cargo build --release` makes the library in `target/release`. Building needs Rust, a C compiler and libclang.
+
+### Linux (tested)
+
+Shared library, `libglyphlight.so`:
+
+```sh
+g++ -std=c++17 -Iinclude main.cpp -o app -Ltarget/release -lglyphlight -Wl,-rpath,"$PWD/target/release"
+```
+
+Static library, `libglyphlight.a`:
+
+```sh
+g++ -std=c++17 -Iinclude main.cpp -o app target/release/libglyphlight.a \
+    -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+```
+
+The program needs X11 or Wayland and OpenGL 3.3 to open a window. Sound uses ALSA or PulseAudio. These are loaded
+when it runs, so they are not linked.
+
+### macOS (only in CI, shared library)
+
+```sh
+clang++ -std=c++17 -Iinclude main.cpp -o app -Ltarget/release -lglyphlight -Wl,-rpath,"$PWD/target/release"
+```
+
+The static library also needs system frameworks. This command lists them. It was not tried on a Mac.
+
+```sh
+cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs
+```
+
+### Windows (not tested)
+
+The build should make `glyphlight.dll` with `glyphlight.dll.lib`, and the static `glyphlight.lib`. Link the first
+import library and put the DLL next to the program. For the static library, run the command above to list what else
+to link.
+
+## A small program
+
+A lit block on stone ground. Escape closes the window.
+
+```cpp
+#include "glyphlight.h"
+
+static void frame(GlyApp *app, void *, GlyScene *scene) {
+    GlyInput input;
+    gly_input(app, &input);
+    if (input.closing) return;
+    if (input.frame == 0) {
+        GlyBatch *world = gly_batch_new();
+        gly_batch_block(world, {16, 16, -0.5f}, {12, 12, 0.5f}, 0, {0.3f, 0.3f, 0.25f}, GLY_MATERIAL_GROUND);
+        gly_batch_block(world, {18, 16, 0.6f}, {0.6f, 0.6f, 0.6f}, 0.4f, {0.5f, 0.35f, 0.2f}, GLY_MATERIAL_WOOD);
+        const GlyChunk chunk = {{16, 16}, world};
+        gly_load_world(app, &chunk, 1);
+        gly_batch_free(world);
+    }
+    gly_batch_text(gly_layer(app, GLY_LAYER_UI), {20, 20}, GLY_FACE_TITLE, 32, {1, 1, 1}, "Hello");
+    if (gly_key_pressed(app, GLY_KEY_ESCAPE)) gly_quit(app);
+    scene->camera_target = {16, 16, 0};
+    scene->lantern = {16, 16, 1.5f};
+    scene->lantern_radius = 9;
+}
+
+int main() {
+    const GlyConfig config = {"Hello", 1280, 720, false, true};
+    return gly_run(&config, frame, nullptr) ? 0 : 1;
+}
+```
+
+`examples/demo.cpp` shows bodies, a walking character, sound and loose glyphs. `examples/physics.py` calls the
+library from Python without a window. In other languages, declare every argument and return type. Pointers and body
+ids are 64 bits wide.
+
+## Units
+
+- z is up. Lengths are world units.
+- Colours are red, green and blue from 0.
+- Window positions are pixels with y up.
+- Sounds are mono, 44100 samples a second.
+
+## Ownership
+
+- You free what a `_new` function returns, once, with its `_free`. Freeing NULL does nothing.
+- Never free a sound or a physics world twice. This is not checked.
+- `GlyApp *` and the batches of `gly_layer` are borrowed. They are good only inside the callback. Never free a layer.
+- Everything you pass in is copied. You may free or change it right after the call.
+
+## Threads
+
+- Call `gly_run` once in a program. On macOS call it from the main thread.
+- Use a `GlyApp *` only inside the callback, on the thread that runs it.
+- Batches, sounds and physics worlds may be used on any thread, but by one thread at a time.
+- Callbacks must not throw or `longjmp`.
+
+## Functions
+
+| Group | Function | What it does |
+|---|---|---|
+| App | `gly_run` | Opens the window and calls you every frame |
+| | `gly_quit` | Closes the window after this frame |
+| | `gly_input` | Clock, window size, mouse, gamepad, closing |
+| | `gly_key_down` | Whether a key is held |
+| | `gly_key_pressed` | Whether a key went down this frame |
+| | `gly_save_frame` | Saves this frame as a PPM picture |
+| Drawing | `gly_load_world` | Uploads the static world |
+| | `gly_layer` | One of the four per-frame batches |
+| | `gly_look_default` | The starting look |
+| | `gly_set_look` | Bloom, fog, anti-aliasing, boughs, tints |
+| | `gly_project` | World point to window pixels |
+| Batches | `gly_batch_new` | A new empty batch |
+| | `gly_batch_free` | Frees it |
+| | `gly_batch_clear` | Empties it |
+| | `gly_batch_append` | Adds a copy of another batch |
+| | `gly_batch_mesh` | Triangles |
+| | `gly_batch_tube` | A tube through rings |
+| | `gly_batch_blob` | An ellipsoid |
+| | `gly_batch_block` | A box |
+| | `gly_batch_glyph` | One loose character |
+| | `gly_batch_water_tile` | A character floating on water |
+| | `gly_batch_text` | A line of text for the UI layer |
+| | `gly_text_width` | How wide that text is |
+| Sound | `gly_sound_new` | A sound from samples |
+| | `gly_sound_free` | Frees it |
+| | `gly_audio_open` | Opens the device with looping sounds |
+| | `gly_play` | Plays a sound once |
+| | `gly_loop` | Raises or lowers a loop |
+| | `gly_volume` | Master volume |
+| Physics | `gly_physics_new` | A world of bodies |
+| | `gly_physics_free` | Frees it |
+| | `gly_physics_step` | Lets time pass |
+| | `gly_body_def_default` | A body to start from |
+| | `gly_body_add` | Adds a ball, box or capsule |
+| | `gly_body_add_mesh` | Adds a fixed body shaped like a batch |
+| | `gly_body_remove` | Takes a body out |
+| | `gly_body_transform` | Where it is |
+| | `gly_body_set_transform` | Puts it somewhere |
+| | `gly_body_velocity` | How fast it moves |
+| | `gly_body_set_velocity` | Sets that |
+| | `gly_body_impulse` | Strikes it |
+| | `gly_body_move` | Sends a kinematic body |
+| | `gly_character_move` | Walks a kinematic body, sliding along walls |
+| | `gly_ray_cast` | First body along a ray |
+| | `gly_next_contact` | Bodies that began or stopped touching |
+
+## Failure
+
+Bad input never crashes. The call does nothing, writes one line to stderr and returns `false`, `NULL`, 0 or
+`GLY_NO_BODY`. `gly_ray_cast` and `gly_next_contact` also return `false`, silently, when there is nothing to report.
+
+Refused input includes:
+
+- null pointers, unknown enum values, too long arrays
+- numbers that are not finite or are beyond a million
+- mesh indices out of range or not in threes, normals of no length
+- tubes with fewer than 2 rings, or with rings on top of each other
+- rotations of all zeros (start from `gly_body_def_default`)
+- body sizes outside 0.001 to 10000
+- `gly_body_move` and `gly_character_move` on a body that is not kinematic
+
+A scene with bad numbers is replaced by a plain view of the origin.
+
+A bad pointer that is not null cannot be detected. Neither can a `bool` that is not 0 or 1.
+
+## Limits
+
+- The static world must lie in x and y from 0 to 1024, and z from -1000 to 1000. A large world is slow to load and
+  takes hundreds of megabytes, as the moonlight starts at the origin.
+- There is one lantern and one fixed moon.
+- Characters 32 to 127 only. Other bytes in text show as `?`.
+- Gamepads work only on Linux.
+- A ray or a character sees bodies as of the last step. Before the first step it sees none.
+- Without a sound device the sound calls succeed and nothing is heard.
+
+## Versions
+
+The version is in `Cargo.toml`. There is no promise yet that a new version keeps the binary interface. Use the header
+and the library from the same build. Functions are added rather than changed. A changed function needs a new version.
