@@ -141,6 +141,12 @@ mod os {
 
 pub use os::Gamepad;
 
+impl Default for Gamepad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
