@@ -127,7 +127,8 @@ impl Batch {
         let first_dir = (path[1].0 - path[0].0).normalize();
         let mut u = first_dir.any_orthonormal_vector();
         let mut ring = |centre: Vec3, radius: f32, dir: Vec3, cap: Option<Vec3>| {
-            u = (u - dir * u.dot(dir)).normalize();
+            // A path may bend to lie along `u`, which then has to be picked afresh.
+            u = (u - dir * u.dot(dir)).try_normalize().unwrap_or_else(|| dir.any_orthonormal_vector());
             let v = dir.cross(u);
             for s in 0..=SIDES {
                 let (sin, cos) = (s as f32 / SIDES as f32 * TAU).sin_cos();
