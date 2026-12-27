@@ -105,12 +105,12 @@ impl Batch {
         self.glyphs.push(Glyph { pos, color, ch: ch as f32, size, angle, sway });
     }
 
-    fn vertex(&mut self, pos: Vec3, normal: Vec3, color: Vec3, material: Material) {
+    pub(crate) fn vertex(&mut self, pos: Vec3, normal: Vec3, color: Vec3, material: Material) {
         self.vertices.push(Vertex { pos, normal, color, material: material as u8 as f32 });
     }
 
     /// Joins `rows` x `cols` vertices, pushed row by row starting at `base`, into quads.
-    fn stitch(&mut self, base: usize, rows: usize, cols: usize) {
+    pub(crate) fn stitch(&mut self, base: usize, rows: usize, cols: usize) {
         for r in 0..rows - 1 {
             for c in 0..cols - 1 {
                 let a = (base + r * cols + c) as u32;
