@@ -7,6 +7,7 @@ use std::f32::consts::{PI, TAU};
 pub const WATER_LEVEL: f32 = -0.2;
 
 /// Picks the row of characters a surface is drawn with. Rows live in `renderer::RAMPS`.
+#[repr(u32)]
 #[derive(Clone, Copy)]
 pub enum Material {
     Stone,

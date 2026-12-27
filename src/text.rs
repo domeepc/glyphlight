@@ -14,6 +14,7 @@ pub const PER_FACE: usize = 96;
 pub const BLOCK: u8 = 127;
 
 /// Order is the order of the faces in the atlas.
+#[repr(u32)]
 #[derive(Clone, Copy)]
 pub enum Face {
     Mono,
