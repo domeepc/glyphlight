@@ -14,8 +14,8 @@ vec3 water(vec2 local) {
     vec2 view = vec2(local.x - local.y, (local.x + local.y) * 0.5) * 0.7071;
     float moon = 1.8 * moon_face(view + slope.x * vec2(0.3, -0.3) + slope.y * vec2(-0.2, 0.4));
     float tree = mirrored(v_pos.xy + slope * 2.0);
-    vec3 sky = vec3(0.045, 0.085, 0.150) * (0.4 + 0.6 * u_mood.y) * (1.0 + 2.0 * dot(slope, vec2(0.7)));
-    vec3 glow = vec3(0.13, 0.18, 0.26) * moon * (0.4 + u_mood.y) * (1.0 - tree);
+    vec3 sky = vec3(0.045, 0.085, 0.150) * (0.4 + 0.6 * u_mood.y) * (1.0 + 2.0 * dot(slope, vec2(0.7))) * u_sky.rgb;
+    vec3 glow = vec3(0.13, 0.18, 0.26) * moon * (0.4 + u_mood.y) * (1.0 - tree) * u_sky.rgb;
     return mix(sky, vec3(0.008, 0.016, 0.024), tree) + glow + lit(v_pos, vec3(0, 0, 1), vec3(0.5)) * 0.07;
 }
 
@@ -54,7 +54,7 @@ void main() {
         c = v_color.rgb * light / e * level;
         // Cold light catches the edge that faces the moon, up and to the left, lantern or no lantern.
         float rim = smoothstep(0.55, 0.25, dot(n, view)) * smoothstep(0.2, 0.5, dot(n, vec3(-0.6, 0.6, 0.5)));
-        c += vec3(0.08, 0.13, 0.22) * rim;
+        c += vec3(0.08, 0.13, 0.22) * rim * u_sky.rgb;
         // Never pure black, which marks a contact shadow.
         c += 0.006;
     } else {

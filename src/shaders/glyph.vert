@@ -64,8 +64,9 @@ void main() {
     // What is left is the dark sky, brighter on the faces seen at a slant.
     float slant = 1.0 - max(dot(normal, view), 0.0);
     vec3 sky = vec3(0.13, 0.25, 0.41) * (0.4 + 0.6 * u_mood.y) * (0.25 + 2.6 * slant * slant)
-             * (1.0 - 0.85 * tree) * min(color.z * 2.0, 1.0) * (run > 0.0 ? 1.35 : 1.0);
-    vec3 glint = vec3(0.50, 0.62, 0.78) * moon + vec3(1.0, 0.62, 0.27) * min(lamp, 1.0) * (1.0 - 0.8 * disc);
+             * (1.0 - 0.85 * tree) * min(color.z * 2.0, 1.0) * (run > 0.0 ? 1.35 : 1.0) * u_sky.rgb;
+    vec3 glint = vec3(0.50, 0.62, 0.78) * u_sky.rgb * moon
+               + vec3(1.0, 0.62, 0.27) * u_lamp.rgb * min(lamp, 1.0) * (1.0 - 0.8 * disc);
     v_color = sky * (1.0 - min(moon + lamp, 1.0)) + glint;
     v_color += probes(p + vec3(0, 0, 0.3)).rgb * 0.15;
     v_color = grade(mist(v_color, p) , iso(p).z, 0.82);

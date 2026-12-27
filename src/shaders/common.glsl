@@ -7,6 +7,8 @@ uniform vec4 u_cell;   // cell size xy, sub-cell scroll zw
 // First cell xy (texel while filling it), z = 1 off the world grid, 2 mirrored figures, 3 mirrored scenery; w = 1 close up.
 uniform vec4 u_grid;
 uniform vec4 u_fx;     // memory, cut-away, probes' centre zw
+uniform vec4 u_lamp;   // lantern's tint rgb, mist's strength w
+uniform vec4 u_sky;    // night's tint rgb, glow's strength w
 
 // Traced by `engine/trace.rs`.
 uniform sampler2D u_lantern; // RG: how far the first blocker is, each way from the lantern
@@ -175,7 +177,7 @@ vec3 lit(vec3 p, vec3 n, vec3 albedo) {
     // Sky from all round, and the moon itself where nothing stands in its way.
     float facing = max(dot(n, MOON_DIR), 0.0);
     float direct = facing > 0.0 ? moon_seen(p) * facing : 0.0;
-    vec3 moon = vec3(0.30, 0.42, 0.72) * u_mood.y * (0.4 * around.a + 0.6 * direct);
+    vec3 moon = vec3(0.30, 0.42, 0.72) * u_mood.y * (0.4 * around.a + 0.6 * direct) * u_sky.rgb;
 
     vec3 to = u_light.xyz - p;
     float d = length(to);
@@ -186,7 +188,7 @@ vec3 lit(vec3 p, vec3 n, vec3 albedo) {
         float square = max(dot(n, toward), 0.0);
         // A surface seen edge on by the light would otherwise shadow itself in stripes.
         float seen = lamp_seen(-toward, d - 0.2 * (1.0 - square));
-        lamp = LAMP * pow(reach, 1.7) * (0.12 * around.a + 0.88 * seen) * (0.34 + 0.66 * square);
+        lamp = LAMP * u_lamp.rgb * pow(reach, 1.7) * (0.12 * around.a + 0.88 * seen) * (0.34 + 0.66 * square);
     }
 
     vec3 dread = vec3(0.16, 0.0, 0.0) * u_mood.z;
@@ -215,7 +217,7 @@ vec3 lamplit(vec3 c, vec3 p) {
     float h = max(p.z, 0.0) / FOG_TOP * 4.0;
     int i = int(h);
     float s = mix(at[i], i < 3 ? at[i + 1] : 0.0, h - float(i));
-    return c + vec3(1.0, 0.70, 0.42) * s * s * 1.1 * (0.6 + 0.8 * bank(g));
+    return c + vec3(1.0, 0.70, 0.42) * s * s * 1.1 * (0.6 + 0.8 * bank(g)) * u_lamp.rgb * u_lamp.w;
 }
 
 // Two banks of ground mist drifting at different speeds; the low one passes in front of trunks' feet.
@@ -224,7 +226,7 @@ vec3 mist(vec3 c, vec3 p) {
     float low = bank(p.xy) * (1.0 - smoothstep(0.15, 1.1, p.z));
     float high = smoothstep(0.50, 0.90, noise((p.xy + p.z * 0.7) * 0.11 - t * vec2(0.045, 0.02) + 31.0))
                * (1.0 - smoothstep(1.0, 3.5, p.z));
-    return c + vec3(0.055, 0.085, 0.125) * u_mood.y * (low + high * 0.55) * (1.0 + 1.6 * damp(p.xy));
+    return c + vec3(0.055, 0.085, 0.125) * u_mood.y * (low + high * 0.55) * (1.0 + 1.6 * damp(p.xy)) * u_sky.rgb * u_lamp.w;
 }
 
 // Distance and memory. `depth` is `iso().z`: 0 at the camera's target, positive farther off.
@@ -232,7 +234,7 @@ vec3 grade(vec3 c, float depth, float fade) {
     float far = smoothstep(0.03, 0.26, depth);
     float near = smoothstep(0.0, -0.18, depth);
     float grey = dot(c, vec3(0.30, 0.55, 0.15));
-    c = mix(c, vec3(0.030, 0.058, 0.100) * u_mood.y + grey * vec3(0.30, 0.42, 0.62), far * 0.65);
+    c = mix(c, (vec3(0.030, 0.058, 0.100) * u_mood.y + grey * vec3(0.30, 0.42, 0.62)) * u_sky.rgb, far * 0.65);
     c = max(mix(vec3(grey), c, 1.0 + near * 0.3), 0.0) * (1.0 - near * 0.12);
     vec3 past = vec3(0.085, 0.085, 0.078) + dot(c, vec3(0.30, 0.55, 0.15)) * vec3(0.98, 0.95, 0.84);
     // How far a memory greys: less for people, so that they stand out from the wood and who is who survives.

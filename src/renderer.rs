@@ -63,14 +63,36 @@ pub struct Scene {
     /// Lantern position and radius. Radius 0 is out.
     pub lantern: (Vec3, f32),
     pub moonlight: f32,
-    /// 0..1, reddens the wood while hunted.
+    /// 0..1: red ambient light, for danger. 0 is off.
     pub dread: f32,
-    /// 0..1: the past, cold and washed out.
+    /// 0..1: greys the picture into a faded past. 0 is off.
     pub memory: f32,
-    /// Opens scenery that stands between the camera and the player, and frames the window.
+    /// Opens the view through scenery that stands between the camera and the player, and frames the window with
+    /// boughs (see `Look::boughs`). 0 is off, 1 is usual.
     pub cut_away: f32,
     /// What is staged. It changes when the whole picture does, and the last frame's light no longer fits.
     pub cut: u32,
+}
+
+/// Switches over how a frame looks, kept on the `Renderer`.
+#[derive(Clone, Copy)]
+pub struct Look {
+    /// Strength of the glow round what gives off light. 0 is none.
+    pub bloom: f32,
+    /// Strength of the ground mist and of the lantern's light on it. 0 is none.
+    pub fog: f32,
+    /// Boughs against the window's edges, while `Scene::cut_away` is above 0.
+    pub boughs: bool,
+    /// Multiplies the colour of the lantern's light.
+    pub lamp_tint: Vec3,
+    /// Multiplies the colours of the night: moonlight, mist, haze and water.
+    pub sky_tint: Vec3,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { bloom: 1.0, fog: 1.0, boughs: true, lamp_tint: Vec3::ONE, sky_tint: Vec3::ONE }
+    }
 }
 
 /// Field order is the order uniforms are declared to miniquad.
@@ -84,6 +106,8 @@ struct Uniforms {
     cell: [f32; 4],
     grid: [f32; 4],
     fx: [f32; 4],
+    lamp: [f32; 4],
+    sky: [f32; 4],
 }
 
 struct Chunk {
@@ -109,6 +133,7 @@ struct Grid {
 }
 
 pub struct Renderer {
+    pub look: Look,
     ctx: Context,
     solid: Pipeline,
     cells: Pipeline,
@@ -234,7 +259,7 @@ fn shader(ctx: &mut Context, name: &str) -> ShaderId {
 #[cfg(not(target_os = "macos"))]
 fn shader(ctx: &mut Context, name: &str) -> ShaderId {
     let program = programs().into_iter().find(|p| p.name == name).expect("a program in `programs`");
-    let uniforms = ["u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx"]
+    let uniforms = ["u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx", "u_lamp", "u_sky"]
         .map(|name| UniformDesc::new(name, UniformType::Float4));
     let meta = ShaderMeta {
         images: program.images.iter().map(|s| s.to_string()).collect(),
@@ -549,6 +574,7 @@ impl Renderer {
         let fore = glyph_pipeline("ui", PipelineParams { color_blend: blend, alpha_blend: unmarked, ..depth });
 
         Self {
+            look: Look::default(),
             ctx,
             solid,
             cells,
@@ -713,6 +739,7 @@ impl Renderer {
 
     pub fn draw(&mut self, scene: &Scene, layers: &Layers) {
         let Layers { actors, still, close, ui } = layers;
+        let look = self.look;
         let screen = scene.camera.screen;
         if self.grids.as_ref().is_none_or(|(size, ..)| *size != screen) {
             if let Some((_, old, post)) = self.grids.take() {
@@ -734,7 +761,7 @@ impl Renderer {
         // The light on screen is what was traced since the last frame, unless that no longer fits.
         let now = Frame {
             lamp: scene.lantern,
-            colour: LAMP,
+            colour: LAMP * look.lamp_tint,
             centre: scene.camera.target.truncate(),
             time: scene.time,
             cut: scene.cut,
@@ -756,6 +783,8 @@ impl Renderer {
             player: scene.player.extend(scene.camera.pixels_per_unit()).to_array(),
             mood: [scene.time, scene.moonlight, scene.dread, scene.camera.target.truncate().dot(AWAY) * 0.866],
             fx: [scene.memory, scene.cut_away, traced.centre.x, traced.centre.y],
+            lamp: look.lamp_tint.extend(look.fog).to_array(),
+            sky: look.sky_tint.extend(look.bloom).to_array(),
             ..Default::default()
         };
         let actor_solids = self.bind_solids(actors, BufferUsage::Stream);
@@ -763,7 +792,8 @@ impl Renderer {
         let still_solids = self.bind_solids(still, BufferUsage::Stream);
         let still_glyphs = self.bind_glyphs(&still.glyphs, BufferUsage::Stream);
         let close_solids = self.bind_solids(close, BufferUsage::Stream);
-        let over = if scene.cut_away > 0.0 { foreground(&scene.camera, scene.time) } else { Vec::new() };
+        let framed = look.boughs && scene.cut_away > 0.0;
+        let over = if framed { foreground(&scene.camera, scene.time) } else { Vec::new() };
         let over_glyphs = self.bind_glyphs(&over, BufferUsage::Stream);
         let ui_glyphs = self.bind_glyphs(&ui.glyphs, BufferUsage::Stream);
 

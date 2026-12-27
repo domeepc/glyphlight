@@ -38,7 +38,7 @@ void main() {
     vec3 glow = texture(tex1, uv).rgb;
     // Held down where much glows at once, or a window or the moon on water would wash out; and laid
     // over only what is left to brighten.
-    glow *= 0.6 / (1.0 + 1.5 * max(glow.r, max(glow.g, glow.b))) * (1.0 - 0.7 * c);
+    glow *= 0.6 / (1.0 + 1.5 * max(glow.r, max(glow.g, glow.b))) * (1.0 - 0.7 * c) * u_sky.w;
     // Dithered, or the faint skirt of a halo shows as rings.
     vec3 grain = glow == vec3(0.0) ? vec3(0.0) : vec3((bayer(gl_FragCoord.xy) - 0.5) / 255.0);
     frag = vec4(c + glow + grain, 1.0);

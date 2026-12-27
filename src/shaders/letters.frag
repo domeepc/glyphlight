@@ -184,7 +184,7 @@ void main() {
     // Occluded parts sink into a deeper shade of their own colour, edges catch the light.
     c = mix(c, c * c / max(peak(c), 0.004) * 0.35 + c * 0.12, form.x * 0.95);
     c *= 1.0 + 0.2 * form.z + 0.3 * form.y;
-    c += vec3(0.02, 0.032, 0.06) * form.y * (0.4 + ink);
+    c += vec3(0.02, 0.032, 0.06) * u_sky.rgb * form.y * (0.4 + ink);
     if (mirror) {
         gl_FragDepth = sheet;
         c = min(c, 0.8) * vec3(0.66, 0.76, 1.0);
