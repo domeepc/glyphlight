@@ -14,6 +14,9 @@ use std::sync::mpsc::{Receiver, channel};
 pub const STEP: f32 = 1.0 / 60.0;
 /// A stall is not caught up with beyond this.
 const BACKLOG: f32 = 0.25;
+/// Contacts kept for a caller who does not read them; the oldest go first.
+const CONTACTS: usize = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyId(pub u64);
 
@@ -76,6 +79,14 @@ impl Default for Body {
     }
 }
 
+/// Two bodies began or stopped touching.
+#[derive(Clone, Copy, Debug)]
+pub struct Contact {
+    pub a: BodyId,
+    pub b: BodyId,
+    pub started: bool,
+}
+
 // Rapier is built on an older glam than the engine, so vectors cross as arrays.
 fn there(v: Vec3) -> Vector {
     v.to_array().into()
@@ -97,6 +108,7 @@ pub struct Physics {
     /// Everything rapier holds, for what is not wrapped here.
     pub world: PhysicsWorld,
     backlog: f32,
+    contacts: VecDeque<Contact>,
 }
 
 impl Physics {
@@ -104,7 +116,7 @@ impl Physics {
         let mut world = PhysicsWorld::new();
         world.gravity = there(gravity);
         world.integration_parameters.dt = STEP;
-        Self { world, backlog: 0.0 }
+        Self { world, backlog: 0.0, contacts: VecDeque::new() }
     }
 
     /// Lets `dt` seconds pass, in whole steps of `STEP`; what is left over is kept for next time.
@@ -118,7 +130,21 @@ impl Physics {
     }
 
     fn advance(&mut self) {
-        self.world.step_with_events(&(), &());
+        let (collisions, inbox): (_, Receiver<CollisionEvent>) = channel();
+        let events = ChannelEventCollector::new(collisions, channel().0, channel().0);
+        self.world.step_with_events(&(), &events);
+        for event in inbox.try_iter() {
+            let body = |c: ColliderHandle| self.world.colliders.get(c)?.parent().map(BodyId::of);
+            let (Some(a), Some(b)) = (body(event.collider1()), body(event.collider2())) else { continue };
+            if self.contacts.len() == CONTACTS {
+                self.contacts.pop_front();
+            }
+            self.contacts.push_back(Contact { a, b, started: event.started() });
+        }
+    }
+
+    pub fn next_contact(&mut self) -> Option<Contact> {
+        self.contacts.pop_front()
     }
 
     pub fn add(&mut self, body: &Body) -> BodyId {
@@ -203,6 +229,18 @@ mod tests {
         for _ in 0..(seconds / STEP) as usize {
             physics.step(STEP);
         }
+    }
+
+    #[test]
+    fn a_ball_rests_on_a_mesh_and_starts_one_contact() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        let ground = floor(&mut physics);
+        let ball = physics.add(&Body { position: vec3(5.0, 5.0, 2.0), ..Default::default() });
+        run(&mut physics, 3.0);
+        assert!((physics.transform(ball).unwrap().0.z - 0.5).abs() < 0.02);
+        let first = physics.next_contact().unwrap();
+        assert!(first.started && [first.a, first.b].contains(&ball) && [first.a, first.b].contains(&ground));
+        assert!(physics.next_contact().is_none());
     }
 
     #[test]
