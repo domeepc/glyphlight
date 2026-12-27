@@ -346,6 +346,22 @@ impl Physics {
         Some(back(self.world.soft_bodies[handle].particles()[i].position()))
     }
 
+    /// Models a cloth into `out` as it now is, both of its sides.
+    pub fn draw_cloth(&self, cloth: BodyId, out: &mut Batch, color: Vec3, material: Material) -> bool {
+        let Some((_, sheet)) = self.sheet(cloth) else { return false };
+        let cols = columns(sheet);
+        let normals = normals(sheet, cols);
+        // Two sheets a hair apart: nothing culls, so the nearer one, lit for its own side, hides the other.
+        for side in [1.0, -1.0] {
+            let base = out.vertices.len();
+            for (at, &normal) in sheet.particle_positions().zip(&normals) {
+                out.vertex(back(at) + normal * side * 0.01, normal * side, color, material);
+            }
+            out.stitch(base, normals.len() / cols, cols);
+        }
+        true
+    }
+
     /// False if there is no such body, as with all that follows.
     pub fn remove(&mut self, body: BodyId) -> bool {
         self.world.remove_body(body.handle()).is_some()
@@ -626,6 +642,38 @@ mod tests {
         run(&mut physics, 2.0);
         assert!(flags.iter().all(|&f| physics.cloth_point(f, 4, 8).unwrap().y > 0.4));
         assert!(physics.transform(ball).unwrap().0.y == 9.0);
+    }
+
+    #[test]
+    fn a_cloth_is_no_body_to_set_and_is_removed_once() {
+        let mut physics = Physics::new(Vec3::ZERO);
+        let ball = physics.add(&Body::default());
+        let cloth = square(&mut physics, Vec3::ZERO, Vec3::Y);
+        let other = square(&mut physics, Vec3::Z, Vec3::Y);
+        assert!(!physics.set_transform(cloth, Vec3::ONE, Quat::IDENTITY) && !physics.set_velocity(cloth, Vec3::X));
+        assert!(!physics.impulse(cloth, Vec3::X) && !physics.move_to(cloth, Vec3::X));
+        assert!(physics.move_character(cloth, Vec3::X, STEP).is_none());
+        assert!(
+            !physics.hold(cloth, 9, 0, None) && !physics.hold(cloth, 0, 9, None) && !physics.hold(ball, 0, 0, None)
+        );
+        assert!(!physics.hold(cloth, 0, 0, Some(other)) && !physics.hold(cloth, 0, 0, Some(cloth)));
+        assert!(!physics.hold(cloth, 0, 0, Some(BodyId(12345))) && !physics.move_hold(cloth, 0, 0, Vec3::X));
+        assert!(physics.hold(cloth, 0, 0, Some(ball)) && !physics.move_hold(cloth, 0, 0, Vec3::X));
+        assert!(physics.cloth_point(cloth, 9, 0).is_none() && physics.cloth_point(ball, 0, 0).is_none());
+
+        let mut batch = Batch::default();
+        assert!(physics.draw_cloth(cloth, &mut batch, Vec3::ONE, Material::Cloth));
+        assert!(!physics.draw_cloth(ball, &mut batch, Vec3::ONE, Material::Cloth));
+        let (front, hind) = batch.vertices.split_at(81);
+        assert!(front.iter().zip(hind).all(|(a, b)| a.normal == -b.normal && (a.normal.length() - 1.0).abs() < 1e-5));
+        assert_eq!(batch.indices.len(), 2 * 8 * 8 * 6);
+
+        assert!(physics.remove(cloth) && !physics.remove(cloth) && physics.world.soft_bodies.len() == 1);
+        assert!(
+            physics.cloth_point(cloth, 0, 0).is_none()
+                && !physics.draw_cloth(cloth, &mut batch, Vec3::ONE, Material::Cloth)
+        );
+        physics.step(STEP);
     }
 
     #[test]
