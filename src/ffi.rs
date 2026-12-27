@@ -915,3 +915,243 @@ pub unsafe extern "C" fn gly_volume(app: *mut App, gain: f32) -> bool {
         Ok(())
     })
 }
+
+// --- Physics ---
+
+/// A new world of bodies with z up, the caller's until `gly_physics_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_physics_new(gravity: GlyVec3) -> *mut Physics {
+    tried("gly_physics_new", null_mut(), || Ok(Box::into_raw(Box::new(Physics::new(three(gravity)?)))))
+}
+
+/// Frees a physics world and its bodies. NULL does nothing; never free one twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_physics_free(physics: *mut Physics) {
+    if !physics.is_null() {
+        drop(unsafe { Box::from_raw(physics) });
+    }
+}
+
+/// Lets `dt` seconds pass, in steps of 1/60; the rest is kept. At most 0.25 is caught up. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_physics_step(physics: *mut Physics, dt: f32) -> bool {
+    done("gly_physics_step", || {
+        let physics = unsafe { get_mut(physics) }?;
+        physics.step(within(dt, 0.0, LIMIT, "dt must be 0 to a million")?);
+        Ok(())
+    })
+}
+
+/// A dynamic ball of radius 0.5 at the origin.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_body_def_default() -> GlyBodyDef {
+    let body = Body::default();
+    GlyBodyDef {
+        kind: GlyBody::Dynamic as u32,
+        shape: GlyShape::Ball as u32,
+        size: out3(Vec3::splat(0.5)),
+        position: out3(body.position),
+        rotation: GlyQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        density: body.density,
+        friction: body.friction,
+        restitution: body.restitution,
+    }
+}
+
+fn body(def: &GlyBodyDef) -> Checked<Body> {
+    let kinds = [GlyBody::Fixed, GlyBody::Dynamic, GlyBody::Kinematic];
+    let kind = match pick(&kinds, def.kind, "no such kind of body")? {
+        GlyBody::Fixed => BodyKind::Fixed,
+        GlyBody::Dynamic => BodyKind::Dynamic,
+        GlyBody::Kinematic => BodyKind::Kinematic,
+    };
+    let side = |v: f32| within(v, 0.001, 1e4, "sizes must be 0.001 to 10000");
+    let GlyVec3 { x, y, z } = def.size;
+    let shapes = [GlyShape::Ball, GlyShape::Block, GlyShape::Capsule];
+    let shape = match pick(&shapes, def.shape, "no such shape")? {
+        GlyShape::Ball => Shape::Ball(side(x)?),
+        GlyShape::Block => Shape::Block(vec3(side(x)?, side(y)?, side(z)?)),
+        GlyShape::Capsule => Shape::Capsule { radius: side(x)?, half: side(z)? },
+    };
+    let amount = |v: f32| within(v, 0.0, LIMIT, "density, friction and restitution must be 0 to a million");
+    Ok(Body {
+        kind,
+        shape,
+        position: three(def.position)?,
+        rotation: turn(def.rotation)?,
+        density: amount(def.density)?,
+        friction: amount(def.friction)?,
+        restitution: amount(def.restitution)?,
+    })
+}
+
+/// Adds a body and gives its id. `GLY_NO_BODY` on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_add(physics: *mut Physics, def: *const GlyBodyDef) -> u64 {
+    tried("gly_body_add", GLY_NO_BODY, || {
+        let physics = unsafe { get_mut(physics) }?;
+        Ok(physics.add(&body(unsafe { get(def) }?)?).0)
+    })
+}
+
+/// Adds a fixed body shaped like the solids of `batch`, which is copied; water and pure black are left out.
+/// `GLY_NO_BODY` on null or if no triangle is left.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_add_mesh(physics: *mut Physics, batch: *const Batch) -> u64 {
+    tried("gly_body_add_mesh", GLY_NO_BODY, || {
+        let physics = unsafe { get_mut(physics) }?;
+        let batch = unsafe { get(batch) }?;
+        Ok(physics.add_mesh(batch).ok_or("no solid triangle in the batch")?.0)
+    })
+}
+
+const GONE: &str = "no such body";
+
+fn found(there: bool) -> Checked {
+    if there { Ok(()) } else { Err(GONE) }
+}
+
+fn kinematic(physics: &Physics, body: u64) -> Checked<BodyId> {
+    match physics.kind(BodyId(body)).ok_or(GONE)? {
+        BodyKind::Kinematic => Ok(BodyId(body)),
+        _ => Err("only a kinematic body can be moved so"),
+    }
+}
+
+/// Takes a body out. False if there is none, as with all `gly_body_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_remove(physics: *mut Physics, body: u64) -> bool {
+    done("gly_body_remove", || found(unsafe { get_mut(physics) }?.remove(BodyId(body))))
+}
+
+/// Writes where a body is and how it is turned. False, and both untouched, if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_transform(
+    physics: *const Physics,
+    body: u64,
+    position: *mut GlyVec3,
+    rotation: *mut GlyQuat,
+) -> bool {
+    done("gly_body_transform", || {
+        let (at, q) = unsafe { get(physics) }?.transform(BodyId(body)).ok_or(GONE)?;
+        let (position, rotation) = unsafe { (get_mut(position)?, get_mut(rotation)?) };
+        *position = out3(at);
+        *rotation = GlyQuat { x: q.x, y: q.y, z: q.z, w: q.w };
+        Ok(())
+    })
+}
+
+/// Puts a body somewhere at once, pushing nothing on the way. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_set_transform(
+    physics: *mut Physics,
+    body: u64,
+    position: GlyVec3,
+    rotation: GlyQuat,
+) -> bool {
+    done("gly_body_set_transform", || {
+        let physics = unsafe { get_mut(physics) }?;
+        found(physics.set_transform(BodyId(body), three(position)?, turn(rotation)?))
+    })
+}
+
+/// Writes a body's velocity. False if there is no such body.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_velocity(physics: *const Physics, body: u64, out: *mut GlyVec3) -> bool {
+    done("gly_body_velocity", || {
+        let velocity = unsafe { get(physics) }?.velocity(BodyId(body)).ok_or(GONE)?;
+        *unsafe { get_mut(out) }? = out3(velocity);
+        Ok(())
+    })
+}
+
+/// Sets a body's velocity. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_set_velocity(physics: *mut Physics, body: u64, velocity: GlyVec3) -> bool {
+    done("gly_body_set_velocity", || {
+        let physics = unsafe { get_mut(physics) }?;
+        found(physics.set_velocity(BodyId(body), three(velocity)?))
+    })
+}
+
+/// Strikes a dynamic body. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_impulse(physics: *mut Physics, body: u64, impulse: GlyVec3) -> bool {
+    done("gly_body_impulse", || {
+        let physics = unsafe { get_mut(physics) }?;
+        found(physics.impulse(BodyId(body), three(impulse)?))
+    })
+}
+
+/// Sends a kinematic body to `position`, where the next step takes it. False for any other kind, or bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_move(physics: *mut Physics, body: u64, position: GlyVec3) -> bool {
+    done("gly_body_move", || {
+        let physics = unsafe { get_mut(physics) }?;
+        let body = kinematic(physics, body)?;
+        found(physics.move_to(body, three(position)?))
+    })
+}
+
+/// Walks a kinematic body `by`, sliding along what it cannot pass and shoving what it can. `grounded`, if not NULL,
+/// is told whether it stands on something. It climbs no steps; put gravity into `by`. It sees the world as of the
+/// last step. False for any other kind of body, or bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_character_move(
+    physics: *mut Physics,
+    body: u64,
+    by: GlyVec3,
+    dt: f32,
+    grounded: *mut bool,
+) -> bool {
+    done("gly_character_move", || {
+        let physics = unsafe { get_mut(physics) }?;
+        let body = kinematic(physics, body)?;
+        let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
+        let stands = physics.move_character(body, three(by)?, dt).ok_or("the body has no shape")?;
+        if let Some(out) = unsafe { grounded.as_mut() } {
+            *out = stands;
+        }
+        Ok(())
+    })
+}
+
+/// Finds the first body along `direction` within `max`, as of the last step. False if there is none (silently), or
+/// on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ray_cast(
+    physics: *const Physics,
+    origin: GlyVec3,
+    direction: GlyVec3,
+    max: f32,
+    out: *mut GlyHit,
+) -> bool {
+    tried("gly_ray_cast", false, || {
+        let physics = unsafe { get(physics) }?;
+        let out = unsafe { get_mut(out) }?;
+        let max = within(max, 0.0, LIMIT, "max must be 0 to a million")?;
+        let direction = three(direction)?;
+        if direction.try_normalize().is_none() {
+            return Err("a direction of no length");
+        }
+        let hit = physics.ray_cast(three(origin)?, direction, max);
+        if let Some(hit) = hit {
+            *out = GlyHit { body: hit.body.0, distance: hit.distance, normal: out3(hit.normal) };
+        }
+        Ok(hit.is_some())
+    })
+}
+
+/// Takes the oldest contact not yet read. False when there is none (silently), or on null. 1024 are kept.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyContact) -> bool {
+    tried("gly_next_contact", false, || {
+        let physics = unsafe { get_mut(physics) }?;
+        let out = unsafe { get_mut(out) }?;
+        let contact = physics.next_contact();
+        if let Some(c) = contact {
+            *out = GlyContact { a: c.a.0, b: c.b.0, started: c.started };
+        }
+        Ok(contact.is_some())
+    })
+}
