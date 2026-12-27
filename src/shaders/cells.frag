@@ -1,0 +1,40 @@
+// Turns each pixel of the world's solid pass into a character.
+out vec4 frag;
+uniform sampler2D tex0; // glyph atlas
+uniform sampler2D tex1; // solid colour
+uniform sampler2D tex2; // solid depth
+
+const float LEVELS = 16.0;
+// Rows of `mesh::Material`.
+const float WATER = 2.0, GLOW = 6.0;
+
+void main() {
+    vec2 at = (gl_FragCoord.xy + u_cell.zw) / u_cell.xy;
+    ivec2 cell = ivec2(floor(at));
+    vec4 c = texelFetch(tex1, cell, 0);
+    if (c.a < 0.01) discard;
+    gl_FragDepth = texelFetch(tex2, cell, 0).r;
+
+    vec2 id = u_grid.xy + vec2(cell);
+    float peak = max(max(c.r, c.g), max(c.b, 0.0001));
+    float bright = pow(min(peak, 1.0), 0.6);
+    // Neighbouring characters cross-fade near the step, so a small change of light does not swap them.
+    float x = bright * LEVELS + (hash(id) - 0.5) * 3.0;
+    float row = TEXT_ROWS + floor(c.a * 16.0 + 0.5) - 1.0;
+
+    vec2 in_cell = fract(at);
+    vec2 glyph = vec2(in_cell.x, 1.0 - in_cell.y);
+    vec2 to_uv = GLYPH_PX / vec2(textureSize(tex0, 0));
+    float lod = log2(max(GLYPH_PX.x / u_cell.x, GLYPH_PX.y / u_cell.y));
+    vec2 levels = clamp(floor(x) + vec2(0.0, 1.0), 0.0, LEVELS - 1.0);
+    float ink = mix(textureLod(tex0, (vec2(levels.x, row) + glyph) * to_uv, lod).r,
+                    textureLod(tex0, (vec2(levels.y, row) + glyph) * to_uv, lod).r,
+                    smoothstep(0.75, 1.0, fract(x)));
+    float material = floor(c.a * 16.0 + 0.5) - 1.0;
+    // The water's own letters are faint: the ones floating on it are what is read.
+    if (material == WATER) ink *= 0.45;
+    vec3 color = min(c.rgb, 1.0) * 0.22 + c.rgb / peak * bright * ink;
+    // Alpha marks what glows, for `bloom.frag`.
+    float glows = material == GLOW ? 1.0 : 0.0;
+    frag = vec4(grade(color, gl_FragDepth * 2.0 - 1.0, 0.82), glows);
+}
