@@ -2,6 +2,7 @@
 
 pub use {glam, miniquad};
 
+pub mod audio;
 pub mod camera;
 mod fog;
 pub mod mesh;
