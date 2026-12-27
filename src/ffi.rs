@@ -1155,3 +1155,141 @@ pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyCo
         Ok(contact.is_some())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null;
+
+    const UP: GlyVec3 = GlyVec3 { x: 0.0, y: 0.0, z: 1.0 };
+    const ONE: GlyVec3 = GlyVec3 { x: 1.0, y: 1.0, z: 1.0 };
+    const NONE: GlyVec3 = GlyVec3 { x: 0.0, y: 0.0, z: 0.0 };
+    const NAN: GlyVec3 = GlyVec3 { x: f32::NAN, y: 0.0, z: 0.0 };
+
+    fn ring(x: f32, z: f32) -> GlyRing {
+        GlyRing { centre: GlyVec3 { x, y: 5.0, z }, radius: 0.5 }
+    }
+
+    fn corner(x: f32, y: f32) -> GlyVertex {
+        GlyVertex { position: GlyVec3 { x, y, z: 0.0 }, normal: UP, color: ONE, material: 3 }
+    }
+
+    #[test]
+    fn bad_batches_are_refused_and_add_nothing() {
+        unsafe {
+            let b = gly_batch_new();
+            let v = [corner(5.0, 0.0), corner(6.0, 0.0), corner(5.0, 1.0)];
+            assert!(!gly_batch_mesh(b, v.as_ptr(), 3, [0u32, 1, 3].as_ptr(), 3));
+            assert!(!gly_batch_mesh(b, v.as_ptr(), 3, [0u32, 1].as_ptr(), 2));
+            assert!(!gly_batch_mesh(b, null(), 3, null(), 0));
+            assert!(!gly_batch_mesh(b, v.as_ptr(), usize::MAX, null(), 0));
+            let flat = [GlyVertex { normal: NONE, ..v[0] }];
+            assert!(!gly_batch_mesh(b, flat.as_ptr(), 1, null(), 0));
+            let odd = [GlyVertex { material: 8, ..v[0] }];
+            assert!(!gly_batch_mesh(b, odd.as_ptr(), 1, null(), 0));
+            for path in
+                [vec![ring(0.0, 0.0)], vec![ring(0.0, 0.0); 2], vec![ring(0.0, 0.0), ring(0.0, 1.0), ring(0.0, 0.0)]]
+            {
+                assert!(!gly_batch_tube(b, path.as_ptr(), path.len(), ONE, 0));
+            }
+            assert!(!gly_batch_blob(b, NONE, NONE, 0.0, ONE, 0));
+            assert!(!gly_batch_blob(b, NAN, ONE, 0.0, ONE, 0));
+            assert!(!gly_batch_block(b, NONE, ONE, f32::INFINITY, ONE, 0));
+            assert!(!gly_batch_glyph(b, NONE, 300, 1.0, 0.0, 0.0, ONE));
+            assert!(!gly_batch_text(b, GlyVec2::default(), 4, 10.0, ONE, c"x".as_ptr()));
+            assert!(!gly_batch_text(b, GlyVec2::default(), 0, 10.0, ONE, null()));
+            assert!(!gly_batch_append(b, b));
+            assert!((*b).vertices.is_empty() && (*b).glyphs.is_empty());
+            // A right angle onto the tube's own side axis, and bytes the atlas lacks.
+            let bent = [ring(5.0, 0.0), ring(5.0, 1.0), ring(6.0, 1.0), ring(7.0, 1.0)];
+            assert!(gly_batch_tube(b, bent.as_ptr(), 4, ONE, 1));
+            assert!(gly_batch_mesh(b, v.as_ptr(), 3, [0u32, 1, 2].as_ptr(), 3));
+            assert!(gly_batch_text(b, GlyVec2::default(), 0, 10.0, ONE, c"a\n\xffb".as_ptr()));
+            assert_eq!((*b).glyphs.len(), 4);
+            assert!(gly_text_width(0, 10.0, c"\t".as_ptr()) > 0.0);
+            assert!((*b).vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_finite()));
+            assert!(loadable(&*b).is_ok());
+            assert!(gly_batch_glyph(b, GlyVec3 { x: -1.0, ..NONE }, 65, 1.0, 0.0, 0.0, ONE));
+            assert!(loadable(&*b).is_err());
+            gly_batch_free(b);
+            // Twice, and a batch that is not ours to free.
+            gly_batch_free(b);
+            let mut borrowed = Batch::default();
+            gly_batch_free(&mut borrowed);
+            gly_batch_free(null_mut());
+        }
+    }
+
+    #[test]
+    fn bad_physics_is_refused_and_extremes_do_not_crash() {
+        unsafe {
+            assert!(gly_physics_new(NAN).is_null());
+            let p = gly_physics_new(GlyVec3 { z: -LIMIT, ..NONE });
+            let good = gly_body_def_default();
+            for bad in [
+                GlyBodyDef { kind: 3, ..good },
+                GlyBodyDef { shape: 3, ..good },
+                GlyBodyDef { size: NONE, ..good },
+                GlyBodyDef { position: NAN, ..good },
+                GlyBodyDef { rotation: GlyQuat::default(), ..good },
+                GlyBodyDef { density: -1.0, ..good },
+            ] {
+                assert_eq!(gly_body_add(p, &bad), GLY_NO_BODY);
+            }
+            assert_eq!(gly_body_add(null_mut(), &good), GLY_NO_BODY);
+            assert_eq!(gly_body_add(p, null()), GLY_NO_BODY);
+            let empty = gly_batch_new();
+            assert_eq!(gly_body_add_mesh(p, empty), GLY_NO_BODY);
+            gly_batch_free(empty);
+
+            let ball = gly_body_add(p, &good);
+            assert!(!gly_body_move(p, ball, ONE) && !gly_character_move(p, ball, ONE, 0.1, null_mut()));
+            assert!(!gly_body_remove(p, GLY_NO_BODY) && !gly_body_impulse(p, 12345, ONE));
+            assert!(!gly_body_set_velocity(p, ball, NAN) && !gly_physics_step(p, f32::NAN));
+            assert!(!gly_body_transform(p, ball, null_mut(), null_mut()));
+            let mut hit = GlyHit { body: 0, distance: 0.0, normal: NONE };
+            assert!(!gly_ray_cast(p, NONE, NONE, 1.0, &mut hit));
+            assert!(!gly_ray_cast(p, NONE, UP, 1.0, null_mut()));
+
+            // The largest of everything allowed, piled up and stepped.
+            let huge = GlyVec3 { x: 1e4, y: 1e4, z: 1e4 };
+            let tiny = GlyVec3 { x: 0.001, y: 0.001, z: 0.001 };
+            for (kind, shape, size, density) in
+                [(1, 1, huge, LIMIT), (1, 0, tiny, 0.0), (1, 2, tiny, 0.001), (2, 2, huge, LIMIT), (0, 1, huge, 0.0)]
+            {
+                let id = gly_body_add(p, &GlyBodyDef { kind, shape, size, density, ..good });
+                gly_body_impulse(p, id, GlyVec3 { x: LIMIT, ..NONE });
+                if kind == GlyBody::Kinematic as u32 {
+                    gly_character_move(p, id, huge, 0.0, null_mut());
+                    gly_character_move(p, id, huge, f32::MIN_POSITIVE, null_mut());
+                }
+            }
+            for _ in 0..120 {
+                assert!(gly_physics_step(p, 0.05));
+            }
+            let mut contact = GlyContact { a: 0, b: 0, started: false };
+            while gly_next_contact(p, &mut contact) {}
+            gly_physics_free(p);
+            gly_physics_free(null_mut());
+        }
+    }
+
+    #[test]
+    fn nothing_without_an_app_crashes() {
+        unsafe {
+            assert!(!gly_run(null(), None, null_mut()));
+            let config = GlyConfig { title: null(), width: 0, height: 1, fullscreen: false, resizable: true };
+            assert!(!gly_run(&config, None, null_mut()));
+            assert!(!gly_quit(null_mut()) && !gly_key_down(null_mut(), 32) && gly_layer(null_mut(), 0).is_null());
+            assert!(!gly_play(null_mut(), null(), 1.0, 0.0) && !gly_volume(null_mut(), 1.0));
+            assert!(!gly_load_world(null_mut(), null(), 1));
+            assert!(gly_sound_new(null(), 4).is_null() && gly_sound_new([f32::NAN].as_ptr(), 1).is_null());
+            gly_sound_free(null_mut());
+        }
+        let header = include_str!("../include/glyphlight.h");
+        assert!(header.contains("#define GLY_NO_BODY UINT64_MAX") && GLY_NO_BODY == u64::MAX);
+        assert!(header.contains(&format!("#define GLY_SAMPLE_RATE {}\n", crate::audio::RATE)));
+        let good = gly_look_default();
+        assert!(look(&good).is_ok() && look(&GlyLook { fog: -1.0, ..good }).is_err());
+    }
+}
