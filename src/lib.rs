@@ -5,6 +5,7 @@ pub use {glam, miniquad};
 pub mod audio;
 pub mod camera;
 mod fog;
+pub mod gamepad;
 pub mod mesh;
 #[cfg(target_os = "macos")]
 mod metal;
