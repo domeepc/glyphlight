@@ -1,0 +1,18 @@
+in vec2 v_uv;
+in vec3 v_color;
+out vec4 frag;
+uniform sampler2D tex0; // glyph atlas
+#ifdef FLOATING
+in float v_glow;
+#endif
+
+void main() {
+    float ink = texture(tex0, v_uv).r;
+#ifdef FLOATING
+    // Light laid on the water; the frame's alpha takes only its glow.
+    frag = vec4(v_color * ink, v_glow * ink);
+#else
+    if (ink < 0.25) discard;
+    frag = vec4(v_color, ink);
+#endif
+}
