@@ -142,9 +142,27 @@ fn pose(position: Vec3, rotation: Quat) -> Pose {
     Pose::from_parts(there(position), Rotation::from_array(rotation.to_array()))
 }
 
+/// The unit normal at every point of a cloth, from its neighbours in the grid.
+fn normals(sheet: &SoftBody, cols: usize) -> Vec<Vec3> {
+    let points: Vec<Vec3> = sheet.particle_positions().map(back).collect();
+    let rows = points.len() / cols;
+    (0..points.len())
+        .map(|i| {
+            let (row, col) = (i / cols, i % cols);
+            let across = points[row * cols + (col + 1).min(cols - 1)] - points[row * cols + col.saturating_sub(1)];
+            let down = points[(row + 1).min(rows - 1) * cols + col] - points[row.saturating_sub(1) * cols + col];
+            across.cross(down).try_normalize().unwrap_or(Vec3::Z)
+        })
+        .collect()
+}
+
 /// What `add_cloth` packed into the sheet's `user_data`.
 fn columns(sheet: &SoftBody) -> usize {
     sheet.user_data as u32 as usize
+}
+
+fn weight(sheet: &SoftBody) -> f32 {
+    f32::from_bits((sheet.user_data >> 32) as u32)
 }
 
 fn touchy(collider: ColliderBuilder) -> ColliderBuilder {
@@ -154,6 +172,9 @@ fn touchy(collider: ColliderBuilder) -> ColliderBuilder {
 pub struct Physics {
     /// Everything rapier holds, for what is not wrapped here.
     pub world: PhysicsWorld,
+    /// The air's own velocity, which blows cloth about and nothing else. Steady wind hardly makes cloth flutter:
+    /// vary it for that.
+    pub wind: Vec3,
     backlog: f32,
     contacts: VecDeque<Contact>,
 }
@@ -163,7 +184,7 @@ impl Physics {
         let mut world = PhysicsWorld::new();
         world.gravity = there(gravity);
         world.integration_parameters.dt = STEP;
-        Self { world, backlog: 0.0, contacts: VecDeque::new() }
+        Self { world, wind: Vec3::ZERO, backlog: 0.0, contacts: VecDeque::new() }
     }
 
     /// Lets `dt` seconds pass, in whole steps of `STEP`; what is left over is kept for next time.
@@ -176,7 +197,30 @@ impl Physics {
         }
     }
 
+    /// The air drags on cloth, mostly across its face. Without that, even in still air, a hung cloth never comes
+    /// to rest and a trailing one stretches to several times its length.
+    fn blow(&mut self) {
+        let wind = self.wind;
+        for (_, sheet) in self.world.soft_bodies.iter_mut() {
+            if sheet.user_data == 0 || (wind == Vec3::ZERO && sheet.is_sleeping()) {
+                continue;
+            }
+            // Capped at 1, or the drag on a light cloth would overshoot the air and blow up.
+            let drag = (1.2 * STEP / weight(sheet)).min(1.0);
+            for (i, normal) in normals(sheet, columns(sheet)).into_iter().enumerate() {
+                let past = wind - back(sheet.particle_velocity(i));
+                let push = (normal * past.dot(normal) * 0.9 + past * 0.1) * drag;
+                let mass = sheet.particles()[i].mass();
+                sheet.apply_particle_impulse(i, there(push * mass), false);
+            }
+            if wind != Vec3::ZERO {
+                sheet.wake_up();
+            }
+        }
+    }
+
     fn advance(&mut self) {
+        self.blow();
         let (collisions, inbox): (_, Receiver<CollisionEvent>) = channel();
         let events = ChannelEventCollector::new(collisions, channel().0, channel().0);
         self.world.step_with_events(&(), &events);
@@ -483,6 +527,73 @@ mod tests {
         assert!(physics.ray_cast(Vec3::ZERO, Vec3::ZERO, 4.0).is_none());
         assert!(physics.remove(ball) && !physics.remove(ball) && physics.transform(ball).is_none());
         assert!(physics.ray_cast(Vec3::ZERO, Vec3::X, 100.0).is_none());
+    }
+
+    /// A square of cloth with its first row along x, `down` hanging from it.
+    fn square(physics: &mut Physics, corner: Vec3, down: Vec3) -> BodyId {
+        physics.add_cloth(&Cloth { corner, across: Vec3::X, down, cols: 9, rows: 9, ..Default::default() })
+    }
+
+    fn points(physics: &Physics, cloth: BodyId) -> Vec<Vec3> {
+        let (_, sheet) = physics.sheet(cloth).unwrap();
+        sheet.particle_positions().map(back).collect()
+    }
+
+    fn asleep(physics: &Physics, cloth: BodyId) -> bool {
+        physics.sheet(cloth).unwrap().1.is_sleeping()
+    }
+
+    #[test]
+    fn hung_cloth_keeps_its_length_sleeps_and_wakes_when_let_go() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        let cloth = square(&mut physics, vec3(5.0, 5.0, 3.0), Vec3::NEG_Z);
+        assert!(physics.hold(cloth, 0, 0, None) && physics.hold(cloth, 8, 0, None));
+        run(&mut physics, 8.0);
+        let low = physics.cloth_point(cloth, 4, 8).unwrap().z;
+        assert!((low - 2.0).abs() < 0.1 && asleep(&physics, cloth), "{low}");
+        assert_eq!(physics.kind(cloth), Some(BodyKind::Dynamic));
+        assert!((physics.transform(cloth).unwrap().0.z - 2.5).abs() < 0.2);
+        // A hold moves a sleeping cloth, and so does letting go.
+        assert!(physics.move_hold(cloth, 0, 0, vec3(5.0, 5.0, 3.5)));
+        run(&mut physics, 0.5);
+        assert!((physics.cloth_point(cloth, 0, 0).unwrap().z - 3.5).abs() < 1e-3 && !asleep(&physics, cloth));
+        run(&mut physics, 8.0);
+        assert!(physics.release(cloth, 0, 0) && physics.release(cloth, 8, 0));
+        run(&mut physics, 0.5);
+        assert!(physics.cloth_point(cloth, 8, 0).unwrap().z < 2.5);
+    }
+
+    #[test]
+    fn dropped_cloth_stays_on_a_ball_and_above_the_floor() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        let ground = floor(&mut physics);
+        let ball = Body { kind: BodyKind::Fixed, position: vec3(5.0, 5.0, 0.5), ..Default::default() };
+        let ball = physics.add(&ball);
+        let cloth = square(&mut physics, vec3(4.5, 4.5, 1.5), Vec3::Y);
+        run(&mut physics, 4.0);
+        assert!(points(&physics, cloth).iter().all(|p| p.z > 0.0 && p.distance(vec3(5.0, 5.0, 0.5)) > 0.45));
+        assert!(physics.cloth_point(cloth, 4, 4).unwrap().z > 0.9);
+        let touched: Vec<_> = std::iter::from_fn(|| physics.next_contact()).map(|c| (c.a, c.b)).collect();
+        assert!(touched.contains(&(cloth, ball)) || touched.contains(&(ball, cloth)), "{ground:?} {touched:?}");
+        let hit = physics.ray_cast(vec3(5.0, 5.0, 3.0), Vec3::NEG_Z, 9.0).unwrap();
+        assert_eq!(hit.body, cloth);
+    }
+
+    #[test]
+    fn wind_moves_every_cloth_downwind_and_no_body() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        let ball = physics.add(&Body { kind: BodyKind::Dynamic, position: vec3(9.0, 9.0, 9.0), ..Default::default() });
+        let flags = [0.0, 3.0].map(|x| square(&mut physics, vec3(x, 0.0, 3.0), Vec3::NEG_Z));
+        for flag in flags {
+            physics.hold(flag, 0, 0, None);
+            physics.hold(flag, 8, 0, None);
+        }
+        run(&mut physics, 8.0);
+        assert!(flags.iter().all(|&f| asleep(&physics, f)));
+        physics.wind = vec3(0.0, 6.0, 0.0);
+        run(&mut physics, 2.0);
+        assert!(flags.iter().all(|&f| physics.cloth_point(f, 4, 8).unwrap().y > 0.4));
+        assert!(physics.transform(ball).unwrap().0.y == 9.0);
     }
 
     #[test]
