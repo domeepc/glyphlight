@@ -597,3 +597,242 @@ pub unsafe extern "C" fn gly_project(app: *mut App, scene: *const GlyScene, poin
         Ok(())
     })
 }
+
+// --- Batches ---
+
+/// Batches the caller owns, so that a borrowed layer handed to `gly_batch_free` is refused.
+static OWNED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+fn owned() -> std::sync::MutexGuard<'static, BTreeSet<usize>> {
+    OWNED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A new empty batch, the caller's until `gly_batch_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_batch_new() -> *mut Batch {
+    let batch = Box::into_raw(Box::<Batch>::default());
+    owned().insert(batch as usize);
+    batch
+}
+
+/// Frees a batch of `gly_batch_new`. NULL does nothing; a layer is refused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_free(batch: *mut Batch) {
+    if batch.is_null() {
+        return;
+    }
+    done("gly_batch_free", || {
+        if !owned().remove(&(batch as usize)) {
+            return Err("not a batch of gly_batch_new, or freed already");
+        }
+        drop(unsafe { Box::from_raw(batch) });
+        Ok(())
+    });
+}
+
+/// Empties a batch. False on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_clear(batch: *mut Batch) -> bool {
+    done("gly_batch_clear", || {
+        unsafe { get_mut(batch) }?.clear();
+        Ok(())
+    })
+}
+
+/// Adds a copy of all of `other` to `batch`. False on null, or if both are one batch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_append(batch: *mut Batch, other: *const Batch) -> bool {
+    done("gly_batch_append", || {
+        if std::ptr::eq(batch, other) {
+            return Err("a batch cannot be added to itself");
+        }
+        let other = unsafe { get(other) }?;
+        unsafe { get_mut(batch) }?.append(other);
+        Ok(())
+    })
+}
+
+/// Adds triangles. `indices` count into `vertices`, three to a triangle. All is copied. False, and nothing added, on
+/// bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_mesh(
+    batch: *mut Batch,
+    vertices: *const GlyVertex,
+    vertex_count: usize,
+    indices: *const u32,
+    index_count: usize,
+) -> bool {
+    done("gly_batch_mesh", || {
+        let batch = unsafe { get_mut(batch) }?;
+        let vertices = unsafe { slice(vertices, vertex_count) }?;
+        let indices = unsafe { slice(indices, index_count) }?;
+        if !indices.len().is_multiple_of(3) {
+            return Err("indices do not come in threes");
+        }
+        if indices.iter().any(|&i| i as usize >= vertices.len()) {
+            return Err("an index is beyond the vertices");
+        }
+        let made = vertices
+            .iter()
+            .map(|v| {
+                let normal = three(v.normal)?.try_normalize().ok_or("a normal of no length")?;
+                let material = material(v.material)? as u8 as f32;
+                Ok(Vertex { pos: three(v.position)?, normal, color: three(v.color)?, material })
+            })
+            .collect::<Checked<Vec<_>>>()?;
+        let base = batch.vertices.len() as u32;
+        batch.vertices.extend(made);
+        batch.indices.extend(indices.iter().map(|i| base + i));
+        Ok(())
+    })
+}
+
+/// Lets `make` add a solid, and takes it back if any of it is not finite.
+fn solid(batch: &mut Batch, make: impl FnOnce(&mut Batch)) -> Checked {
+    let (vertices, indices) = (batch.vertices.len(), batch.indices.len());
+    make(batch);
+    if batch.vertices[vertices..].iter().all(|v| v.pos.is_finite() && v.normal.is_finite()) {
+        return Ok(());
+    }
+    batch.vertices.truncate(vertices);
+    batch.indices.truncate(indices);
+    Err("these numbers make no finite shape")
+}
+
+/// Adds a closed tube through `n` rings, at least 2. Neighbouring centres, and those one apart, must differ. False,
+/// and nothing added, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_tube(
+    batch: *mut Batch,
+    rings: *const GlyRing,
+    n: usize,
+    color: GlyVec3,
+    material_id: u32,
+) -> bool {
+    done("gly_batch_tube", || {
+        let batch = unsafe { get_mut(batch) }?;
+        let path = unsafe { slice(rings, n) }?
+            .iter()
+            .map(|r| Ok((three(r.centre)?, within(r.radius, 0.0, LIMIT, "a radius below 0")?)))
+            .collect::<Checked<Vec<_>>>()?;
+        let apart = |step: usize| path.iter().zip(path.iter().skip(step)).all(|(a, b)| a.0.distance(b.0) >= THIN);
+        if path.len() < 2 || !apart(1) || !apart(2) {
+            return Err("a tube needs 2 rings or more, with centres apart");
+        }
+        let (color, material) = (three(color)?, material(material_id)?);
+        solid(batch, |b| b.tube(&path, color, material))
+    })
+}
+
+/// Adds an ellipsoid with radii of 0.0001 or more; `rough` roughens its surface, 0 is smooth. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_blob(
+    batch: *mut Batch,
+    centre: GlyVec3,
+    radii: GlyVec3,
+    rough: f32,
+    color: GlyVec3,
+    material_id: u32,
+) -> bool {
+    done("gly_batch_blob", || {
+        let batch = unsafe { get_mut(batch) }?;
+        let (centre, radii, color) = (three(centre)?, three(radii)?, three(color)?);
+        within(radii.min_element(), THIN, LIMIT, "radii must be 0.0001 or more")?;
+        sane(&[rough])?;
+        let material = material(material_id)?;
+        solid(batch, |b| b.blob(centre, radii, rough, color, material))
+    })
+}
+
+/// Adds a box of half extents `half`, turned `yaw` radians about the vertical. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_block(
+    batch: *mut Batch,
+    centre: GlyVec3,
+    half: GlyVec3,
+    yaw: f32,
+    color: GlyVec3,
+    material_id: u32,
+) -> bool {
+    done("gly_batch_block", || {
+        let batch = unsafe { get_mut(batch) }?;
+        let (centre, half, color) = (three(centre)?, three(half)?, three(color)?);
+        within(half.min_element(), 0.0, LIMIT, "half extents must be 0 or more")?;
+        sane(&[yaw])?;
+        let material = material(material_id)?;
+        solid(batch, |b| b.block(centre, half, yaw, color, material))
+    })
+}
+
+/// Adds one loose character (32 to 127, 127 a filled cell) `size` high. In the UI layer `position` and `size` are
+/// window pixels. `sway` is how far wind bends it; negative makes it give its own light. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_glyph(
+    batch: *mut Batch,
+    position: GlyVec3,
+    ch: u32,
+    size: f32,
+    angle: f32,
+    sway: f32,
+    color: GlyVec3,
+) -> bool {
+    done("gly_batch_glyph", || {
+        let batch = unsafe { get_mut(batch) }?;
+        sane(&[angle, sway])?;
+        let size = within(size, 0.0, LIMIT, "a size below 0")?;
+        batch.glyph(three(position)?, character(ch)?, size, angle, sway, three(color)?);
+        Ok(())
+    })
+}
+
+/// Adds a character floating on water, which only the static world draws. `moon` is how far it lies from the moon's
+/// image, `run` its drift speed towards `flow` (radians), `shine` how brightly it mirrors. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_water_tile(
+    batch: *mut Batch,
+    position: GlyVec3,
+    ch: u32,
+    size: f32,
+    moon: GlyVec2,
+    run: f32,
+    flow: f32,
+    shine: f32,
+) -> bool {
+    done("gly_batch_water_tile", || {
+        let batch = unsafe { get_mut(batch) }?;
+        sane(&[flow, shine])?;
+        let size = within(size, 0.0, LIMIT, "a size below 0")?;
+        let run = within(run, 0.0, LIMIT, "a speed below 0")?;
+        batch.water_tile(three(position)?, character(ch)?, size, two(moon)?, run, flow, shine);
+        Ok(())
+    })
+}
+
+/// Writes NUL terminated text for the UI layer, `size` pixels high, the bottom left of its first letter at
+/// `position`. Bytes other than printable ASCII show as '?'; there are no line breaks. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_text(
+    batch: *mut Batch,
+    position: GlyVec2,
+    face_id: u32,
+    size: f32,
+    color: GlyVec3,
+    string: *const c_char,
+) -> bool {
+    done("gly_batch_text", || {
+        let batch = unsafe { get_mut(batch) }?;
+        let size = within(size, 0.0, LIMIT, "a size below 0")?;
+        let string = unsafe { words(string) }?;
+        text::print(batch, two(position)?, face(face_id)?, size, three(color)?, &string);
+        Ok(())
+    })
+}
+
+/// The width of `string` as `gly_batch_text` would write it. 0 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_text_width(face_id: u32, size: f32, string: *const c_char) -> f32 {
+    tried("gly_text_width", 0.0, || {
+        let size = within(size, 0.0, LIMIT, "a size below 0")?;
+        Ok(text::width(face(face_id)?, &unsafe { words(string) }?, size))
+    })
+}
