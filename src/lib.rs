@@ -5,6 +5,7 @@ pub use {glam, miniquad, rapier3d};
 pub mod app;
 pub mod audio;
 pub mod camera;
+mod ffi;
 mod fog;
 pub mod gamepad;
 pub mod mesh;

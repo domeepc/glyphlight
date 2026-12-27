@@ -1,0 +1,506 @@
+//! The C interface, and the only file with `unsafe extern`. `include/glyphlight.h` is generated from it.
+//!
+//! The Rust API under it trusts its caller, so everything is checked here. Refused input costs one line on stderr
+//! and the failure value. An `App` is only ever reached field by field through its pointer: `run` still holds it, and
+//! the layer pointers handed out must stay good.
+
+// What a caller must hold to is the same everywhere, and said once in `docs/C_API.md`.
+#![allow(clippy::missing_safety_doc)]
+
+use crate::app::{self, App, Config};
+use crate::audio::Audio;
+use crate::camera::Camera;
+use crate::gamepad::PadState;
+use crate::mesh::{Batch, Material, Vertex};
+use crate::physics::{Body, BodyId, BodyKind, Physics, Shape};
+use crate::renderer::{Look, Scene};
+use crate::text::{self, Face};
+use glam::{Quat, Vec2, Vec3, vec2, vec3};
+use miniquad::MouseButton;
+use std::collections::BTreeSet;
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex};
+
+/// What `gly_body_add` and `gly_body_add_mesh` give when they fail. The header defines it by hand.
+pub const GLY_NO_BODY: u64 = u64::MAX;
+
+/// The four batches rebuilt each frame, for `gly_layer`.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyLayer {
+    /// What moves, sampled from the player.
+    Actors,
+    /// What lies still, sampled from the world.
+    Still,
+    /// Close-ups, drawn large over everything but the UI.
+    Close,
+    /// Text and glyphs in window pixels, y up.
+    Ui,
+}
+
+/// The bits of `GlyInput`'s buttons.
+#[repr(u32)]
+pub enum GlyButton {
+    Left = 1,
+    Right = 2,
+    Middle = 4,
+}
+
+/// The kinds of `GlyBodyDef`.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyBody {
+    /// Never moves by itself.
+    Fixed,
+    /// Falls, and is pushed about.
+    Dynamic,
+    /// Goes only where it is sent.
+    Kinematic,
+}
+
+/// The shapes of `GlyBodyDef`, and what of `size` each reads.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyShape {
+    /// `x` is the radius.
+    Ball,
+    /// Half extents.
+    Block,
+    /// Upright: `x` is the radius, `z` half the straight part's height.
+    Capsule,
+}
+
+/// Largest magnitude of any number taken in.
+const LIMIT: f32 = 1e6;
+/// Most elements of any array taken in.
+const MOST: usize = 1 << 26;
+/// How far along x and y a world may reach. The moon's map starts at the origin, and grows with the world.
+const WORLD: f32 = 1024.0;
+const WORLD_HEIGHT: f32 = 1000.0;
+/// Smallest length that still makes a shape with finite normals.
+const THIN: f32 = 1e-4;
+
+/// Two numbers.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlyVec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A point, direction or colour (red, green, blue from 0).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlyVec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+/// A rotation. All zeros is not one; no rotation is w = 1.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlyQuat {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+/// What window `gly_run` opens.
+#[repr(C)]
+pub struct GlyConfig {
+    /// NUL terminated, copied. NULL means "glyphlight".
+    pub title: *const c_char,
+    pub width: i32,
+    pub height: i32,
+    pub fullscreen: bool,
+    /// A window that is not resizable keeps the size asked for.
+    pub resizable: bool,
+}
+
+/// What is to be seen this frame. The callback finds it filled with a plain view of the origin.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyScene {
+    /// The point in the middle of the window.
+    pub camera_target: GlyVec3,
+    /// 1 is usual, 2 twice as close. Must be within 0.01 to 100.
+    pub zoom: f32,
+    pub time: f32,
+    /// Figures keep their letters as this point moves.
+    pub player: GlyVec3,
+    pub lantern: GlyVec3,
+    /// 0 puts the lantern out.
+    pub lantern_radius: f32,
+    pub moonlight: f32,
+    /// 0 to 1: red ambient light.
+    pub dread: f32,
+    /// 0 to 1: greys the picture.
+    pub memory: f32,
+    /// Opens the view through scenery in front of the player. 0 is off, 1 usual.
+    pub cut_away: f32,
+    /// Change it when the whole picture changes, so that old light is dropped.
+    pub cut: u32,
+}
+
+/// Switches over how frames look.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyLook {
+    pub bloom: f32,
+    pub fog: f32,
+    pub antialias: bool,
+    pub boughs: bool,
+    pub lamp_tint: GlyVec3,
+    pub sky_tint: GlyVec3,
+}
+
+/// The gamepad. All zero without one, and always outside Linux.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyPad {
+    /// -1 to 1, y up.
+    pub stick: GlyVec2,
+    pub south: bool,
+    pub east: bool,
+    pub west: bool,
+    pub north: bool,
+    pub right_shoulder: bool,
+    pub start: bool,
+}
+
+/// What `gly_input` tells about the current frame.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyInput {
+    /// Frames before this one.
+    pub frame: u64,
+    /// Seconds since the last frame, at most 0.05.
+    pub dt: f32,
+    /// Sum of every `dt`.
+    pub time: f32,
+    /// Window size in pixels.
+    pub width: f32,
+    pub height: f32,
+    /// Window pixels, y up.
+    pub mouse: GlyVec2,
+    /// How far the wheel turned since the last frame.
+    pub wheel: GlyVec2,
+    /// `GlyButton` bits.
+    pub buttons_down: u32,
+    /// Those that went down since the last frame.
+    pub buttons_pressed: u32,
+    pub pad: GlyPad,
+    /// The window is closing: this is the last call, so save now.
+    pub closing: bool,
+}
+
+/// One corner of a mesh. `material` is a `GlyMaterial`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyVertex {
+    pub position: GlyVec3,
+    /// Any length above zero.
+    pub normal: GlyVec3,
+    pub color: GlyVec3,
+    pub material: u32,
+}
+
+/// One point along a tube.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyRing {
+    pub centre: GlyVec3,
+    pub radius: f32,
+}
+
+/// One square of the static world. The batch is only read.
+#[repr(C)]
+pub struct GlyChunk {
+    pub centre: GlyVec2,
+    pub batch: *const Batch,
+}
+
+/// A body to be added. Start from `gly_body_def_default`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyBodyDef {
+    /// A `GlyBody`.
+    pub kind: u32,
+    /// A `GlyShape`.
+    pub shape: u32,
+    /// Read as the shape says. What is read must be 0.001 to 10000.
+    pub size: GlyVec3,
+    pub position: GlyVec3,
+    pub rotation: GlyQuat,
+    /// 0 to 1000000.
+    pub density: f32,
+    pub friction: f32,
+    pub restitution: f32,
+}
+
+/// Where a ray met a body.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyHit {
+    pub body: u64,
+    pub distance: f32,
+    pub normal: GlyVec3,
+}
+
+/// Two bodies began or stopped touching.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyContact {
+    pub a: u64,
+    pub b: u64,
+    pub started: bool,
+}
+
+/// Sound samples, shared with the mixer while it plays them.
+pub struct GlySound(Arc<[f32]>);
+
+/// Called once a frame: read input, fill layers, write the scene. Must not throw or longjmp.
+pub type GlyFrameFn = Option<unsafe extern "C" fn(app: *mut App, user: *mut c_void, scene: *mut GlyScene)>;
+
+type Checked<T = ()> = Result<T, &'static str>;
+
+fn tried<T>(name: &str, failed: T, body: impl FnOnce() -> Checked<T>) -> T {
+    body().unwrap_or_else(|why| {
+        eprintln!("glyphlight: {name}: {why}");
+        failed
+    })
+}
+
+fn done(name: &str, body: impl FnOnce() -> Checked) -> bool {
+    tried(name, false, || body().map(|()| true))
+}
+
+unsafe fn get<'a, T>(p: *const T) -> Checked<&'a T> {
+    unsafe { p.as_ref() }.ok_or("null pointer")
+}
+
+unsafe fn get_mut<'a, T>(p: *mut T) -> Checked<&'a mut T> {
+    unsafe { p.as_mut() }.ok_or("null pointer")
+}
+
+fn some(app: *mut App) -> Checked<*mut App> {
+    if app.is_null() { Err("null app") } else { Ok(app) }
+}
+
+unsafe fn slice<'a, T>(p: *const T, n: usize) -> Checked<&'a [T]> {
+    match n {
+        0 => Ok(&[]),
+        _ if p.is_null() => Err("null array"),
+        _ if n > MOST => Err("array too long"),
+        _ => Ok(unsafe { std::slice::from_raw_parts(p, n) }),
+    }
+}
+
+/// Each finite and within `LIMIT`.
+fn sane(values: &[f32]) -> Checked {
+    let ok = values.iter().all(|v| v.abs() <= LIMIT);
+    if ok { Ok(()) } else { Err("a number is not finite or is beyond a million") }
+}
+
+fn within(value: f32, low: f32, high: f32, why: &'static str) -> Checked<f32> {
+    if (low..=high).contains(&value) { Ok(value) } else { Err(why) }
+}
+
+fn two(v: GlyVec2) -> Checked<Vec2> {
+    sane(&[v.x, v.y])?;
+    Ok(vec2(v.x, v.y))
+}
+
+fn three(v: GlyVec3) -> Checked<Vec3> {
+    sane(&[v.x, v.y, v.z])?;
+    Ok(vec3(v.x, v.y, v.z))
+}
+
+fn out2(v: Vec2) -> GlyVec2 {
+    GlyVec2 { x: v.x, y: v.y }
+}
+
+fn out3(v: Vec3) -> GlyVec3 {
+    GlyVec3 { x: v.x, y: v.y, z: v.z }
+}
+
+/// Made unit length.
+fn turn(q: GlyQuat) -> Checked<Quat> {
+    sane(&[q.x, q.y, q.z, q.w])?;
+    let q = Quat::from_xyzw(q.x, q.y, q.z, q.w);
+    if q.length_squared() < 1e-6 { Err("a rotation of no length") } else { Ok(q.normalize()) }
+}
+
+/// An enum that crossed as a number.
+fn pick<T: Copy>(all: &[T], n: u32, why: &'static str) -> Checked<T> {
+    all.get(n as usize).copied().ok_or(why)
+}
+
+fn material(m: u32) -> Checked<Material> {
+    use Material::*;
+    pick(&[Stone, Wood, Water, Ground, Cloth, Flesh, Glow, Bone], m, "no such material")
+}
+
+fn face(f: u32) -> Checked<Face> {
+    pick(&[Face::Mono, Face::Title, Face::Typed, Face::Hand], f, "no such face")
+}
+
+fn character(ch: u32) -> Checked<u8> {
+    if (32..=text::BLOCK as u32).contains(&ch) { Ok(ch as u8) } else { Err("a character outside 32 to 127") }
+}
+
+/// The atlas holds printable ASCII alone, and the text code panics on less.
+unsafe fn words(p: *const c_char) -> Checked<String> {
+    if p.is_null() {
+        return Err("null text");
+    }
+    let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
+    Ok(bytes.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '?' }).collect())
+}
+
+// --- App ---
+
+/// Opens the window and calls `frame` once a frame until it is closed, then returns true. A program can do this only
+/// once. `user` is passed back untouched. False if the input is refused or a window was opened before.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_run(config: *const GlyConfig, frame: GlyFrameFn, user: *mut c_void) -> bool {
+    done("gly_run", || {
+        let config = unsafe { get(config) }?;
+        let frame = frame.ok_or("null callback")?;
+        let side = |n: i32| if (1..=16384).contains(&n) { Ok(n) } else { Err("window sides must be 1 to 16384") };
+        let title = if config.title.is_null() {
+            Config::default().title
+        } else {
+            unsafe { CStr::from_ptr(config.title) }.to_string_lossy().into_owned()
+        };
+        let config = Config {
+            title,
+            width: side(config.width)?,
+            height: side(config.height)?,
+            fullscreen: config.fullscreen,
+            resizable: config.resizable,
+        };
+        app::run(config, move |app| {
+            let zero = GlyVec3::default();
+            let mut scene = GlyScene {
+                camera_target: zero,
+                zoom: 1.0,
+                time: app.time,
+                player: zero,
+                lantern: zero,
+                lantern_radius: 0.0,
+                moonlight: 1.0,
+                dread: 0.0,
+                memory: 0.0,
+                cut_away: 0.0,
+                cut: 0,
+            };
+            let plain = scene;
+            let app: *mut App = app;
+            unsafe { frame(app, user, &mut scene) };
+            let screen = unsafe { (*app).screen };
+            tried("the scene", None, || view(&scene, screen).map(Some))
+                .unwrap_or_else(|| view(&plain, screen).expect("the plain scene is sound"))
+        })
+    })
+}
+
+fn view(s: &GlyScene, screen: Vec2) -> Checked<Scene> {
+    sane(&[s.time, s.moonlight, s.dread, s.memory, s.cut_away])?;
+    let zoom = within(s.zoom, 0.01, 100.0, "zoom must be 0.01 to 100")?;
+    let radius = within(s.lantern_radius, 0.0, LIMIT, "the lantern's radius must be 0 or more")?;
+    Ok(Scene {
+        camera: Camera { target: three(s.camera_target)?, screen, zoom },
+        time: s.time,
+        player: three(s.player)?,
+        lantern: (three(s.lantern)?, radius),
+        moonlight: s.moonlight,
+        dread: s.dread,
+        memory: s.memory,
+        cut_away: s.cut_away,
+        cut: s.cut,
+    })
+}
+
+/// Closes the window once this frame is drawn. The callback is then called once more, with `closing` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_quit(app: *mut App) -> bool {
+    done("gly_quit", || {
+        let app = some(app)?;
+        unsafe { (*app).quit = true };
+        Ok(())
+    })
+}
+
+fn bits(held: &std::collections::HashSet<MouseButton>) -> u32 {
+    held.iter().fold(0, |bits, b| {
+        bits | match b {
+            MouseButton::Left => GlyButton::Left as u32,
+            MouseButton::Right => GlyButton::Right as u32,
+            MouseButton::Middle => GlyButton::Middle as u32,
+            MouseButton::Unknown => 0,
+        }
+    })
+}
+
+/// Writes this frame's clock, window, mouse and gamepad to `out`. False, and `out` untouched, on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_input(app: *mut App, out: *mut GlyInput) -> bool {
+    done("gly_input", || {
+        let app = some(app)?;
+        let out = unsafe { get_mut(out) }?;
+        unsafe {
+            let PadState { stick, south, east, west, north, right_shoulder, start } = (*app).pad;
+            *out = GlyInput {
+                frame: (*app).frame,
+                dt: (*app).dt,
+                time: (*app).time,
+                width: (*app).screen.x,
+                height: (*app).screen.y,
+                mouse: out2((*app).mouse),
+                wheel: out2((*app).wheel),
+                buttons_down: bits(&(*app).buttons.held),
+                buttons_pressed: bits(&(*app).buttons.pressed),
+                pad: GlyPad { stick: out2(stick), south, east, west, north, right_shoulder, start },
+                closing: (*app).closing,
+            };
+        }
+        Ok(())
+    })
+}
+
+/// Whether the key (a `GlyKey`) is held. False for an unknown key or a null app.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_key_down(app: *mut App, key: u32) -> bool {
+    tried("gly_key_down", false, || {
+        let app = some(app)?;
+        Ok(unsafe { &(*app).keys.held }.iter().any(|&k| k as u32 == key))
+    })
+}
+
+/// Whether the key went down since the last frame. A repeating key does not count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_key_pressed(app: *mut App, key: u32) -> bool {
+    tried("gly_key_pressed", false, || {
+        let app = some(app)?;
+        Ok(unsafe { &(*app).keys.pressed }.iter().any(|&k| k as u32 == key))
+    })
+}
+
+/// Writes this frame to `path` (UTF-8, copied) as a PPM picture, once it is drawn. A file that cannot be written is
+/// reported on stderr then. False on null or bad UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_save_frame(app: *mut App, path: *const c_char) -> bool {
+    done("gly_save_frame", || {
+        let app = some(app)?;
+        if path.is_null() {
+            return Err("null path");
+        }
+        let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| "the path is not UTF-8")?;
+        unsafe { (*app).save_to = Some(path.into()) };
+        Ok(())
+    })
+}
