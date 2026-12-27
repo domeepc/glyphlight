@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The C interface from Python: a ball falls on a floor, without a window.
+"""The C interface from Python: a ball falls on a floor and a cloth hangs, without a window.
 
 Build the library first (`cargo build`); give its path if it is elsewhere.
 """
@@ -22,6 +22,11 @@ class Quat(c.Structure):
 class BodyDef(c.Structure):
     _fields_ = [("kind", c.c_uint32), ("shape", c.c_uint32), ("size", Vec3), ("position", Vec3),
                 ("rotation", Quat), ("density", c.c_float), ("friction", c.c_float), ("restitution", c.c_float)]
+
+
+class ClothDef(c.Structure):
+    _fields_ = [("corner", Vec3), ("across", Vec3), ("down", Vec3), ("cols", c.c_uint32), ("rows", c.c_uint32),
+                ("weight", c.c_float), ("stiffness", c.c_float), ("friction", c.c_float)]
 
 
 class Vertex(c.Structure):
@@ -48,6 +53,11 @@ body_add_mesh = declare("gly_body_add_mesh", c.c_uint64, c.c_void_p, c.c_void_p)
 body_transform = declare("gly_body_transform", c.c_bool, c.c_void_p, c.c_uint64,
                          c.POINTER(Vec3), c.POINTER(Quat))
 
+cloth_def = declare("gly_cloth_def_default", ClothDef)
+cloth_add = declare("gly_cloth_add", c.c_uint64, c.c_void_p, c.POINTER(ClothDef))
+cloth_hold = declare("gly_cloth_hold", c.c_bool, c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.c_uint64)
+cloth_point = declare("gly_cloth_point", c.c_bool, c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.POINTER(Vec3))
+
 GROUND = 3
 NO_BODY = 2**64 - 1
 
@@ -64,12 +74,22 @@ ball = body_def()
 ball.position = Vec3(5, 5, 3)
 ball = body_add(physics, c.byref(ball))
 assert ball != NO_BODY
+
+cloth = cloth_def()
+cloth.corner = Vec3(2, 2, 3)
+cloth = cloth_add(physics, c.byref(cloth))
+# Held in the air by both ends of its first row.
+assert cloth_hold(physics, cloth, 0, 0, NO_BODY) and cloth_hold(physics, cloth, 15, 0, NO_BODY)
 for _ in range(180):
     assert physics_step(physics, 1 / 60)
 
 at, turned = Vec3(), Quat()
 assert body_transform(physics, ball, c.byref(at), c.byref(turned))
 assert abs(at.z - 0.5) < 0.02, at.z
+
+hem = Vec3()
+assert cloth_point(physics, cloth, 8, 15, c.byref(hem))
+assert abs(hem.z - 2) < 0.2, hem.z
 
 # Bad input is refused with a line on stderr, never a crash.
 assert body_add(physics, None) == NO_BODY
