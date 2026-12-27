@@ -212,6 +212,35 @@ impl Physics {
     pub fn move_to(&mut self, body: BodyId, position: Vec3) -> bool {
         self.body(body).map(|b| b.set_next_kinematic_translation(there(position))).is_some()
     }
+
+    /// Walks a kinematic body `by`, sliding along what it cannot pass and shoving what it can. It climbs no
+    /// steps and feels no gravity but what is in `by`. Returns whether it stands on something; `None` if there
+    /// is no such body or it has no shape.
+    pub fn move_character(&mut self, body: BodyId, by: Vec3, dt: f32) -> Option<bool> {
+        let handle = body.handle();
+        let found = self.world.bodies.get(handle)?;
+        // Not from where it is: moves made since the last step would be lost.
+        let from = *found.next_position();
+        let collider = self.world.colliders.get(*found.colliders().first()?)?;
+        let (shape, mass) = (collider.shared_shape().clone(), collider.mass());
+        let controller = KinematicCharacterController { up: there(Vec3::Z), ..Default::default() };
+        let filter = QueryFilter::default().exclude_rigid_body(handle);
+        let mut hits = Vec::new();
+        let queries = self.world.query_pipeline_with_filter(filter);
+        let moved = controller.move_shape(dt, &queries, &*shape, &from, there(by), |hit| hits.push(hit));
+        if dt > 0.0 {
+            let world = &mut self.world;
+            let mut queries = world.broad_phase.as_query_pipeline_mut(
+                world.narrow_phase.query_dispatcher(),
+                &mut world.bodies,
+                &mut world.colliders,
+                filter,
+            );
+            controller.solve_character_collision_impulses(dt, &mut queries, &*shape, mass, &hits);
+        }
+        self.world.bodies[handle].set_next_kinematic_translation(from.translation + moved.translation);
+        Some(moved.grounded)
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +258,11 @@ mod tests {
         for _ in 0..(seconds / STEP) as usize {
             physics.step(STEP);
         }
+    }
+
+    fn walker(physics: &mut Physics, position: Vec3) -> BodyId {
+        let shape = Shape::Capsule { half: 0.4, radius: 0.3 };
+        physics.add(&Body { kind: BodyKind::Kinematic, shape, position, ..Default::default() })
     }
 
     #[test]
@@ -249,5 +283,67 @@ mod tests {
         batch.sheet(vec2(0.0, 0.0), 1.0, 1, Material::Water, |_| (0.0, Vec3::ONE));
         batch.sheet(vec2(0.0, 0.0), 1.0, 1, Material::Ground, |_| (0.0, Vec3::ZERO));
         assert!(Physics::new(Vec3::ZERO).add_mesh(&batch).is_none());
+    }
+
+    #[test]
+    fn a_character_stops_at_a_wall_and_climbs_nothing() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        floor(&mut physics);
+        // Waist high.
+        let wall = Body {
+            kind: BodyKind::Fixed,
+            shape: Shape::Block(vec3(0.5, 5.0, 0.5)),
+            position: vec3(8.0, 5.0, 0.5),
+            ..Default::default()
+        };
+        physics.add(&wall);
+        let him = walker(&mut physics, vec3(5.0, 5.0, 0.72));
+        physics.step(STEP);
+        for _ in 0..180 {
+            assert_eq!(physics.move_character(him, vec3(3.0, 0.0, -3.0) * STEP, STEP), Some(true));
+            physics.step(STEP);
+        }
+        let at = physics.transform(him).unwrap().0;
+        assert!((at.x - 7.2).abs() < 0.05 && (at.z - 0.71).abs() < 0.05, "{at}");
+    }
+
+    #[test]
+    fn a_character_shoves_what_is_in_the_way() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        floor(&mut physics);
+        let crate_ = Body {
+            shape: Shape::Block(Vec3::splat(0.36)),
+            position: vec3(7.0, 5.0, 0.36),
+            density: 0.4,
+            ..Default::default()
+        };
+        let crate_ = physics.add(&crate_);
+        let him = walker(&mut physics, vec3(5.0, 5.0, 0.72));
+        physics.step(STEP);
+        for _ in 0..180 {
+            physics.move_character(him, vec3(2.6, 0.0, -4.0) * STEP, STEP);
+            physics.step(STEP);
+        }
+        let (him, crate_) = (physics.transform(him).unwrap().0, physics.transform(crate_).unwrap().0);
+        assert!(crate_.x > 9.0 && him.x > 8.0, "{him} {crate_}");
+    }
+
+    #[test]
+    fn frame_rate_does_not_change_how_far_things_get() {
+        let after_a_second = |hz: u32| {
+            let mut physics = Physics::new(Vec3::ZERO);
+            let ball = physics.add(&Body::default());
+            physics.set_velocity(ball, Vec3::X);
+            let him = walker(&mut physics, vec3(0.0, 9.0, 0.0));
+            for _ in 0..hz {
+                physics.move_character(him, Vec3::X / hz as f32, 1.0 / hz as f32);
+                physics.step(1.0 / hz as f32);
+            }
+            // Any move after the last step is taken by one more.
+            physics.step(STEP);
+            (physics.transform(ball).unwrap().0.x, physics.transform(him).unwrap().0.x)
+        };
+        let (slow, fast) = (after_a_second(60), after_a_second(144));
+        assert!((slow.0 - fast.0).abs() < 0.03 && (slow.1 - 1.0).abs() < 1e-3 && (fast.1 - 1.0).abs() < 1e-3);
     }
 }
