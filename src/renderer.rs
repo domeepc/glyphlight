@@ -408,6 +408,12 @@ fn foreground(camera: &Camera, time: f32) -> Vec<Glyph> {
     out
 }
 
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Renderer {
     pub fn new() -> Self {
         #[cfg(target_os = "macos")]
