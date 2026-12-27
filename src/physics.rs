@@ -253,6 +253,55 @@ impl Physics {
         (sheet.user_data != 0).then_some((handle, sheet))
     }
 
+    fn point(&self, cloth: BodyId, col: usize, row: usize) -> Option<(SoftBodyHandle, usize)> {
+        let (handle, sheet) = self.sheet(cloth)?;
+        let cols = columns(sheet);
+        let inside = col < cols && row < sheet.particles().len() / cols;
+        inside.then(|| (handle, row * cols + col))
+    }
+
+    /// Holds a point of a cloth where it is: fixed in the air (`None`), or to a body, which carries it along and
+    /// feels its pull. A new hold replaces the old. False if there is no such point or body, or `to` is a cloth.
+    pub fn hold(&mut self, cloth: BodyId, col: usize, row: usize, to: Option<BodyId>) -> bool {
+        if to.is_some_and(|b| self.world.bodies.get(b.handle()).is_none_or(|b| b.is_soft_frame())) {
+            return false;
+        }
+        let Some((handle, i)) = self.point(cloth, col, row) else { return false };
+        let sheet = &mut self.world.soft_bodies[handle];
+        sheet.detach_particle(i);
+        sheet.set_particle_pinned(i, to.is_none());
+        if let Some(body) = to {
+            sheet.attach_particle(i, body.handle(), &self.world.bodies);
+        }
+        true
+    }
+
+    /// Moves a point held in the air to `at`, where the next step takes it. False for any other point.
+    pub fn move_hold(&mut self, cloth: BodyId, col: usize, row: usize, at: Vec3) -> bool {
+        let Some((handle, i)) = self.point(cloth, col, row) else { return false };
+        let sheet = &mut self.world.soft_bodies[handle];
+        let held = sheet.particles()[i].is_pinned();
+        if held {
+            sheet.set_particle_kinematic_target(i, there(at));
+        }
+        held
+    }
+
+    /// Lets a point go. True also if nothing held it.
+    pub fn release(&mut self, cloth: BodyId, col: usize, row: usize) -> bool {
+        let Some((handle, i)) = self.point(cloth, col, row) else { return false };
+        let sheet = &mut self.world.soft_bodies[handle];
+        sheet.detach_particle(i);
+        sheet.set_particle_pinned(i, false);
+        true
+    }
+
+    /// Where a point of a cloth is.
+    pub fn cloth_point(&self, cloth: BodyId, col: usize, row: usize) -> Option<Vec3> {
+        let (handle, i) = self.point(cloth, col, row)?;
+        Some(back(self.world.soft_bodies[handle].particles()[i].position()))
+    }
+
     /// False if there is no such body, as with all that follows.
     pub fn remove(&mut self, body: BodyId) -> bool {
         self.world.remove_body(body.handle()).is_some()
