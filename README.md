@@ -27,7 +27,7 @@ Walk with WASD or the arrows, drop a ball with Space. Building needs Rust, a C c
 From Rust, in `Cargo.toml`:
 
 ```toml
-glyphlight = { path = "../glyphlight" } # or git = "<address of this repository>"
+glyphlight = "0.1"
 ```
 
 Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are
@@ -50,4 +50,5 @@ examples in [C++](examples/demo.cpp) and [Python](examples/physics.py).
 ## Licences
 
 The four fonts in `assets/fonts` carry their own licences, next to them; a program that includes the engine must ship
-these and the licences of the crates it uses. The engine itself has no licence yet.
+these and the licences of the crates it uses. The engine itself is under [MIT](LICENSE-MIT) or
+[Apache 2.0](LICENSE-APACHE), whichever you choose.
