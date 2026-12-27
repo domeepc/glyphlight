@@ -393,7 +393,8 @@ impl Physics {
     }
 
     /// Walks a kinematic body `by`, sliding along what it cannot pass and shoving what it can. It climbs no
-    /// steps and feels no gravity but what is in `by`. Returns whether it stands on something; `None` if there is no such body, it is a cloth or it has no shape.
+    /// steps and feels no gravity but what is in `by`. Cloth does not stop it, but is pushed aside by the step.
+    /// Returns whether it stands on something; `None` if there is no such body, it is a cloth or it has no shape.
     pub fn move_character(&mut self, body: BodyId, by: Vec3, dt: f32) -> Option<bool> {
         let handle = body.handle();
         let found = self.world.bodies.get(handle).filter(|b| !b.is_soft_frame())?;
@@ -402,7 +403,9 @@ impl Physics {
         let collider = self.world.colliders.get(*found.colliders().first()?)?;
         let (shape, mass) = (collider.shared_shape().clone(), collider.mass());
         let controller = KinematicCharacterController { up: there(Vec3::Z), ..Default::default() };
-        let filter = QueryFilter::default().exclude_rigid_body(handle);
+        // Or a walker would be stopped by his own cape.
+        let solid = |_: ColliderHandle, c: &Collider| c.deformable_mesh_ref().is_none();
+        let filter = QueryFilter::default().exclude_rigid_body(handle).predicate(&solid);
         let mut hits = Vec::new();
         let queries = self.world.query_pipeline_with_filter(filter);
         let moved = controller.move_shape(dt, &queries, &*shape, &from, there(by), |hit| hits.push(hit));
@@ -580,6 +583,35 @@ mod tests {
     }
 
     #[test]
+    fn a_cape_follows_its_walker_and_falls_when_he_is_gone() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        floor(&mut physics);
+        let him = walker(&mut physics, vec3(3.0, 5.0, 0.72));
+        // Behind his shoulders, and walked into when he turns back.
+        let cape =
+            Cloth { corner: vec3(2.65, 4.6, 1.3), across: Vec3::Y * 0.8, cols: 9, rows: 9, ..Default::default() };
+        let cape = physics.add_cloth(&cape);
+        assert!(physics.hold(cape, 0, 0, Some(him)) && physics.hold(cape, 8, 0, Some(him)));
+        physics.step(STEP);
+        for (way, frames) in [(1.0, 180), (-1.0, 90)] {
+            let start = physics.transform(him).unwrap().0.x;
+            for _ in 0..frames {
+                physics.move_character(him, vec3(2.0 * way, 0.0, -3.0) * STEP, STEP).unwrap();
+                physics.step(STEP);
+            }
+            physics.step(STEP);
+            let gone = (physics.transform(him).unwrap().0.x - start) * way;
+            assert!((gone - 2.0 * frames as f32 * STEP).abs() < 0.1, "{gone}");
+            let top = physics.cloth_point(cape, 0, 0).unwrap();
+            assert!(top.distance(physics.transform(him).unwrap().0) < 0.9, "{top}");
+        }
+        assert!(points(&physics, cape).iter().all(|p| p.z > 0.0 && p.is_finite()));
+        assert!(physics.remove(him));
+        run(&mut physics, 4.0);
+        assert!(points(&physics, cape).iter().all(|p| p.z < 0.3), "{:?}", points(&physics, cape));
+    }
+
+    #[test]
     fn wind_moves_every_cloth_downwind_and_no_body() {
         let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
         let ball = physics.add(&Body { kind: BodyKind::Dynamic, position: vec3(9.0, 9.0, 9.0), ..Default::default() });
@@ -594,6 +626,18 @@ mod tests {
         run(&mut physics, 2.0);
         assert!(flags.iter().all(|&f| physics.cloth_point(f, 4, 8).unwrap().y > 0.4));
         assert!(physics.transform(ball).unwrap().0.y == 9.0);
+    }
+
+    #[test]
+    fn a_walker_is_not_stopped_by_cloth() {
+        let mut physics = Physics::new(Vec3::ZERO);
+        let him = walker(&mut physics, vec3(5.0, 3.0, 1.0));
+        square(&mut physics, vec3(4.5, 5.0, 1.5), Vec3::NEG_Z);
+        physics.step(STEP);
+        // Right through it in one move: only a later step parts it.
+        physics.move_character(him, Vec3::Y * 4.0, STEP);
+        physics.step(STEP);
+        assert!((physics.transform(him).unwrap().0.y - 7.0).abs() < 1e-3);
     }
 
     #[test]
