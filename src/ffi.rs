@@ -836,3 +836,82 @@ pub unsafe extern "C" fn gly_text_width(face_id: u32, size: f32, string: *const 
         Ok(text::width(face(face_id)?, &unsafe { words(string) }?, size))
     })
 }
+
+// --- Sound ---
+
+/// A sound of `n` mono samples, 44100 to the second, copied. The caller's until `gly_sound_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_sound_new(samples: *const f32, n: usize) -> *mut GlySound {
+    tried("gly_sound_new", null_mut(), || {
+        let samples = unsafe { slice(samples, n) }?;
+        if samples.is_empty() {
+            return Err("a sound needs samples");
+        }
+        sane(samples)?;
+        Ok(Box::into_raw(Box::new(GlySound(samples.into()))))
+    })
+}
+
+/// Frees a sound. It plays on if it is playing. NULL does nothing; never free one twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_sound_free(sound: *mut GlySound) {
+    if !sound.is_null() {
+        drop(unsafe { Box::from_raw(sound) });
+    }
+}
+
+/// Opens the sound device with `n` looping sounds, silent until `gly_loop` raises them. Opening again replaces all
+/// that. Without a device all sound calls still succeed and nothing is heard. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_audio_open(app: *mut App, loops: *const *const GlySound, n: usize) -> bool {
+    done("gly_audio_open", || {
+        let app = some(app)?;
+        let loops = unsafe { slice(loops, n) }?
+            .iter()
+            .map(|&s| Ok(unsafe { get(s) }?.0.clone()))
+            .collect::<Checked<Vec<_>>>()?;
+        unsafe { (*app).audio = Some(Audio::open(loops)) };
+        Ok(())
+    })
+}
+
+unsafe fn opened<'a>(app: *mut App) -> Checked<&'a Audio> {
+    let app = some(app)?;
+    unsafe { (*app).audio.as_ref() }.ok_or("gly_audio_open was not called")
+}
+
+fn level(gain: f32) -> Checked<f32> {
+    within(gain, 0.0, LIMIT, "a gain below 0")
+}
+
+/// Plays a sound once. `pan` is -1 (left) to 1. False on bad input or before `gly_audio_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_play(app: *mut App, sound: *const GlySound, gain: f32, pan: f32) -> bool {
+    done("gly_play", || {
+        let audio = unsafe { opened(app) }?;
+        sane(&[pan])?;
+        audio.play(unsafe { get(sound) }?.0.clone(), level(gain)?, pan);
+        Ok(())
+    })
+}
+
+/// Sets the loudness and place of loop `slot`, its position in the array given to `gly_audio_open`. A slot that is
+/// not there is ignored. False on bad input or before `gly_audio_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_loop(app: *mut App, slot: u32, gain: f32, pan: f32) -> bool {
+    done("gly_loop", || {
+        let audio = unsafe { opened(app) }?;
+        sane(&[pan])?;
+        audio.set_loop(slot as usize, level(gain)?, pan);
+        Ok(())
+    })
+}
+
+/// Sets the loudness of everything. False on bad input or before `gly_audio_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_volume(app: *mut App, gain: f32) -> bool {
+    done("gly_volume", || {
+        unsafe { opened(app) }?.set_master(level(gain)?);
+        Ok(())
+    })
+}
