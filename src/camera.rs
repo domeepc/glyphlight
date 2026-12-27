@@ -8,7 +8,7 @@ pub const AWAY: Vec2 = Vec2::new(std::f32::consts::FRAC_1_SQRT_2, std::f32::cons
 
 /// World units visible from the bottom to the top of the window.
 const VIEW_UNITS: f32 = 10.5;
-/// Height of the tallest trees.
+/// The tallest anything standing may be: what is off the window is culled, and mirrored, by this height.
 pub const TALL: f32 = 8.0;
 
 #[derive(Clone, Copy)]

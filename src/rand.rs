@@ -1,4 +1,4 @@
-//! Deterministic randomness: the same seed always grows the same wood.
+//! Deterministic randomness: the same seed always gives the same world.
 use glam::Vec2;
 
 pub struct Rng(u32);

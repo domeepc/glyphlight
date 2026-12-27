@@ -58,7 +58,7 @@ pub struct Batch {
 pub struct Layers {
     /// Sampled from the player.
     pub actors: Batch,
-    /// Sampled from the world, so that what stays put does not crawl while he walks.
+    /// Sampled from the world, so that what stays put does not crawl while the player walks.
     pub still: Batch,
     /// Shown large: solids only, drawn as characters picked by their shape, over everything but the UI.
     pub close: Batch,
