@@ -78,7 +78,7 @@ int main() {
 }
 ```
 
-`examples/demo.cpp` shows bodies, a walking character, sound and loose glyphs. `examples/physics.py` calls the
+`examples/demo.cpp` shows bodies, cloth, a walking character, sound and loose glyphs. `examples/physics.py` calls the
 library from Python without a window. In other languages, declare every argument and return type. Pointers and body
 ids are 64 bits wide.
 
@@ -152,6 +152,14 @@ ids are 64 bits wide.
 | | `gly_character_move` | Walks a kinematic body, sliding along walls |
 | | `gly_ray_cast` | First body along a ray |
 | | `gly_next_contact` | Bodies that began or stopped touching |
+| Cloth | `gly_cloth_def_default` | A cloth to start from |
+| | `gly_cloth_add` | Adds a sheet of cloth |
+| | `gly_cloth_hold` | Holds a point to a body, or in the air (`GLY_NO_BODY`) |
+| | `gly_cloth_move_hold` | Moves a point held in the air |
+| | `gly_cloth_release` | Lets a point go |
+| | `gly_cloth_point` | Where a point is |
+| | `gly_cloth_draw` | Models it into a batch |
+| | `gly_physics_wind` | Sets the wind, which blows cloth only |
 
 ## Failure
 
@@ -167,10 +175,23 @@ Refused input includes:
 - rotations of all zeros (start from `gly_body_def_default`)
 - body sizes outside 0.001 to 10000
 - `gly_body_move` and `gly_character_move` on a body that is not kinematic
+- `gly_body_set_transform`, `gly_body_set_velocity` and `gly_body_impulse` on a cloth
+- cloth of fewer than 2 or more than 32 points a way, points closer than 0.02, edges longer than 100 or parallel,
+  a weight outside 0.01 to 1000, a stiffness outside 0 to 60
+- a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
+- wind longer than 50
 
 A scene with bad numbers is replaced by a plain view of the origin.
 
 A bad pointer that is not null cannot be detected. Neither can a `bool` that is not 0 or 1.
+
+## Cloth
+
+A cloth is a grid of points, named by column (along `across`) and row (along `down`). The physics world owns it. Its id
+is a body id: `gly_body_remove` frees it, `gly_body_transform` gives its middle, and rays and contacts report it. Model
+it anew each frame with `gly_cloth_draw`. It and dynamic bodies shove each other, a walking character passes into it and
+parts it, and it passes through itself and other cloth. It sleeps only in still air. Removing the body that holds it
+lets it fall.
 
 ## Limits
 
@@ -180,6 +201,8 @@ A bad pointer that is not null cannot be detected. Neither can a `bool` that is 
 - Characters 32 to 127 only. Other bytes in text show as `?`.
 - Gamepads work only on Linux.
 - A ray or a character sees bodies as of the last step. Before the first step it sees none.
+- A cloth of 16 by 16 points is cheap; 32 by 32 lying on things can take several milliseconds a step, and stretches
+  more when it moves fast.
 - Without a sound device the sound calls succeed and nothing is heard.
 
 ## Versions
