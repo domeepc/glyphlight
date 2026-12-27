@@ -5,3 +5,4 @@ pub use {glam, miniquad};
 pub mod camera;
 pub mod mesh;
 pub mod rand;
+pub mod text;
