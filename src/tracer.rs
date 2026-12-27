@@ -59,6 +59,12 @@ impl Work {
         self.patches.clear();
     }
 
+    /// Lets go of the light so far, or after a cut the last picture's would fade out over the new one.
+    pub fn forget(&mut self) {
+        self.light.forget();
+        self.mist.forget();
+    }
+
     /// Traces `frame`: all round the lantern, the mist, the probes and the figures' shadows from the moon.
     pub fn run(&mut self) {
         let Some(Frame { lamp: (from, radius), colour, centre, time, turn, .. }) = self.frame else { return };
@@ -163,5 +169,39 @@ mod tests {
         assert!(!old.fits(&Frame { centre: old.centre + 2.0, ..old }));
         assert!(!old.fits(&Frame { time: old.time - 0.1, ..old }));
         assert!(!old.fits(&Frame { cut: 1, ..old }));
+    }
+
+    #[test]
+    fn after_a_cut_nothing_is_left_of_the_old_light() {
+        let mut wood = Batch::default();
+        wood.block(vec3(5.0, 4.0, 1.0), Vec3::splat(0.5), 0.0, Vec3::ONE, Material::Wood);
+        let wood = [(Vec2::ZERO, wood)];
+        let frame = |x: f32, time| Frame {
+            lamp: (vec3(x, 4.0, 1.0), 8.0),
+            colour: Vec3::ONE,
+            centre: vec2(4.0, 4.0),
+            time,
+            cut: 0,
+            turn: 0.0,
+        };
+        let lit = |frames: &[Frame], forget: bool| {
+            let mut work = Work::default();
+            work.load(Light::new(&wood));
+            for (i, &frame) in frames.iter().enumerate() {
+                if i > 0 && forget {
+                    work.forget();
+                }
+                work.frame = Some(frame);
+                work.run();
+            }
+            (work.light.probe_texels().to_vec(), work.mist.texels)
+        };
+        // The lamp a little way on, as in a cut to the same place, a sixtieth of a second later.
+        let (before, after) = (frame(3.0, 1.0), frame(2.5, 1.0 + 1.0 / 60.0));
+        let alone = lit(&[after], false);
+        let (kept, cut) = (lit(&[before, after], false), lit(&[before, after], true));
+        assert!(kept.0 != alone.0 && kept.1 != alone.1, "light eases while nothing is cut");
+        assert!(cut.0 == alone.0, "bounced light");
+        assert!(cut.1 == alone.1, "mist");
     }
 }

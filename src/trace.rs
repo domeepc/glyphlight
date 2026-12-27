@@ -402,6 +402,11 @@ impl Light {
         });
     }
 
+    /// See `Probes::forget`.
+    pub fn forget(&mut self) {
+        self.probes.forget();
+    }
+
     /// This frame's probes round `centre`, lit by the lantern as last traced. RGBA, see `probes`.
     pub fn trace_probes(&mut self, centre: Vec2, lamp: (Vec3, f32, Vec3), time: f32) -> &[u8] {
         self.probes.update(&self.trees, &self.lantern, centre, lamp, time)

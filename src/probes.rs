@@ -105,11 +105,17 @@ fn bounce(probe: &Probe, map: &[u8], (from, radius, color): (Vec3, f32, Vec3)) -
 }
 
 impl Probes {
+    /// The next `update` keeps nothing of the light so far.
+    pub fn forget(&mut self) {
+        self.time = f32::NEG_INFINITY;
+    }
+
     /// Traces the columns that are new round `centre`, relights all, and gives the image of them,
     /// `SIDE * LAYERS` wide and `SIDE` high: RGB the square root of the bounce, A the open sky.
     pub fn update(&mut self, trees: &[Bvh], map: &[u8], centre: Vec2, lamp: (Vec3, f32, Vec3), time: f32) -> &[u8] {
-        // Eases a fifth of the way each sixtieth of a second, whatever the frame rate.
-        let ease = 1.0 - 0.8f32.powf((time - self.time).clamp(0.0, 0.25) * 60.0);
+        // Eases a fifth of the way each sixtieth of a second, whatever the frame rate. After `forget`, all of it.
+        let since = time - self.time;
+        let ease = if since.is_finite() { 1.0 - 0.8f32.powf(since.clamp(0.0, 0.25) * 60.0) } else { 1.0 };
         self.time = time;
         self.columns.resize(SIDE * SIDE, Column::default());
         self.texels.resize(SIDE * SIDE * LAYERS * 4, 0);

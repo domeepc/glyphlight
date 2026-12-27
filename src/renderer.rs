@@ -896,6 +896,7 @@ impl Renderer {
         self.upload();
         if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
             self.aim(now, actors);
+            self.tracer.work().forget();
             self.tracer.work().run();
             self.upload();
         }

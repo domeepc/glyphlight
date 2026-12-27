@@ -25,6 +25,13 @@ pub struct Fog {
     time: f32,
 }
 
+impl Fog {
+    /// The next `fill` keeps nothing of the light so far.
+    pub fn forget(&mut self) {
+        self.time = f32::NEG_INFINITY;
+    }
+}
+
 /// Sums the light of the lantern at `from` as its map was last traced.
 pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32, turn: f32) {
     let lamp = from.truncate();
