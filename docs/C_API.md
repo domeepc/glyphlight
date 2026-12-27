@@ -36,9 +36,13 @@ The static library also needs system frameworks. This command lists them. It was
 cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs
 ```
 
-### Windows (not tested)
+### Windows (compiles, never run)
 
-The build should make `glyphlight.dll` with `glyphlight.dll.lib`, and the static `glyphlight.lib`. Link the first
+The library was cross-compiled for `x86_64-pc-windows-gnu`. That needs a workaround: `maudio-sys` ships C enums of
+the wrong sign for this target, so its `pregen_bindings/miniaudio-*/x86_64-pc-windows-gnu.rs` must first be replaced
+by the `-msvc.rs` file next to it. The Microsoft toolchain should not need this; it was not tried.
+
+With the Microsoft toolchain the build should make `glyphlight.dll` with `glyphlight.dll.lib`, and the static `glyphlight.lib`. Link the first
 import library and put the DLL next to the program. For the static library, run the command above to list what else
 to link.
 
