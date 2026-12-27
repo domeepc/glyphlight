@@ -9,6 +9,7 @@ pub mod mesh;
 mod metal;
 pub mod probes;
 pub mod rand;
+pub mod renderer;
 pub mod text;
 pub mod trace;
 mod tracer;
