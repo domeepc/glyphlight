@@ -1,4 +1,4 @@
-// A courtyard at night, through the C interface alone: a walker with a lantern among falling balls.
+// A courtyard at night, through the C interface alone: a walker with a lantern among falling balls, and a banner.
 //
 // Walk with WASD or the arrows, Space drops another ball, Escape leaves.
 // demo --shot <file.ppm> [<width>x<height>] saves one picture and exits.
@@ -35,6 +35,8 @@ struct Demo {
     GlyBatch *ground = gly_batch_new();
     GlySound *tap = nullptr;
     uint64_t walker = GLY_NO_BODY;
+    uint64_t banner = GLY_NO_BODY;
+    float clock = 0.0f;  // Seconds gone by, for the gusts.
     std::vector<Ball> balls;
     unsigned seed = 11;
 
@@ -70,7 +72,22 @@ struct Demo {
         balls.push_back({gly_body_add(physics, &def), radius, colors[balls.size() % 3]});
     }
 
-    // The paved ground, a wall, two lamps and some trees.
+    // Held at four points of its top, closer together than it is wide, so that it hangs in folds.
+    void hang_banner() {
+        GlyClothDef def = gly_cloth_def_default();
+        def.corner = at(1.175f, 3.6f, 3.27f);
+        def.across = {2.0f * DIAGONAL, -2.0f * DIAGONAL, 0.0f};
+        def.down = {0.0f, 0.0f, -1.6f};
+        def.cols = def.rows = 14;
+        def.stiffness = 1.0f;
+        banner = gly_cloth_add(physics, &def);
+        for (uint32_t col : {0u, 4u, 9u, 13u}) {
+            gly_cloth_hold(physics, banner, col, 0, GLY_NO_BODY);
+            gly_cloth_move_hold(physics, banner, col, 0, at(2.175f + (col / 13.0f - 0.5f) * 1.35f, 3.6f, 3.27f));
+        }
+    }
+
+    // The paved ground, a wall, the banner's posts, two lamps and some trees.
     void build() {
         constexpr int CELLS = 96;
         constexpr float SIDE = 48.0f;
@@ -103,6 +120,13 @@ struct Demo {
             gly_batch_block(ground, at(i * 0.95f, 4.2f, height * 0.5f), {0.45f, 0.3f, height * 0.5f}, yaw,
                             {0.32f, 0.32f, 0.34f}, GLY_MATERIAL_STONE);
         }
+        const GlyVec3 wood = {0.46f, 0.33f, 0.2f};
+        for (float right : {1.35f, 3.0f}) {
+            const GlyRing post[] = {{at(right, 3.6f, 0.0f), 0.14f}, {at(right, 3.6f, 3.4f), 0.08f}};
+            gly_batch_tube(ground, post, 2, wood, GLY_MATERIAL_WOOD);
+        }
+        const GlyRing bar[] = {{at(1.35f, 3.6f, 3.33f), 0.05f}, {at(3.0f, 3.6f, 3.33f), 0.05f}};
+        gly_batch_tube(ground, bar, 2, wood, GLY_MATERIAL_WOOD);
         const GlyVec3 glows[] = {{0.35f, 0.9f, 1.0f}, {1.0f, 0.45f, 0.8f}};
         for (int i = 0; i < 2; ++i) {
             const GlyVec3 foot = at(i == 0 ? -3.6f : 3.7f, 2.8f, 0.0f);
@@ -147,6 +171,7 @@ struct Demo {
         def.position = at(-4.0f, -0.8f, 0.91f);
         def.density = 8.0f;  // How hard he shoves.
         walker = gly_body_add(physics, &def);
+        hang_banner();
         for (int i = 0; i < 14; ++i) drop_ball(1.0f + i * 0.7f);
     }
 
@@ -205,6 +230,11 @@ struct Demo {
 
         const float length = std::hypot(right, away);
         const float speed = length > 0.0f ? 2.6f * dt / length : 0.0f;
+        // Gusts from behind the wall: cloth hardly flutters in a steady wind.
+        clock += dt;
+        const float gust = 2.0f + 1.6f * std::sin(clock * 2.3f);
+        const float side = 1.5f * std::sin(clock * 1.3f);
+        gly_physics_wind(physics, {(side - gust) * DIAGONAL, (-side - gust) * DIAGONAL, 0.0f});
         gly_physics_step(physics, dt);
         gly_character_move(physics, walker,
                            {(right + away) * DIAGONAL * speed, (away - right) * DIAGONAL * speed, -4.0f * dt}, dt,
@@ -214,6 +244,7 @@ struct Demo {
             if (contact.started && !shot) gly_play(app, tap, 0.15f, 0.0f);
 
         const GlyVec3 foot = model(gly_layer(app, GLY_LAYER_ACTORS));
+        gly_cloth_draw(physics, banner, gly_layer(app, GLY_LAYER_ACTORS), {0.75f, 0.09f, 0.07f}, GLY_MATERIAL_CLOTH);
         const GlyVec3 lantern = add(foot, {0.45f, 0.1f, 0.95f});
         gly_batch_blob(gly_layer(app, GLY_LAYER_ACTORS), lantern, {0.11f, 0.11f, 0.11f}, 0.0f, {1.0f, 0.72f, 0.3f},
                        GLY_MATERIAL_GLOW);
