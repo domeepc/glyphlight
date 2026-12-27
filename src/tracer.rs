@@ -22,6 +22,8 @@ pub struct Frame {
     pub time: f32,
     /// `Scene::cut`.
     pub cut: u32,
+    /// `Camera::turn`: the mist is summed along the view.
+    pub turn: f32,
 }
 
 impl Frame {
@@ -31,6 +33,7 @@ impl Frame {
             && next.time >= self.time
             && next.lamp.0.distance(self.lamp.0) < JUMP
             && next.centre.distance(self.centre) < JUMP
+            && (next.turn - self.turn).abs() < 0.5
     }
 }
 
@@ -58,11 +61,11 @@ impl Work {
 
     /// Traces `frame`: all round the lantern, the mist, the probes and the figures' shadows from the moon.
     pub fn run(&mut self) {
-        let Some(Frame { lamp: (from, radius), colour, centre, time, .. }) = self.frame else { return };
+        let Some(Frame { lamp: (from, radius), colour, centre, time, turn, .. }) = self.frame else { return };
         let figures = Bvh::new(std::mem::take(&mut self.figures));
         if radius > 0.0 {
             self.light.trace_lantern(from, radius, &figures);
-            fog::fill(&self.light, (from, radius), &mut self.mist, time);
+            fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
         }
         self.light.trace_probes(centre, (from, radius, colour), time);
         // Put back the wood where figures stood, then shade where they stand now.
@@ -140,6 +143,7 @@ mod tests {
                 centre: vec2(4.0, 4.0),
                 time: i as f32,
                 cut: 0,
+                turn: 0.0,
             };
             (here.frame, here.figures) = (Some(frame), solids(&figure));
             here.run();

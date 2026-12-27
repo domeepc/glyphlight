@@ -22,6 +22,9 @@ pub enum Material {
     Bone,
 }
 
+/// Added to `Vertex::material` of what a batch marks `fine`.
+pub const FINE: f32 = 16.0;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Vertex {
@@ -53,6 +56,9 @@ pub struct Batch {
     pub glyphs: Vec<Glyph>,
     /// Characters lying on water, see `water_tile`. Only the static world has any.
     pub water: Vec<Glyph>,
+    /// While set, the solids added are written with the small letters of figures, so that a small or telling thing
+    /// can be told by its shape. It only matters in the static world: the other layers are written so already.
+    pub fine: bool,
 }
 
 /// What the caller rebuilds every frame.
@@ -81,6 +87,7 @@ impl Batch {
         self.indices.clear();
         self.glyphs.clear();
         self.water.clear();
+        self.fine = false;
     }
 
     /// Adds what was built before, for things too many to model again every frame.
@@ -107,7 +114,12 @@ impl Batch {
     }
 
     pub(crate) fn vertex(&mut self, pos: Vec3, normal: Vec3, color: Vec3, material: Material) {
-        self.vertices.push(Vertex { pos, normal, color, material: material as u8 as f32 });
+        self.vertices.push(Vertex {
+            pos,
+            normal,
+            color,
+            material: material as u8 as f32 + if self.fine { FINE } else { 0.0 },
+        });
     }
 
     /// Joins `rows` x `cols` vertices, pushed row by row starting at `base`, into quads.
@@ -223,5 +235,12 @@ mod tests {
         assert_eq!(twice.indices[b.indices.len()] as usize, b.vertices.len() + b.indices[0] as usize);
         assert!(b.vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_normalized()));
         assert!(b.indices.iter().all(|&i| (i as usize) < b.vertices.len()));
+        // What is marked fine says so in its material, until the batch is cleared.
+        assert!(b.vertices.iter().all(|v| v.material < FINE));
+        b.fine = true;
+        b.block(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
+        assert_eq!(b.vertices.last().unwrap().material, FINE + Material::Wood as u8 as f32);
+        b.clear();
+        assert!(!b.fine);
     }
 }

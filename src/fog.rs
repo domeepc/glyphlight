@@ -1,6 +1,6 @@
 //! The lantern's light on the mist, summed along the view so that the shader only looks it up.
 use super::trace::{Light, SLANT, bands, lantern_seen};
-use glam::{IVec2, Vec3, ivec2};
+use glam::{IVec2, Vec2, Vec3, ivec2};
 
 /// Columns along each side, and ground units between them: room for a lantern of radius 8.9, so that
 /// the light has died before the edge of the grid.
@@ -26,9 +26,11 @@ pub struct Fog {
 }
 
 /// Sums the light of the lantern at `from` as its map was last traced.
-pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32) {
+pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32, turn: f32) {
     let lamp = from.truncate();
-    let first = ((lamp + SLANT * TOP * 0.5) / STEP).floor().as_ivec2() - SIDE as i32 / 2;
+    // The view turns with the camera.
+    let slant = Vec2::from_angle(turn).rotate(SLANT);
+    let first = ((lamp + slant * TOP * 0.5) / STEP).floor().as_ivec2() - SIDE as i32 / 2;
     // Nothing old is kept after the lantern was out, another scene's clock, or a jump across the wood.
     let since = time - fog.time;
     let fresh = fog.sums.is_empty() || !(0.0..0.1).contains(&since) || (first - fog.first).abs().max_element() > 4;
@@ -44,7 +46,7 @@ pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32
             let mut sum = 0.0;
             for k in (0..KEPT * FINE).rev() {
                 let z = (k as f32 + 0.5) * rise;
-                let p = ground - SLANT * z;
+                let p = ground - slant * z;
                 if p.distance_squared(lamp) < radius * radius {
                     let to = p.extend(z) - from;
                     let d = to.length().max(0.01);
@@ -66,7 +68,7 @@ mod tests {
     use super::*;
     use crate::mesh::{Batch, Material};
     use crate::trace::Bvh;
-    use glam::{Vec2, vec2, vec3};
+    use glam::{vec2, vec3};
 
     const LAMP: (Vec3, f32) = (vec3(0.0, 0.0, 0.75), 8.9);
 
@@ -74,7 +76,7 @@ mod tests {
         let mut light = Light::new(&[(Vec2::ZERO, batch)]);
         light.trace_lantern(LAMP.0, LAMP.1, &Bvh::new(Vec::new()));
         let mut fog = Fog::default();
-        fill(&light, LAMP, &mut fog, 0.0);
+        fill(&light, LAMP, &mut fog, 0.0, 0.0);
         fog
     }
 

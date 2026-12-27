@@ -32,14 +32,16 @@ void main() {
     // Running water is shorter, quicker and more broken.
     vec2 slope = run > 0.0 ? waves((p.xy - way * t * run) * 1.9, t * 1.3) * 1.25 : waves(p.xy, t);
     vec3 normal = normalize(vec3(-slope, 1.0));
-    vec3 view = vec3(-0.612, -0.612, 0.5);
+    vec3 view = vec3(turned(vec2(-0.612, -0.612)), 0.5);
     vec3 ray = reflect(-view, normal);
-    vec3 still = vec3(0.612, 0.612, 0.5);
+    vec3 still = vec3(turned(vec2(0.612, 0.612)), 0.5);
     // How the ripple moves what is mirrored: across the screen, and up it.
-    vec2 swerve = vec2(dot(ray - still, vec3(0.7071, -0.7071, 0.0)), dot(ray - still, vec3(0.7071, 0.7071, 0.0)));
+    vec2 moved = unturned((ray - still).xy);
+    vec2 swerve = vec2(dot(moved, vec2(0.7071, -0.7071)), dot(moved, vec2(0.7071, 0.7071)));
 
     // The moon stands in the lake as a round image, its edge only just stirred by the ripples.
-    vec2 from_moon = vec2(color.x - color.y, (color.x + color.y) * 0.5) * 0.7071;
+    vec2 off_moon = unturned(color.xy);
+    vec2 from_moon = vec2(off_moon.x - off_moon.y, (off_moon.x + off_moon.y) * 0.5) * 0.7071;
     float disc = moon_face(from_moon + swerve * vec2(0.25, 0.4));
     // Below it a short trail of light, broken where a ripple turns away.
     float below = -from_moon.y - MOON_ROUND;
@@ -78,13 +80,15 @@ void main() {
     // and spinning slowly about its own middle.
     vec3 lean = normalize(vec3(-slope * 4.5, 1.0));
     float spin = -0.7854 + 0.8 * sin(t * (0.25 + 0.5 * own) + own * 40.0);
-    vec3 side = vec3(cos(spin), sin(spin), 0.0);
+    vec3 side = vec3(turned(vec2(cos(spin), sin(spin))), 0.0);
     vec3 u = normalize(side - lean * dot(side, lean));
     vec3 v = cross(lean, u);
-    vec2 across = vec2(dot(u.xy, vec2(0.7071, -0.7071)), dot(u.xy, vec2(0.7071)) * 0.5 + u.z * 0.866);
-    vec2 up = vec2(dot(v.xy, vec2(0.7071, -0.7071)), dot(v.xy, vec2(0.7071)) * 0.5 + v.z * 0.866);
+    vec2 us = unturned(u.xy), vs = unturned(v.xy);
+    vec2 across = vec2(dot(us, vec2(0.7071, -0.7071)), dot(us, vec2(0.7071)) * 0.5 + u.z * 0.866);
+    vec2 up = vec2(dot(vs, vec2(0.7071, -0.7071)), dot(vs, vec2(0.7071)) * 0.5 + v.z * 0.866);
     // Seen edge on it is a thin line, never nothing and never turned over.
     up.y = sqrt(up.y * up.y + 0.05);
+    size *= 1.0 - u_turn.z;
     vec3 at = iso(p);
     at.xy += (across * shape.x + up * (shape.y - size * 0.5) * (size / style.y)) * u_player.w * (size / style.y);
     // Just clear of the sheet it floats on.
@@ -103,26 +107,31 @@ void main() {
 
     // Undergrowth parts around the player's legs.
     vec2 off = pos.xy - u_player.xy;
+    // The same, as it lies to the usual view.
+    vec2 lies = unturned(off);
     float near = max(1.0 - length(off) / 0.75, 0.0);
-    if (pos.z < 0.8 && style.w > 0.0) angle -= clamp((off.x - off.y) * 6.0, -1.0, 1.0) * near * 1.1;
+    if (pos.z < 0.8 && style.w > 0.0) angle -= clamp((lies.x - lies.y) * 6.0, -1.0, 1.0) * near * 1.1;
 
     v_color = style.w < 0.0 ? color : lit(pos, vec3(0, 0, 1), color) * 1.5;
 
     // Cut a window through branches that hang between the camera and the player.
     vec2 from_player = (iso(pos).xy - iso(u_player.xyz + vec3(0, 0, 0.9)).xy) / u_player.w;
     float hole = 1.0 - smoothstep(2.0, 3.6, length(from_player * vec2(0.85, 1.0)) / max(u_fx.y, 1.0));
-    hole *= u_fx.y > 0.5 && style.w > -2.0 && pos.z > 0.9 ? 1.0 - smoothstep(0.3, 0.7, off.x + off.y) : 0.0;
+    hole *= u_fx.y > 0.5 && style.w > -2.0 && pos.z > 0.9 ? 1.0 - smoothstep(0.3, 0.7, lies.x + lies.y) : 0.0;
     // Glyphs shrink away, into the hole or into the dark, rather than popping.
     float peak = max(v_color.r, max(v_color.g, v_color.b));
     float size = smoothstep(0.012, 0.03, peak) * smoothstep(hole * 1.25 - 0.25, hole * 1.25, hash(pos.xy * 91.0 + pos.z));
+    size *= 1.0 - u_turn.z;
     if (size <= 0.0) {
         gl_Position = vec4(2, 2, 2, 1);
         return;
     }
     shape *= size;
+    // `Look::stroke`: what bends in the wind is drawn narrower, so its strokes are finer.
+    if (u_cell.x > 0.0 && style.w > 0.0) shape.x *= u_cell.x;
     // Grass right in front of him is trodden low.
     if (u_fx.y > 0.5 && style.w > 0.0 && pos.z < 0.9) {
-        shape *= 1.0 - 0.6 * (1.0 - smoothstep(0.6, 1.6, length(off) / max(u_fx.y, 1.0))) * smoothstep(0.0, 0.3, -(off.x + off.y));
+        shape *= 1.0 - 0.6 * (1.0 - smoothstep(0.6, 1.6, length(off) / max(u_fx.y, 1.0))) * smoothstep(0.0, 0.3, -(lies.x + lies.y));
     }
     float s = sin(angle), c = cos(angle);
     vec3 at = iso(pos);
@@ -134,7 +143,7 @@ void main() {
         // Upside down in the water, from where it comes out of it.
         float line = iso(vec3(pos.xy, WATER_LEVEL)).y;
         at.y = min(2.0 * line - at.y, line);
-        vec2 slope = waves(pos.xy, u_mood.x);
+        vec2 slope = unturned(waves(pos.xy, u_mood.x));
         at.x += (slope.x - slope.y) * 0.55 * u_player.w * min((line - at.y) / u_player.w * 2.0, 1.0);
         // Just over the sheet, and under the mirrored figures.
         at.z = iso(afloat(at.xy - u_view.xy)).z - 0.003;

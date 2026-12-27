@@ -24,16 +24,30 @@ void main() {
 
     vec2 in_cell = fract(at);
     vec2 glyph = vec2(in_cell.x, 1.0 - in_cell.y);
+    // With a wash behind them the letters may differ: smaller in the dark, and each a little off its row.
+    float inside = 1.0;
+    if (u_turn.w > 0.0) {
+        float size = 1.0 - u_turn.w * 0.4 * (1.0 - bright);
+        glyph = (glyph - 0.5) / size + 0.5 + vec2(0.0, (hash(id + 7.0) - 0.5) * 0.16 * u_turn.w);
+        inside = float(all(greaterThanEqual(glyph, vec2(0.0))) && all(lessThanEqual(glyph, vec2(1.0))));
+    }
     vec2 to_uv = GLYPH_PX / vec2(textureSize(tex0, 0));
     float lod = log2(max(GLYPH_PX.x / u_cell.x, GLYPH_PX.y / u_cell.y));
     vec2 levels = clamp(floor(x) + vec2(0.0, 1.0), 0.0, LEVELS - 1.0);
     float ink = mix(textureLod(tex0, (vec2(levels.x, row) + glyph) * to_uv, lod).r,
                     textureLod(tex0, (vec2(levels.y, row) + glyph) * to_uv, lod).r,
                     smoothstep(0.75, 1.0, fract(x)));
+    ink *= inside;
     float material = floor(c.a * 16.0 + 0.5) - 1.0;
     // The water's own letters are faint: the ones floating on it are what is read.
     if (material == WATER) ink *= 0.45;
     vec3 color = min(c.rgb, 1.0) * 0.22 + c.rgb / peak * bright * ink;
+    float wash = u_turn.w;
+    if (wash > 0.0) {
+        // The surface itself, the letter a faint mark on it; shadows stay a deep blue, never a hole.
+        color = min(c.rgb, 1.0) * mix(0.22, 0.7, wash) + c.rgb / peak * bright * ink * (1.0 - 0.65 * wash)
+                + vec3(0.010, 0.016, 0.028) * wash * u_sky.rgb;
+    }
     // Alpha marks what glows, for `bloom.frag`.
     float glows = material == GLOW ? 1.0 : 0.0;
     frag = vec4(grade(color, gl_FragDepth * 2.0 - 1.0, 0.82), glows);

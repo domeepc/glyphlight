@@ -11,9 +11,9 @@ use crate::app::{self, App, Config};
 use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::gamepad::PadState;
-use crate::mesh::{Batch, Material, Vertex};
+use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
-use crate::renderer::{Look, Scene};
+use crate::renderer::{GRAIN, Look, STROKE, Scene, Slice};
 use crate::text::{self, Face};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use miniquad::MouseButton;
@@ -422,9 +422,11 @@ pub unsafe extern "C" fn gly_run(config: *const GlyConfig, frame: GlyFrameFn, us
             let plain = scene;
             let app: *mut App = app;
             unsafe { frame(app, user, &mut scene) };
-            let screen = unsafe { (*app).screen };
-            tried("the scene", None, || view(&scene, screen).map(Some))
-                .unwrap_or_else(|| view(&plain, screen).expect("the plain scene is sound"))
+            let (screen, turn) = unsafe { ((*app).screen, (*app).turn) };
+            let mut seen = tried("the scene", None, || view(&scene, screen).map(Some))
+                .unwrap_or_else(|| view(&plain, screen).expect("the plain scene is sound"));
+            seen.camera.turn = turn;
+            seen
         })
     })
 }
@@ -434,7 +436,7 @@ fn view(s: &GlyScene, screen: Vec2) -> Checked<Scene> {
     let zoom = within(s.zoom, 0.01, 100.0, "zoom must be 0.01 to 100")?;
     let radius = within(s.lantern_radius, 0.0, LIMIT, "the lantern's radius must be 0 or more")?;
     Ok(Scene {
-        camera: Camera { target: three(s.camera_target)?, screen, zoom },
+        camera: Camera { target: three(s.camera_target)?, screen, zoom, turn: 0.0 },
         time: s.time,
         player: three(s.player)?,
         lantern: (three(s.lantern)?, radius),
@@ -579,7 +581,7 @@ pub unsafe extern "C" fn gly_layer(app: *mut App, which: u32) -> *mut Batch {
 /// The look a window starts with.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_look_default() -> GlyLook {
-    let Look { bloom, fog, antialias, boughs, lamp_tint, sky_tint } = Look::default();
+    let Look { bloom, fog, antialias, boughs, lamp_tint, sky_tint, .. } = Look::default();
     GlyLook { bloom, fog, antialias, boughs, lamp_tint: out3(lamp_tint), sky_tint: out3(sky_tint) }
 }
 
@@ -593,6 +595,7 @@ fn look(l: &GlyLook) -> Checked<Look> {
         boughs: l.boughs,
         lamp_tint: tint(l.lamp_tint)?,
         sky_tint: tint(l.sky_tint)?,
+        ..Look::default()
     })
 }
 
@@ -602,7 +605,129 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
     done("gly_set_look", || {
         let app = some(app)?;
         let new = look(unsafe { get(settings) }?)?;
-        unsafe { (*app).renderer.look = new };
+        let old = unsafe { (*app).renderer.look };
+        // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke` and `gly_set_slice`.
+        let kept = Look {
+            grain: old.grain,
+            world_grain: old.world_grain,
+            wash: old.wash,
+            stroke: old.stroke,
+            slice: old.slice,
+            ..new
+        };
+        unsafe { (*app).renderer.look = kept };
+        Ok(())
+    })
+}
+
+fn grain(size: f32) -> Checked<f32> {
+    within(size, GRAIN.0, GRAIN.1, "the grain must be from 0.5 to 2")
+}
+
+/// Sets the size of the characters that the world and the figures are written in from now on: 1 is usual,
+/// smaller is finer, from 0.5 to 2. Loose glyphs and words keep their own size. False, and nothing changed,
+/// on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_grain(app: *mut App, size: f32) -> bool {
+    done("gly_set_grain", || {
+        let app = some(app)?;
+        let size = grain(size)?;
+        unsafe { (*app).renderer.look.grain = size };
+        Ok(())
+    })
+}
+
+/// Sets the size of the static world's characters beside `gly_set_grain` from now on, from 0.5 to 2: above 1,
+/// broad surfaces are written larger than figures and fine things. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_world_grain(app: *mut App, size: f32) -> bool {
+    done("gly_set_world_grain", || {
+        let app = some(app)?;
+        let size = grain(size)?;
+        unsafe { (*app).renderer.look.world_grain = size };
+        Ok(())
+    })
+}
+
+fn wash(amount: f32) -> Checked<f32> {
+    within(amount, 0.0, 1.0, "the wash must be from 0 to 1")
+}
+
+fn stroke(width: f32) -> Checked<f32> {
+    within(width, STROKE.0, STROKE.1, "the stroke must be from 0.25 to 1")
+}
+
+/// Sets how much of each cell's own shaded colour lies behind its letter from now on, from 0, the usual, to 1.
+/// False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_wash(app: *mut App, amount: f32) -> bool {
+    done("gly_set_wash", || {
+        let app = some(app)?;
+        let amount = wash(amount)?;
+        unsafe { (*app).renderer.look.wash = amount };
+        Ok(())
+    })
+}
+
+/// Sets the width of the strokes of the loose glyphs that bend in the wind from now on, from 0.25 to 1, the
+/// usual. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_stroke(app: *mut App, width: f32) -> bool {
+    done("gly_set_stroke", || {
+        let app = some(app)?;
+        let width = stroke(width)?;
+        unsafe { (*app).renderer.look.stroke = width };
+        Ok(())
+    })
+}
+
+fn parted(x: f32, y: f32, angle: f32, apart: f32) -> Checked<Slice> {
+    let place = |v: f32| within(v, -LIMIT, LIMIT, "the line must be given in numbers");
+    let apart = within(apart, 0.0, LIMIT, "the sides can be 0 or more apart")?;
+    Ok(Slice { at: vec2(place(x)?, place(y)?), angle: place(angle)?, apart })
+}
+
+/// Cuts the finished picture from now on along the line through (`x`, `y`), in window pixels with y up, at `angle`
+/// radians anticlockwise from rightwards: its two sides slide `apart` window pixels past one another, and the words
+/// of the UI layer stay whole. `apart` 0 is no cut, as at the start. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_slice(app: *mut App, x: f32, y: f32, angle: f32, apart: f32) -> bool {
+    done("gly_set_slice", || {
+        let app = some(app)?;
+        let cut = parted(x, y, angle, apart)?;
+        unsafe { (*app).renderer.look.slice = cut };
+        Ok(())
+    })
+}
+
+fn angle(radians: f32) -> Checked<f32> {
+    within(radians, -LIMIT, LIMIT, "the turn must be a number")
+}
+
+/// Turns the view from now on, `radians` about the vertical; 0 is usual. The world, its moon and its traced maps
+/// stay where they are. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_turn(app: *mut App, radians: f32) -> bool {
+    done("gly_set_turn", || {
+        let app = some(app)?;
+        let radians = angle(radians)?;
+        unsafe { (*app).turn = radians };
+        Ok(())
+    })
+}
+
+fn shown_share(shown: f32) -> Checked<f32> {
+    within(shown, 0.0, 1.0, "what is shown must be from 0 to 1")
+}
+
+/// How much of chunk `chunk` of the last `gly_load_world` is drawn: 1 all of it (as loaded), 0 none. Light is still
+/// traced from the whole world. An index out of range does nothing. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_fade(app: *mut App, chunk: usize, shown: f32) -> bool {
+    done("gly_fade", || {
+        let app = some(app)?;
+        let shown = shown_share(shown)?;
+        unsafe { (*app).renderer.fade(chunk, shown) };
         Ok(())
     })
 }
@@ -613,7 +738,8 @@ pub unsafe extern "C" fn gly_project(app: *mut App, scene: *const GlyScene, poin
     done("gly_project", || {
         let app = some(app)?;
         let out = unsafe { get_mut(out) }?;
-        let scene = view(unsafe { get(scene) }?, unsafe { (*app).screen })?;
+        let mut scene = view(unsafe { get(scene) }?, unsafe { (*app).screen })?;
+        scene.camera.turn = unsafe { (*app).turn };
         *out = out2(scene.camera.project(three(point)?));
         Ok(())
     })
@@ -660,6 +786,16 @@ pub unsafe extern "C" fn gly_batch_clear(batch: *mut Batch) -> bool {
     })
 }
 
+/// Solids added to the batch from now on are written with the small characters of figures, or no longer. It only
+/// matters in the static world. `gly_batch_clear` turns it off. False on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_set_fine(batch: *mut Batch, fine: bool) -> bool {
+    done("gly_batch_set_fine", || {
+        unsafe { get_mut(batch) }?.fine = fine;
+        Ok(())
+    })
+}
+
 /// Adds a copy of all of `other` to `batch`. False on null, or if both are one batch.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_batch_append(batch: *mut Batch, other: *const Batch) -> bool {
@@ -697,7 +833,8 @@ pub unsafe extern "C" fn gly_batch_mesh(
             .iter()
             .map(|v| {
                 let normal = three(v.normal)?.try_normalize().ok_or("a normal of no length")?;
-                let material = material(v.material)? as u8 as f32;
+                let fine = if batch.fine { FINE } else { 0.0 };
+                let material = material(v.material)? as u8 as f32 + fine;
                 Ok(Vertex { pos: three(v.position)?, normal, color: three(v.color)?, material })
             })
             .collect::<Checked<Vec<_>>>()?;
@@ -1550,5 +1687,12 @@ mod tests {
         assert!(header.contains(&format!("#define GLY_SAMPLE_RATE {}\n", crate::audio::RATE)));
         let good = gly_look_default();
         assert!(look(&good).is_ok() && look(&GlyLook { fog: -1.0, ..good }).is_err());
+        assert!(grain(0.7).is_ok() && grain(0.1).is_err() && grain(f32::NAN).is_err());
+        assert!(wash(1.0).is_ok() && wash(1.1).is_err() && wash(f32::NAN).is_err());
+        assert!(stroke(0.5).is_ok() && stroke(0.1).is_err() && stroke(f32::NAN).is_err());
+        assert!(parted(5.0, -3.0, 4.0, 0.0).is_ok() && parted(0.0, 0.0, 0.0, -1.0).is_err());
+        assert!(parted(f32::NAN, 0.0, 0.0, 1.0).is_err() && parted(0.0, 0.0, f32::INFINITY, 1.0).is_err());
+        assert!(angle(-3.9).is_ok() && angle(f32::INFINITY).is_err());
+        assert!(shown_share(0.0).is_ok() && shown_share(1.1).is_err() && shown_share(f32::NAN).is_err());
     }
 }

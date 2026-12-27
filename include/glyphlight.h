@@ -504,6 +504,47 @@ struct GlyLook gly_look_default(void);
 // Sets how frames look from now on. False, and nothing changed, on bad input.
 bool gly_set_look(struct GlyApp *app, const struct GlyLook *settings);
 
+// Sets the size of the characters that the world and the figures are written in from now on: 1 is usual,
+// smaller is finer, from 0.5 to 2. Loose glyphs and words keep their own size. False, and nothing changed,
+// on bad input.
+bool gly_set_grain(struct GlyApp *app,
+                   float size);
+
+// Sets the size of the static world's characters beside `gly_set_grain` from now on, from 0.5 to 2: above 1,
+// broad surfaces are written larger than figures and fine things. False, and nothing changed, on bad input.
+bool gly_set_world_grain(struct GlyApp *app,
+                         float size);
+
+// Sets how much of each cell's own shaded colour lies behind its letter from now on, from 0, the usual, to 1.
+// False, and nothing changed, on bad input.
+bool gly_set_wash(struct GlyApp *app,
+                  float amount);
+
+// Sets the width of the strokes of the loose glyphs that bend in the wind from now on, from 0.25 to 1, the
+// usual. False, and nothing changed, on bad input.
+bool gly_set_stroke(struct GlyApp *app,
+                    float width);
+
+// Cuts the finished picture from now on along the line through (`x`, `y`), in window pixels with y up, at `angle`
+// radians anticlockwise from rightwards: its two sides slide `apart` window pixels past one another, and the words
+// of the UI layer stay whole. `apart` 0 is no cut, as at the start. False, and nothing changed, on bad input.
+bool gly_set_slice(struct GlyApp *app,
+                   float x,
+                   float y,
+                   float angle,
+                   float apart);
+
+// Turns the view from now on, `radians` about the vertical; 0 is usual. The world, its moon and its traced maps
+// stay where they are. False, and nothing changed, on bad input.
+bool gly_set_turn(struct GlyApp *app,
+                  float radians);
+
+// How much of chunk `chunk` of the last `gly_load_world` is drawn: 1 all of it (as loaded), 0 none. Light is still
+// traced from the whole world. An index out of range does nothing. False, and nothing changed, on bad input.
+bool gly_fade(struct GlyApp *app,
+              size_t chunk,
+              float shown);
+
 // Where in the window (pixels, y up) `point` of the world falls as `scene` sees it. False on bad input.
 bool gly_project(struct GlyApp *app,
                  const struct GlyScene *scene,
@@ -518,6 +559,11 @@ void gly_batch_free(struct GlyBatch *batch);
 
 // Empties a batch. False on null.
 bool gly_batch_clear(struct GlyBatch *batch);
+
+// Solids added to the batch from now on are written with the small characters of figures, or no longer. It only
+// matters in the static world. `gly_batch_clear` turns it off. False on null.
+bool gly_batch_set_fine(struct GlyBatch *batch,
+                        bool fine);
 
 // Adds a copy of all of `other` to `batch`. False on null, or if both are one batch.
 bool gly_batch_append(struct GlyBatch *batch, const struct GlyBatch *other);

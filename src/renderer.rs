@@ -1,9 +1,9 @@
 //! Draws a frame in layers: solids shaded into a character grid; figures, still things and anything
 //! shown close up in finer characters picked by shape; then free-standing glyphs. All share one
 //! depth buffer.
-use super::camera::{AWAY, Camera, TALL};
+use super::camera::{Camera, TALL};
 use super::fog;
-use super::mesh::{Batch, Glyph, Layers, Vertex};
+use super::mesh::{Batch, FINE, Glyph, Layers, Vertex};
 // These take the place of miniquad's.
 #[cfg(target_os = "macos")]
 use super::metal::{
@@ -89,12 +89,111 @@ pub struct Look {
     pub lamp_tint: Vec3,
     /// Multiplies the colours of the night: moonlight, mist, haze and water.
     pub sky_tint: Vec3,
+    /// Size of the characters that the world and the figures are written in: smaller is finer. Loose
+    /// glyphs and words keep their own size. Held within 0.5 to 2.
+    pub grain: f32,
+    /// Size of the static world's characters beside `grain`: above 1, broad surfaces are written larger and
+    /// quieter than figures and what is `mesh::Batch::fine`. The two together are held as `grain` is.
+    pub world_grain: f32,
+    /// How much of each cell's own shaded colour lies behind its letter, in the world and on figures, so that
+    /// surfaces read as solid and letters as their texture. 0 is the usual, 1 the fullest.
+    pub wash: f32,
+    /// Width of the strokes of the loose glyphs that bend in the wind, as a share of the usual: thinner grass of the
+    /// same height. Held within 0.25 to 1.
+    pub stroke: f32,
+    /// A cut through the finished picture. None is usual.
+    pub slice: Slice,
+}
+
+/// A cut through the finished picture: its two sides slide opposite ways along a line, so that the letters on it
+/// are truly cut. The words of `Layers::ui` stay whole on top. What slides in from outside repeats the edge.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Slice {
+    /// A point on the line, in window pixels with y up.
+    pub at: Vec2,
+    /// The line's angle, radians anticlockwise from rightwards.
+    pub angle: f32,
+    /// Window pixels the two sides have slid past one another, half each. 0 or less is no cut.
+    pub apart: f32,
+}
+
+impl Slice {
+    /// For `compose`: how far each side slides, in whole window pixels, and the line as a normal and its distance
+    /// from the window's corner. All 0 when there is no cut, or one that is not made of numbers.
+    fn uniforms(self) -> ([f32; 4], [f32; 4]) {
+        let along = Vec2::from_angle(self.angle);
+        let shift = (along * (self.apart * 0.5)).round();
+        let normal = along.perp();
+        let finite = shift.is_finite() && self.at.is_finite();
+        if !finite || self.apart.is_nan() || self.apart <= 0.0 || shift == Vec2::ZERO {
+            return Default::default();
+        }
+        ([shift.x, shift.y, 0.0, 0.0], [normal.x, normal.y, normal.dot(self.at), 0.0])
+    }
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Self { bloom: 1.0, fog: 1.0, antialias: false, boughs: true, lamp_tint: Vec3::ONE, sky_tint: Vec3::ONE }
+        let (lamp_tint, sky_tint) = (Vec3::ONE, Vec3::ONE);
+        let slice = Slice::default();
+        Self {
+            bloom: 1.0,
+            fog: 1.0,
+            antialias: false,
+            boughs: true,
+            lamp_tint,
+            sky_tint,
+            grain: 1.0,
+            world_grain: 1.0,
+            wash: 0.0,
+            stroke: 1.0,
+            slice,
+        }
     }
+}
+
+/// Size in window pixels of one character of a grid, `base` at 720 high. Whole pixels even when drawn
+/// `scale` times larger, or letters would lie between them and blur.
+fn cell_size(base: Vec2, height: f32, scale: f32, grain: f32) -> Vec2 {
+    (base * (height / scale * grain) / 720.0).round().max(Vec2::ONE) * scale
+}
+
+/// The finest and the coarsest `Look::grain`.
+pub(crate) const GRAIN: (f32, f32) = (0.5, 2.0);
+
+/// `Look::grain` as far as it is obeyed. Not a number is the usual size.
+fn held(grain: f32) -> f32 {
+    if grain.is_nan() { 1.0 } else { grain.clamp(GRAIN.0, GRAIN.1) }
+}
+
+/// The grain of the static world's grid: `grain` as held, times `Look::world_grain`.
+fn held_world(grain: f32, world: f32) -> f32 {
+    held(grain * if world.is_nan() { 1.0 } else { world })
+}
+
+/// `Look::wash` and `Look::stroke` as far as they are obeyed. Not a number is the usual.
+fn held_look(wash: f32, stroke: f32) -> (f32, f32) {
+    let wash = if wash.is_nan() { 0.0 } else { wash.clamp(0.0, 1.0) };
+    let stroke = if stroke.is_nan() { 1.0 } else { stroke.clamp(STROKE.0, 1.0) };
+    (wash, stroke)
+}
+
+/// The thinnest `Look::stroke`.
+pub(crate) const STROKE: (f32, f32) = (0.25, 1.0);
+
+/// Whether anything in a batch is written finely.
+fn any_fine(batch: &Batch) -> bool {
+    batch.vertices.iter().any(|v| v.material >= FINE)
+}
+
+/// `Renderer::fade`'s amount as far as it is obeyed. Not a number is all of it.
+fn held_shown(shown: f32) -> f32 {
+    if shown.is_nan() { 1.0 } else { shown.clamp(0.0, 1.0) }
+}
+
+/// `Uniforms::turn` for a square that is `shown` this much.
+fn faded([cos, sin, _, wash]: [f32; 4], shown: f32) -> [f32; 4] {
+    [cos, sin, 1.0 - shown, wash]
 }
 
 /// Field order is the order uniforms are declared to miniquad.
@@ -110,6 +209,8 @@ struct Uniforms {
     fx: [f32; 4],
     lamp: [f32; 4],
     sky: [f32; 4],
+    /// Cosine and sine of the camera's turn, how far the square being drawn has faded out, and `Look::wash`.
+    turn: [f32; 4],
 }
 
 struct Chunk {
@@ -124,6 +225,10 @@ struct Chunk {
     reed_count: i32,
     water: Bindings,
     water_count: i32,
+    /// See `Renderer::fade`.
+    shown: f32,
+    /// Whether some of its solids are `mesh::FINE`.
+    fine: bool,
 }
 
 /// Off-screen target where one pixel stands for one character.
@@ -159,8 +264,8 @@ pub struct Renderer {
     blur: Pipeline,
     compose: Pipeline,
     /// World, actor, still, close-up, mirrored actor and mirrored world grids, and the targets, for the current
-    /// window size.
-    grids: Option<(Vec2, [Grid; 6], Post)>,
+    /// window size and grains.
+    grids: Option<((Vec2, Vec2), [Grid; 6], Post)>,
 }
 
 /// A vertex and a fragment shader, the images they read in the order they are bound, and what is defined for both.
@@ -261,7 +366,7 @@ fn shader(ctx: &mut Context, name: &str) -> ShaderId {
 #[cfg(not(target_os = "macos"))]
 fn shader(ctx: &mut Context, name: &str) -> ShaderId {
     let program = programs().into_iter().find(|p| p.name == name).expect("a program in `programs`");
-    let uniforms = ["u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx", "u_lamp", "u_sky"]
+    let uniforms = ["u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx", "u_lamp", "u_sky", "u_turn"]
         .map(|name| UniformDesc::new(name, UniformType::Float4));
     let meta = ShaderMeta {
         images: program.images.iter().map(|s| s.to_string()).collect(),
@@ -655,13 +760,20 @@ impl Renderer {
                 reed_count: reeds.len() as i32,
                 water: self.bind_glyphs(&batch.water, BufferUsage::Immutable),
                 water_count: batch.water.len() as i32,
+                shown: 1.0,
+                fine: any_fine(batch),
             })
             .collect();
     }
 
-    fn grid(&mut self, screen: Vec2, scale: f32, cell: Vec2, texels: Vec2, filter: FilterMode) -> Grid {
-        // Whole window pixels even when drawn larger, or letters would lie between them and blur.
-        let cell = (cell * screen.y / scale / 720.0).round().max(Vec2::ONE) * scale;
+    /// How much of a square of the last `load_world` is drawn: 1 all of it (as loaded), 0 none. Its solids
+    /// dissolve and its glyphs shrink, but light is still traced from the whole world. An index out of range is ignored.
+    pub fn fade(&mut self, chunk: usize, shown: f32) {
+        let Some(chunk) = self.chunks.get_mut(chunk) else { return };
+        chunk.shown = held_shown(shown);
+    }
+
+    fn grid(&mut self, screen: Vec2, cell: Vec2, texels: Vec2, filter: FilterMode) -> Grid {
         // One spare cell each way, since the grid scrolls by less than a cell.
         let size = (screen / cell).ceil() + 1.0;
         let params = TextureParams {
@@ -749,21 +861,27 @@ impl Renderer {
         let window = scene.camera.screen;
         let camera = Camera { screen: window * scale, ..scene.camera };
         let screen = camera.screen;
-        if self.grids.as_ref().is_none_or(|(size, ..)| *size != screen) {
+        let grain = held(look.grain);
+        let (wash, stroke) = held_look(look.wash, look.stroke);
+        let broad = held_world(grain, look.world_grain);
+        let sized = (screen, vec2(grain, broad));
+        if self.grids.as_ref().is_none_or(|(size, ..)| *size != sized) {
             if let Some((_, old, post)) = self.grids.take() {
                 for pass in old.map(|g| g.pass).into_iter().chain(post.glow).chain([post.scene]) {
                     self.ctx.delete_render_pass(pass);
                 }
             }
-            let world = self.grid(screen, scale, WORLD_CELL, Vec2::ONE, FilterMode::Nearest);
+            let world_cell = cell_size(WORLD_CELL, screen.y, scale, broad);
+            let letter_cell = cell_size(LETTER_CELL, screen.y, scale, grain);
+            let world = self.grid(screen, world_cell, Vec2::ONE, FilterMode::Nearest);
             let [actor, still, near, mirror, upside] = [(); 5].map(|()| {
-                let mut grid = self.grid(screen, scale, LETTER_CELL, LETTER_TEXELS, FilterMode::Linear);
+                let mut grid = self.grid(screen, letter_cell, LETTER_TEXELS, FilterMode::Linear);
                 grid.bindings.images.insert(2, self.shapes);
                 grid.bindings.images.push(world.bindings.images[1]);
                 grid
             });
             let post = self.post(screen);
-            self.grids = Some((screen, [world, actor, still, near, mirror, upside], post));
+            self.grids = Some((sized, [world, actor, still, near, mirror, upside], post));
         }
 
         // The light on screen is what was traced since the last frame, unless that no longer fits.
@@ -773,6 +891,7 @@ impl Renderer {
             centre: scene.camera.target.truncate(),
             time: scene.time,
             cut: scene.cut,
+            turn: scene.camera.turn,
         };
         self.upload();
         if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
@@ -790,10 +909,18 @@ impl Renderer {
             view: [origin.x, origin.y, screen.x, screen.y],
             light: lantern.extend(radius).to_array(),
             player: scene.player.extend(camera.pixels_per_unit()).to_array(),
-            mood: [scene.time, scene.moonlight, scene.dread, scene.camera.target.truncate().dot(AWAY) * 0.866],
+            mood: [
+                scene.time,
+                scene.moonlight,
+                scene.dread,
+                scene.camera.target.truncate().dot(scene.camera.away()) * 0.866,
+            ],
             fx: [scene.memory, scene.cut_away, traced.centre.x, traced.centre.y],
             lamp: look.lamp_tint.extend(look.fog).to_array(),
             sky: look.sky_tint.extend(look.bloom).to_array(),
+            turn: [scene.camera.turn.cos(), scene.camera.turn.sin(), 0.0, wash],
+            // Read by the loose glyphs; 0 is the usual width.
+            cell: [if stroke < 1.0 { stroke } else { 0.0 }, 0.0, 0.0, 0.0],
             ..Default::default()
         };
         let actor_solids = self.bind_solids(actors, BufferUsage::Stream);
@@ -810,8 +937,8 @@ impl Renderer {
         let (_, grids, post) = self.grids.as_ref().unwrap();
         let visible: Vec<&Chunk> = self.chunks.iter().filter(|c| scene.camera.sees(c.centre, c.radius)).collect();
         // What stands up mirrors downwards, so its image reaches the window from above it.
-        let mirrored: Vec<&Chunk> =
-            self.chunks.iter().filter(|c| scene.camera.sees(c.centre - AWAY * 2.0 * TALL, c.radius)).collect();
+        let up = scene.camera.away() * 2.0 * TALL;
+        let mirrored: Vec<&Chunk> = self.chunks.iter().filter(|c| scene.camera.sees(c.centre - up, c.radius)).collect();
         // Snapping the grid to whole cells pins characters to the world instead of the window. The actor
         // grid is pinned to the player instead, so he is sampled the same way wherever he walks.
         let exact = camera.exact_origin();
@@ -844,22 +971,28 @@ impl Renderer {
             ctx.begin_pass(Some(grid.pass), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
             ctx.apply_pipeline(&self.solid);
             let texels = if i > 0 { LETTER_TEXELS } else { Vec2::ONE };
-            let mut draw = |bindings: &Bindings, count: i32| {
+            // `kind` 2 marks the world's finely lettered solids.
+            let mut draw = |bindings: &Bindings, count: i32, shown: f32, kind: f32| {
                 ctx.apply_bindings(bindings);
                 ctx.apply_uniforms(UniformsSource::table(&Uniforms {
                     view: [corner.x, corner.y, grid.pixels.x, grid.pixels.y],
                     // Thinned contact shadows are pinned texel by texel.
-                    grid: [first.x * texels.x, first.y * texels.y, layer(i), 0.0],
+                    grid: [first.x * texels.x, first.y * texels.y, layer(i), kind],
+                    turn: faded(frame.turn, shown),
                     ..frame
                 }));
                 ctx.draw(0, count, 1);
             };
             match i {
-                0 => visible.iter().for_each(|c| draw(&c.solids, c.indices)),
-                1 | 4 => draw(&actor_solids, actors.indices.len() as i32),
-                5 => mirrored.iter().for_each(|c| draw(&c.solids, c.indices)),
-                2 => draw(&still_solids, still.indices.len() as i32),
-                _ => draw(&close_solids, close.indices.len() as i32),
+                0 => visible.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0)),
+                1 | 4 => draw(&actor_solids, actors.indices.len() as i32, 1.0, 0.0),
+                5 => mirrored.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0)),
+                2 => {
+                    draw(&still_solids, still.indices.len() as i32, 1.0, 0.0);
+                    // What the world asks to have written finely goes onto the same small grid.
+                    visible.iter().filter(|c| c.fine).for_each(|c| draw(&c.solids, c.indices, c.shown, 2.0));
+                }
+                _ => draw(&close_solids, close.indices.len() as i32, 1.0, 0.0),
             }
             ctx.end_render_pass();
         }
@@ -872,7 +1005,12 @@ impl Renderer {
                 ctx.apply_pipeline(&self.glyph);
                 for c in &visible {
                     ctx.apply_bindings(&c.reeds);
-                    ctx.apply_uniforms(UniformsSource::table(&Uniforms { grid: [0.0, 0.0, layer(5), 0.0], ..frame }));
+                    let turn = faded(frame.turn, c.shown);
+                    ctx.apply_uniforms(UniformsSource::table(&Uniforms {
+                        grid: [0.0, 0.0, layer(5), 0.0],
+                        turn,
+                        ..frame
+                    }));
                     ctx.draw(0, 6, c.reed_count);
                 }
             }
@@ -891,7 +1029,7 @@ impl Renderer {
                 }
                 for c in &visible {
                     ctx.apply_bindings(&c.water);
-                    ctx.apply_uniforms(UniformsSource::table(&frame));
+                    ctx.apply_uniforms(UniformsSource::table(&Uniforms { turn: faded(frame.turn, c.shown), ..frame }));
                     ctx.draw(0, 6, c.water_count);
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -902,8 +1040,9 @@ impl Renderer {
             }
             ctx.apply_bindings(&grid.bindings);
             ctx.apply_uniforms(UniformsSource::table(&Uniforms {
-                // `on_water()` in `letters.frag` finds the world's cell from the window's own height and the scale.
-                view: [origin.x, origin.y, scale, window.y],
+                // `on_water()` in `letters.frag` finds the world's cell from the scale and the window's height,
+                // which the world's grain stretches as `cell_size` does.
+                view: [origin.x, origin.y, scale, window.y * broad],
                 cell: [grid.cell.x, grid.cell.y, scroll.x, scroll.y],
                 grid: [first.x, first.y, layer(i), (i == 3) as u8 as f32],
                 ..frame
@@ -912,9 +1051,10 @@ impl Renderer {
         }
         ctx.apply_pipeline(&self.glyph);
         let moving = [(&actor_glyphs, actors.glyphs.len() as i32), (&still_glyphs, still.glyphs.len() as i32)];
-        for (bindings, count) in visible.iter().map(|c| (&c.glyphs, c.glyph_count)).chain(moving) {
+        let moving = moving.map(|(bindings, count)| (bindings, count, 1.0));
+        for (bindings, count, shown) in visible.iter().map(|c| (&c.glyphs, c.glyph_count, c.shown)).chain(moving) {
             ctx.apply_bindings(bindings);
-            ctx.apply_uniforms(UniformsSource::table(&frame));
+            ctx.apply_uniforms(UniformsSource::table(&Uniforms { turn: faded(frame.turn, shown), ..frame }));
             ctx.draw(0, 6, count);
         }
         ctx.apply_pipeline(&self.fore);
@@ -947,7 +1087,8 @@ impl Renderer {
         ctx.begin_default_pass(PassAction::clear_color(0.0, 0.0, 0.0, 1.0));
         ctx.apply_pipeline(&self.compose);
         ctx.apply_bindings(&post.compose);
-        ctx.apply_uniforms(UniformsSource::table(&plain));
+        let (cell, grid) = look.slice.uniforms();
+        ctx.apply_uniforms(UniformsSource::table(&Uniforms { cell, grid, ..plain }));
         ctx.draw(0, 6, 1);
         ctx.apply_pipeline(&self.ui);
         ctx.apply_bindings(&ui_glyphs);
@@ -1019,6 +1160,36 @@ mod tests {
     }
 
     #[test]
+    fn what_is_faded_is_held_between_none_and_all() {
+        assert_eq!([-1.0, 0.25, 7.0, f32::NAN].map(held_shown), [0.0, 0.25, 1.0, 1.0]);
+        assert_eq!(faded([1.0, 0.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.75, 0.0]);
+    }
+
+    #[test]
+    fn wash_and_stroke_are_held_and_none_changes_the_usual() {
+        let look = Look::default();
+        assert_eq!(held_look(look.wash, look.stroke), (0.0, 1.0));
+        assert_eq!(held_look(f32::NAN, f32::NAN), (0.0, 1.0));
+        assert_eq!(held_look(9.0, -1.0), (1.0, STROKE.0));
+        let mut b = Batch::default();
+        b.block(glam::Vec3::ZERO, glam::Vec3::ONE, 0.0, glam::Vec3::ONE, crate::mesh::Material::Wood);
+        assert!(!any_fine(&b));
+        b.fine = true;
+        b.block(glam::Vec3::ZERO, glam::Vec3::ONE, 0.0, glam::Vec3::ONE, crate::mesh::Material::Wood);
+        assert!(any_fine(&b));
+        assert_eq!(held_world(1.0, 1.0), 1.0);
+        assert_eq!(held_world(0.6, f32::NAN), 0.6);
+        assert_eq!(held_world(0.6, 9.0), GRAIN.1);
+    }
+
+    #[test]
+    fn a_finer_grain_writes_smaller_characters_and_none_changes_the_usual() {
+        assert_eq!(cell_size(WORLD_CELL, 2160.0, 2.0, held(Look::default().grain)), vec2(18.0, 30.0));
+        assert_eq!(cell_size(WORLD_CELL, 2160.0, 2.0, 0.5), vec2(10.0, 16.0));
+        assert_eq!((held(0.0), held(99.0), held(f32::NAN)), (0.5, 2.0, 1.0));
+    }
+
+    #[test]
     fn shaders_for_metal_are_up_to_date() {
         for (name, glsl) in for_metal() {
             let (made_from, text) = translated(&name);
@@ -1056,6 +1227,16 @@ mod tests {
             })
             .collect();
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/translated.metal"), all).unwrap();
+    }
+
+    #[test]
+    fn a_slice_shifts_whole_pixels_along_its_line_or_not_at_all() {
+        let cut = Slice { at: vec2(10.0, 20.0), angle: 0.0, apart: 9.0 };
+        assert_eq!(cut.uniforms(), ([5.0, 0.0, 0.0, 0.0], [-0.0, 1.0, 20.0, 0.0]));
+        for none in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(Slice { apart: none, ..cut }.uniforms(), Default::default(), "{none}");
+        }
+        assert_eq!(Slice { angle: f32::NAN, ..cut }.uniforms(), Default::default());
     }
 
     #[test]

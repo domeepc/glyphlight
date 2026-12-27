@@ -17,6 +17,8 @@ pub struct Camera {
     pub screen: Vec2,
     /// 1.0 is normal play, 2.0 twice as close.
     pub zoom: f32,
+    /// Radians the view is turned about the vertical, anticlockwise seen from above. 0 is usual.
+    pub turn: f32,
 }
 
 impl Camera {
@@ -24,9 +26,19 @@ impl Camera {
         self.screen.y / VIEW_UNITS * self.zoom
     }
 
+    /// World ground direction that points right on screen: `RIGHT`, turned.
+    pub fn right(&self) -> Vec2 {
+        Vec2::from_angle(self.turn).rotate(RIGHT)
+    }
+
+    /// World ground direction that points up (away from the viewer) on screen: `AWAY`, turned.
+    pub fn away(&self) -> Vec2 {
+        Vec2::from_angle(self.turn).rotate(AWAY)
+    }
+
     pub fn world_pixels(&self, p: Vec3) -> Vec2 {
         let ground = p.truncate();
-        vec2(ground.dot(RIGHT), ground.dot(AWAY) * 0.5 + p.z * 0.866) * self.pixels_per_unit()
+        vec2(ground.dot(self.right()), ground.dot(self.away()) * 0.5 + p.z * 0.866) * self.pixels_per_unit()
     }
 
     /// World-pixel position of the window's bottom-left corner, before snapping to a pixel.
@@ -60,7 +72,7 @@ mod tests {
 
     #[test]
     fn target_is_centred_and_axes_match_the_screen() {
-        let cam = Camera { target: Vec3::new(10.0, 4.0, 0.0), screen: vec2(1280.0, 720.0), zoom: 1.0 };
+        let cam = Camera { target: Vec3::new(10.0, 4.0, 0.0), screen: vec2(1280.0, 720.0), zoom: 1.0, turn: 0.0 };
         let centre = cam.project(cam.target);
         assert!((centre - vec2(640.0, 360.0)).length() < 1.0);
         let right = cam.project(cam.target + RIGHT.extend(0.0)) - centre;
@@ -68,5 +80,22 @@ mod tests {
         assert!(right.x > 0.0 && right.y.abs() < 1e-2);
         assert!(away.y > 0.0 && away.x.abs() < 1e-2);
         assert!((right.x / away.y - 2.0).abs() < 0.01, "2:1 isometric");
+    }
+
+    #[test]
+    fn a_turned_view_keeps_its_axes_and_leads_back_to_the_same_water() {
+        for turn in [0.0, 0.3, 1.6, 3.2, -2.4] {
+            let cam = Camera { target: Vec3::new(10.0, 4.0, 0.0), screen: vec2(1280.0, 720.0), zoom: 1.0, turn };
+            let centre = cam.project(cam.target);
+            assert!((centre - vec2(640.0, 360.0)).length() < 1.0, "{turn}");
+            let right = cam.project(cam.target + cam.right().extend(0.0)) - centre;
+            let away = cam.project(cam.target + cam.away().extend(0.0)) - centre;
+            assert!(right.x > 0.0 && right.y.abs() < 1e-2 && away.y > 0.0 && away.x.abs() < 1e-2, "{turn}");
+            // `afloat()` in `common.glsl`, in Rust terms.
+            let water = Vec3::new(3.0, -5.0, -0.2);
+            let px = cam.world_pixels(water) / cam.pixels_per_unit();
+            let back = cam.right() * px.x + cam.away() * 2.0 * (px.y - water.z * 0.866);
+            assert!(back.distance(water.truncate()) < 1e-3, "{turn} {back}");
+        }
     }
 }

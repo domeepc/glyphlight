@@ -39,15 +39,21 @@ The graph does not see GLSL or C, so check these by hand:
 
 - `renderer::Uniforms`, its name list in `shader()`, and `shaders/common.glsl`.
 - `Camera::world_pixels` and `iso()` in `common.glsl`; `afloat()` is its inverse, at `mesh::WATER_LEVEL`.
+- `Camera::turn`: every screen direction on the ground comes from `Camera::right()` / `away()`, or in GLSL from
+  `turned()` / `unturned()`. The moon and the traced moon map (with its mirrored trees) stay fixed to the world.
 - `text::Face`, `text::FONTS` (atlas order) and the row maths in `glyph.vert`.
 - The index order of `renderer::shapes`, the `INK_TOP` / `INK_ROWS` / `TEXELS` constants it injects, and `letters.frag`.
 - The image order of a letter grid in `Renderer::draw` and `tex0`..`tex4` in `letters.frag`.
 - `mesh::Material`, `renderer::RAMPS`, and the material constants in `solid.frag` and `cells.frag`.
+  `mesh::FINE` is added to a vertex's material for `Batch::fine`: `solid.frag` and `solid.vert` take it off again, and
+  `u_grid.w` = 2 marks the pass that lays the world's fine solids on the still grid.
+- `u_turn.w` is `Look::wash`, and `u_cell.x` is `Look::stroke` while loose glyphs are drawn.
 - `mesh::Vertex` / `mesh::Glyph` fields and the vertex attributes in `Renderer::new`.
 - `Batch::water_tile` packs a floating character into a `Glyph`; the `FLOATING` part of `glyph.vert` unpacks it.
 - `u_grid`: z = 1 off the world grid, 2 for mirrored figures, 3 for mirrored scenery; w = 1 on close-ups.
 - Pure black means contact shadow to `letters.frag`: nothing else may output it.
 - The alpha of the finished frame marks what glows, for `bloom.frag`.
+- `renderer::Slice`'s two vectors and the `u_cell` / `u_grid` that `compose` in `bloom.frag` reads them from.
 - `trace.rs` and the shaders: the map layouts (`lantern_ray` and `lamp_seen`; `moon_seen` and `mirrored`), `MIRRORED`.
   `probes.rs` sizes and packing with `probes()`; `fog.rs` and `trace::SLANT` with `lamplit()` in `common.glsl`.
 - `u_light` and `u_fx.zw` belong to the traced frame (`tracer::Frame`), not to the current `Scene`.

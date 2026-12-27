@@ -33,7 +33,11 @@ void main() {
 uniform sampler2D tex1; // the glow
 
 void main() {
-    vec2 uv = gl_FragCoord.xy / u_view.zw;
+    // `renderer::Slice`: each side of the line shows what lies a little way back along it. u_cell.xy is the shift,
+    // u_grid the line.
+    vec2 at = gl_FragCoord.xy;
+    if (u_cell.xy != vec2(0.0)) at -= dot(at, u_grid.xy) > u_grid.z ? u_cell.xy : -u_cell.xy;
+    vec2 uv = at / u_view.zw;
     vec3 c = texture(tex0, uv).rgb;
     vec3 glow = texture(tex1, uv).rgb;
     // Held down where much glows at once, or a window or the moon on water would wash out; and laid

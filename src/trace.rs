@@ -97,7 +97,8 @@ pub fn solids(b: &Batch) -> Vec<Tri> {
         .iter()
         .filter_map(|i| {
             let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
-            let flat = [Material::Ground, Material::Water].map(|m| m as u8 as f32).contains(&a.material);
+            let flat =
+                [Material::Ground, Material::Water].map(|m| m as u8 as f32).contains(&(a.material % crate::mesh::FINE));
             let (ab, ac) = (p.pos - a.pos, q.pos - a.pos);
             (!flat && a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12).then_some(Tri {
                 a: a.pos,

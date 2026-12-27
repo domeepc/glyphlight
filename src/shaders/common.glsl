@@ -9,6 +9,7 @@ uniform vec4 u_grid;
 uniform vec4 u_fx;     // memory, cut-away, probes' centre zw
 uniform vec4 u_lamp;   // lantern's tint rgb, mist's strength w
 uniform vec4 u_sky;    // night's tint rgb, glow's strength w
+uniform vec4 u_turn;   // cosine and sine of the camera's turn, how far this square has faded out z
 
 // Traced by `engine/trace.rs`.
 uniform sampler2D u_lantern; // RG: how far the first blocker is, each way from the lantern
@@ -42,10 +43,21 @@ float noise(vec2 p) {
                mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
 }
 
+// A direction of the usual view's ground, as the camera's turn has it in the world.
+vec2 turned(vec2 v) {
+    return vec2(v.x * u_turn.x - v.y * u_turn.y, v.x * u_turn.y + v.y * u_turn.x);
+}
+
+// And a world direction as the usual view would have it, so that screen sums can stay as written.
+vec2 unturned(vec2 v) {
+    return vec2(v.x * u_turn.x + v.y * u_turn.y, v.y * u_turn.x - v.x * u_turn.y);
+}
+
 // GPU twin of `camera::Camera::world_pixels`.
 vec3 iso(vec3 p) {
-    float right = (p.x - p.y) * 0.70710678;
-    float away = (p.x + p.y) * 0.70710678;
+    vec2 q = unturned(p.xy);
+    float right = (q.x - q.y) * 0.70710678;
+    float away = (q.x + q.y) * 0.70710678;
     float depth = (away * 0.866 - p.z * 0.5 - u_mood.w) / 40.0;
     return vec3(vec2(right, away * 0.5 + p.z * 0.866) * u_player.w, depth);
 }
@@ -54,7 +66,7 @@ vec3 iso(vec3 p) {
 vec3 afloat(vec2 px) {
     px = (px + u_view.xy) / u_player.w;
     float away = 2.0 * (px.y - WATER_LEVEL * 0.866);
-    return vec3(vec2(away + px.x, away - px.x) * 0.70710678, WATER_LEVEL);
+    return vec3(turned(vec2(away + px.x, away - px.x) * 0.70710678), WATER_LEVEL);
 }
 
 vec4 to_clip(vec3 iso_px) {
@@ -210,8 +222,9 @@ float damp(vec2 p) {
 // The lantern's mist between the viewer and `p`, read where the view through `p` meets the ground.
 vec3 lamplit(vec3 c, vec3 p) {
     if (u_light.w <= 0.0) return c;
-    vec2 g = p.xy + SLANT * p.z;
-    vec2 off = abs(g - u_light.xy - SLANT * FOG_TOP * 0.5);
+    vec2 slant = turned(vec2(SLANT));
+    vec2 g = p.xy + slant * p.z;
+    vec2 off = abs(g - u_light.xy - slant * FOG_TOP * 0.5);
     if (max(off.x, off.y) > FOG_SIDE * 0.5 - 0.5 || p.z >= FOG_TOP) return c;
     vec4 at = textureLod(u_fog, g / FOG_SIDE, 0.0);
     float h = max(p.z, 0.0) / FOG_TOP * 4.0;

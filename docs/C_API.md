@@ -117,7 +117,15 @@ ids are 64 bits wide.
 | | `gly_layer` | One of the four per-frame batches |
 | | `gly_look_default` | The starting look |
 | | `gly_set_look` | Bloom, fog, anti-aliasing, boughs, tints |
+| | `gly_set_grain` | Size of the characters, 0.5 to 2; smaller is finer |
+| | `gly_set_world_grain` | Size of the static world's characters beside the grain, 0.5 to 2 |
+| | `gly_batch_set_fine` | Solids added from now on are written with the small characters of figures |
+| | `gly_set_wash` | How much of a cell's own colour lies behind its letter, 0 to 1 |
+| | `gly_set_stroke` | Width of the strokes of wind-blown loose glyphs, 0.25 to 1 |
+| | `gly_set_slice` | Cuts the finished picture along a line and slides its sides apart; the UI stays whole |
 | | `gly_project` | World point to window pixels |
+| | `gly_set_turn` | Turns the view about the vertical, in radians |
+| | `gly_fade` | How much of a chunk of the world is drawn, 0 to 1 |
 | Batches | `gly_batch_new` | A new empty batch |
 | | `gly_batch_free` | Frees it |
 | | `gly_batch_clear` | Empties it |

@@ -109,7 +109,7 @@ void main() {
     if (mirror) {
         if (!on_water()) discard;
         // Where on the water this cell lies, and how the ripple there moves what is mirrored.
-        vec2 slope = waves(afloat((cell + 0.5) * u_cell.xy - u_cell.zw).xy, u_mood.x);
+        vec2 slope = unturned(waves(afloat((cell + 0.5) * u_cell.xy - u_cell.zw).xy, u_mood.x));
         vec2 swerve = vec2(slope.x - slope.y, slope.x + slope.y);
         from += swerve * vec2(0.55, 0.35) * u_player.w / u_cell.xy;
         facing = smoothstep(-0.16, 0.02, swerve.y);
@@ -178,9 +178,24 @@ void main() {
     }
     // Small figures need a fuller backing to be found at a glance.
     float backing = drawing ? 0.22 : 0.3;
-    // A cell the figure barely enters is only its letter, over whatever lies behind.
-    if (cover < 0.5 * close_by && ink < 0.35) discard;
+    float wash = drawing ? 0.0 : u_turn.w;
     vec3 own = sum.rgb / max(cover, 0.5);
+    if (wash > 0.0) {
+        // With the surface behind the letters, its outline is the solid's own, texel by texel.
+        vec4 texel = texelFetch(tex1, ivec2(from * TEXELS), 0);
+        bool there = texel.a > 0.0 && peak(texel.rgb) > 0.0;
+        if (!there && ink < 0.35) {
+            if (mirror || texel.a == 0.0 || on_water()) discard;
+            put(vec3(0.0), depth, 0.0);
+            return;
+        }
+        own = there ? mix(sum.rgb / cover, texel.rgb, 0.7) : sum.rgb / cover;
+        backing = mix(backing, 1.0, wash);
+        lit *= 1.0 - 0.7 * wash;
+    } else if (cover < 0.5 * close_by && ink < 0.35) {
+        // A cell the figure barely enters is only its letter, over whatever lies behind.
+        discard;
+    }
     vec3 c = own * backing + best.rgb / max(peak(best.rgb), 0.004) * lit * ink;
     // Occluded parts sink into a deeper shade of their own colour, edges catch the light.
     c = mix(c, c * c / max(peak(c), 0.004) * 0.35 + c * 0.12, form.x * 0.95);

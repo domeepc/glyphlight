@@ -308,6 +308,7 @@ impl Demo {
                 screen,
                 // Stands further off in a narrow window, so that the lamps stay in view.
                 zoom: 1.25 * (screen.x / screen.y / 1.6).clamp(0.55, 1.0),
+                turn: 0.0,
             },
             time,
             player: self.walker_at() - Vec3::Z * 0.9,

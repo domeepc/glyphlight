@@ -57,7 +57,7 @@ fn main() -> Result<(), &'static str> {
             "Space: jump",
         );
         Scene {
-            camera: Camera { target: middle, screen: app.screen, zoom: 1.0 },
+            camera: Camera { target: middle, screen: app.screen, zoom: 1.0, turn: 0.0 },
             time: app.time,
             player: at,
             lantern: (middle + vec3(1.5, -1.5, 1.5), 9.0),
@@ -87,6 +87,8 @@ A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `water_tile`.
 | Put in | For |
 |---|---|
 | `Renderer::load_world` | Scenery that never moves, in chunks of (centre, batch). Slow to load, cheap to draw |
+| `Renderer::fade` | How much of one of those chunks is drawn, 0 to 1. Its light is still traced, so a room without its roof stays dark |
+| `Camera::turn` | Radians the view is turned about the vertical; `Camera::right()` and `away()` are the screen's directions on the ground. The world and its moon stay put |
 | `layers.actors` | Figures and whatever moves. `Scene::player` pins their characters, so that they do not flicker |
 | `layers.still` | Things that lie still but may go, such as an item to pick up |
 | `layers.close` | Large pictures near the eye, such as a face |
@@ -110,9 +112,14 @@ traced at once.
 | `antialias` | off | Smooths the edges of characters, not the steps between them. Costs four times the pixels |
 | `boughs` | on | Dark branches at the window's edge while `Scene::cut_away` is above 0 |
 | `lamp_tint`, `sky_tint` | white | Multiply the colours of the lantern and of the night |
+| `grain` | 1.0 | Size of the characters of the world and the figures, 0.5 to 2: smaller is finer. Loose glyphs and words keep their size |
+| `world_grain` | 1.0 | Size of the static world's characters beside `grain`: above 1, broad surfaces are larger and quieter |
+| `wash` | 0.0 | How much of each cell's own shaded colour lies behind its letter, 0 to 1: surfaces read as solid, letters as their texture |
+| `stroke` | 1.0 | Width of the strokes of loose glyphs that bend in the wind, 0.25 to 1: finer grass of the same height |
 
-In `Scene`, `dread` reddens the ambient light, `memory` fades the picture into the past, and `cut_away` opens the view
-where scenery stands in front of the player.
+Characters need not be one size. Raise `world_grain` for calm, broad surfaces, and set `Batch::fine`
+(`gly_batch_set_fine`) while adding a small or telling thing of the static world, to have it written with the small,
+shape-picked letters of figures. It is lit, misted, hidden and faded as before.
 
 ## Physics
 

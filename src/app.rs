@@ -70,6 +70,8 @@ pub struct App {
     pub(crate) keys: Keys<KeyCode>,
     pub(crate) buttons: Keys<MouseButton>,
     pub(crate) quit: bool,
+    /// Set by `gly_set_turn`: `GlyScene` has no room for `Camera::turn`.
+    pub(crate) turn: f32,
     pub(crate) save_to: Option<PathBuf>,
 }
 
@@ -236,6 +238,7 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             keys: Keys::new(),
             buttons: Keys::new(),
             quit: false,
+            turn: 0.0,
             save_to: None,
         };
         Box::new(Runner { app, frame: Box::new(frame), gamepad: Gamepad::new(), last: Instant::now() })
