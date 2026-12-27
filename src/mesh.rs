@@ -1,0 +1,224 @@
+//! Geometry the renderer understands: shaded solids plus free-standing glyphs.
+use super::rand::noise;
+use glam::{Vec2, Vec3, vec2, vec3};
+use std::f32::consts::{PI, TAU};
+
+/// Height of all open water.
+pub const WATER_LEVEL: f32 = -0.2;
+
+/// Picks the row of characters a surface is drawn with. Rows live in `renderer::RAMPS`.
+#[derive(Clone, Copy)]
+pub enum Material {
+    Stone,
+    Wood,
+    Water,
+    Ground,
+    Cloth,
+    Flesh,
+    /// Ignores all lighting, and has a halo round it.
+    Glow,
+    /// Pale of itself as `Glow` is, with no halo.
+    Bone,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vertex {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub color: Vec3,
+    pub material: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Glyph {
+    /// World position, or window pixels (y up) when drawn as UI.
+    pub pos: Vec3,
+    pub color: Vec3,
+    pub ch: f32,
+    /// Height in world units, or in pixels when drawn as UI.
+    pub size: f32,
+    pub angle: f32,
+    /// How far wind bends it, in radians. Negative marks a glyph that gives off its own light.
+    pub sway: f32,
+}
+
+#[derive(Default)]
+pub struct Batch {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub glyphs: Vec<Glyph>,
+    /// Characters lying on water, see `water_tile`. Only the static world has any.
+    pub water: Vec<Glyph>,
+}
+
+/// What the caller rebuilds every frame.
+#[derive(Default)]
+pub struct Layers {
+    /// Sampled from the player.
+    pub actors: Batch,
+    /// Sampled from the world, so that what stays put does not crawl while he walks.
+    pub still: Batch,
+    /// Shown large: solids only, drawn as characters picked by their shape, over everything but the UI.
+    pub close: Batch,
+    pub ui: Batch,
+}
+
+impl Layers {
+    pub fn clear(&mut self) {
+        for batch in [&mut self.actors, &mut self.still, &mut self.close, &mut self.ui] {
+            batch.clear();
+        }
+    }
+}
+
+impl Batch {
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+        self.glyphs.clear();
+        self.water.clear();
+    }
+
+    /// Adds what was built before, for things too many to model again every frame.
+    pub fn append(&mut self, other: &Batch) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.extend(other.indices.iter().map(|i| base + i));
+        self.glyphs.extend_from_slice(&other.glyphs);
+        self.water.extend_from_slice(&other.water);
+    }
+
+    /// A character floating at `pos`, which `glyph.vert` tilts with the waves. `moon` is how far it lies
+    /// from where the moon's image is seen, `run` the speed it drifts towards `flow` (radians), `shine`
+    /// how brightly it mirrors. It packs these into a `Glyph`: moon and shine in `color`, the flow in
+    /// `angle`, and -2 - `run` in `sway`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn water_tile(&mut self, pos: Vec3, ch: u8, size: f32, moon: Vec2, run: f32, flow: f32, shine: f32) {
+        let color = moon.extend(shine);
+        self.water.push(Glyph { pos, color, ch: ch as f32, size, angle: flow, sway: -2.0 - run });
+    }
+
+    pub fn glyph(&mut self, pos: Vec3, ch: u8, size: f32, angle: f32, sway: f32, color: Vec3) {
+        self.glyphs.push(Glyph { pos, color, ch: ch as f32, size, angle, sway });
+    }
+
+    fn vertex(&mut self, pos: Vec3, normal: Vec3, color: Vec3, material: Material) {
+        self.vertices.push(Vertex { pos, normal, color, material: material as u8 as f32 });
+    }
+
+    /// Joins `rows` x `cols` vertices, pushed row by row starting at `base`, into quads.
+    fn stitch(&mut self, base: usize, rows: usize, cols: usize) {
+        for r in 0..rows - 1 {
+            for c in 0..cols - 1 {
+                let a = (base + r * cols + c) as u32;
+                let b = a + cols as u32;
+                self.indices.extend([a, a + 1, b, b, a + 1, b + 1]);
+            }
+        }
+    }
+
+    /// A closed tube through `path` points of (centre, radius): trunks, limbs, coats, posts.
+    pub fn tube(&mut self, path: &[(Vec3, f32)], color: Vec3, material: Material) {
+        const SIDES: usize = 9;
+        let base = self.vertices.len();
+        let last = path.len() - 1;
+        let first_dir = (path[1].0 - path[0].0).normalize();
+        let mut u = first_dir.any_orthonormal_vector();
+        let mut ring = |centre: Vec3, radius: f32, dir: Vec3, cap: Option<Vec3>| {
+            u = (u - dir * u.dot(dir)).normalize();
+            let v = dir.cross(u);
+            for s in 0..=SIDES {
+                let (sin, cos) = (s as f32 / SIDES as f32 * TAU).sin_cos();
+                let out = u * cos + v * sin;
+                self.vertex(centre + out * radius, cap.unwrap_or(out), color, material);
+            }
+        };
+        ring(path[0].0, 0.0, first_dir, Some(-first_dir));
+        let mut dir = first_dir;
+        for (i, &(centre, radius)) in path.iter().enumerate() {
+            dir = (path[(i + 1).min(last)].0 - path[i.saturating_sub(1)].0).normalize();
+            ring(centre, radius, dir, None);
+        }
+        ring(path[last].0, 0.0, dir, Some(dir));
+        self.stitch(base, path.len() + 2, SIDES + 1);
+    }
+
+    /// An ellipsoid. `rough` displaces its surface, turning a ball into a boulder.
+    pub fn blob(&mut self, centre: Vec3, radii: Vec3, rough: f32, color: Vec3, material: Material) {
+        const RINGS: usize = 9;
+        const SIDES: usize = 14;
+        let base = self.vertices.len();
+        for r in 0..=RINGS {
+            let (ring, z) = (r as f32 / RINGS as f32 * PI).sin_cos();
+            for s in 0..=SIDES {
+                let (sin, cos) = ((s % SIDES) as f32 / SIDES as f32 * TAU).sin_cos();
+                let dir = vec3(ring * cos, ring * sin, z);
+                let bump = noise(vec2(dir.x + centre.x, dir.y + centre.y) * 1.7 + dir.z * 1.3) - 0.5;
+                let pos = centre + dir * radii * (1.0 + bump * rough);
+                self.vertex(pos, (dir / radii + dir * bump * rough).normalize(), color, material);
+            }
+        }
+        self.stitch(base, RINGS + 1, SIDES + 1);
+    }
+
+    /// A box turned by `yaw` radians around the vertical.
+    pub fn block(&mut self, centre: Vec3, half: Vec3, yaw: f32, color: Vec3, material: Material) {
+        let turn = |v: Vec3| Vec2::from_angle(yaw).rotate(v.truncate()).extend(v.z);
+        for axis in 0..3 {
+            for sign in [-1.0, 1.0] {
+                let base = self.vertices.len();
+                let mut n = Vec3::ZERO;
+                n[axis] = sign;
+                for (a, b) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                    let mut corner = n;
+                    corner[(axis + 1) % 3] = a;
+                    corner[(axis + 2) % 3] = b;
+                    self.vertex(centre + turn(corner * half), turn(n), color, material);
+                }
+                self.stitch(base, 2, 2);
+            }
+        }
+    }
+
+    /// A square sheet of `cells`² quads from `min`; `surface` gives each point's height and colour.
+    pub fn sheet(
+        &mut self,
+        min: Vec2,
+        size: f32,
+        cells: usize,
+        material: Material,
+        surface: impl Fn(Vec2) -> (f32, Vec3),
+    ) {
+        let base = self.vertices.len();
+        for y in 0..=cells {
+            for x in 0..=cells {
+                let p = min + vec2(x as f32, y as f32) * (size / cells as f32);
+                let (z, color) = surface(p);
+                self.vertex(p.extend(z), Vec3::Z, color, material);
+            }
+        }
+        self.stitch(base, cells + 1, cells + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shape_is_finite_and_indexes_its_own_vertices() {
+        let mut b = Batch::default();
+        b.tube(&[(Vec3::ZERO, 1.0), (Vec3::Z, 0.5), (vec3(0.5, 0.0, 2.0), 0.1)], Vec3::ONE, Material::Wood);
+        b.blob(Vec3::ONE, Vec3::splat(2.0), 0.4, Vec3::ONE, Material::Stone);
+        b.block(Vec3::ONE, Vec3::ONE, 0.7, Vec3::ONE, Material::Wood);
+        b.sheet(Vec2::ZERO, 4.0, 3, Material::Ground, |_| (0.0, Vec3::ONE));
+        let mut twice = Batch::default();
+        twice.append(&b);
+        twice.append(&b);
+        assert_eq!(twice.indices[b.indices.len()] as usize, b.vertices.len() + b.indices[0] as usize);
+        assert!(b.vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_normalized()));
+        assert!(b.indices.iter().all(|&i| (i as usize) < b.vertices.len()));
+    }
+}

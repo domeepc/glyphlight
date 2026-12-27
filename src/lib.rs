@@ -2,4 +2,5 @@
 
 pub use {glam, miniquad};
 
+pub mod mesh;
 pub mod rand;
