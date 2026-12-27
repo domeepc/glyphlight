@@ -68,9 +68,9 @@ pub struct App {
     /// The window is closing: this is the last call and nothing more is drawn, so save now.
     pub closing: bool,
     pub(crate) keys: Keys<KeyCode>,
-    buttons: Keys<MouseButton>,
-    quit: bool,
-    save_to: Option<PathBuf>,
+    pub(crate) buttons: Keys<MouseButton>,
+    pub(crate) quit: bool,
+    pub(crate) save_to: Option<PathBuf>,
 }
 
 impl App {
