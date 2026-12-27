@@ -1,5 +1,5 @@
 // Shared by every shader. Mirrors `renderer::Uniforms`.
-uniform vec4 u_view;   // world-pixel origin xy, target size zw
+uniform vec4 u_view;   // world-pixel origin xy, target size zw (scale and window height while letters are laid down)
 uniform vec4 u_light;  // lantern position xyz, radius w (0 = out)
 uniform vec4 u_player; // position xyz, pixels per world unit w
 uniform vec4 u_mood;   // time, moonlight, dread, camera depth

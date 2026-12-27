@@ -1,4 +1,4 @@
-//@ solid.vert 22d9a27e500dfdd8
+//@ solid.vert aa99cc09a94a6001
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -72,7 +72,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _49 [[buffer
     return out;
 }
 
-//@ solid.frag cd9ef78a8e70772f
+//@ solid.frag 78ddf7e75e969516
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -705,7 +705,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Uniforms& _255 [[buf
     return out;
 }
 
-//@ cells.vert 3db3caf24a7863ee
+//@ cells.vert db591bb1c352c659
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -743,7 +743,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ cells.frag ba8abfbea1e7e83e
+//@ cells.frag 69b060e92621f7c9
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -829,7 +829,7 @@ fragment main0_out main0(constant Uniforms& _78 [[buffer(0)]], texture2d<float> 
     return out;
 }
 
-//@ letters.vert 9c8d4470c42ecb69
+//@ letters.vert 97565ff50a9ae372
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -867,7 +867,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ letters.frag 53a5e17747c442fb
+//@ letters.frag 02746b9875d6251e
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -947,7 +947,7 @@ struct main0_out
 static inline __attribute__((always_inline))
 bool on_water(constant Uniforms& _186, thread float4& gl_FragCoord, texture2d<float> tex4, sampler tex4Smplr)
 {
-    float2 size = round((float2(6.0, 10.0) * _186.u_view.w) / float2(720.0));
+    float2 size = round((float2(6.0, 10.0) * _186.u_view.w) / float2(720.0)) * _186.u_view.z;
     int2 at = int2((gl_FragCoord.xy + mod(_186.u_view.xy, size)) / size);
     return (floor((tex4.read(uint2(at), 0).w * 16.0) + 0.5) - 1.0) == 2.0;
 }
@@ -1186,16 +1186,16 @@ fragment main0_out main0(constant Uniforms& _186 [[buffer(0)]], texture2d<float>
             discard_fragment();
         }
         float2 param = ((cell + float2(0.5)) * _186.u_cell.xy) - _186.u_cell.zw;
-        float3 _843 = afloat(param, _186);
-        float2 param_1 = _843.xy;
+        float3 _846 = afloat(param, _186);
+        float2 param_1 = _846.xy;
         float param_2 = _186.u_mood.x;
         float2 slope = waves(param_1, param_2);
         float2 swerve = float2(slope.x - slope.y, slope.x + slope.y);
         from += (((swerve * float2(0.550000011920928955078125, 0.3499999940395355224609375)) * _186.u_player.w) / _186.u_cell.xy);
         facing = smoothstep(-0.1599999964237213134765625, 0.0199999995529651641845703125, swerve.y);
         float2 param_3 = gl_FragCoord.xy;
-        float3 _883 = afloat(param_3, _186);
-        float3 param_4 = _883;
+        float3 _886 = afloat(param_3, _186);
+        float3 param_4 = _886;
         sheet = ((iso(param_4, _186).z * 0.5) + 0.5) - 0.00200000009499490261077880859375;
     }
     float4 sum = float4(0.0);
@@ -1225,21 +1225,21 @@ fragment main0_out main0(constant Uniforms& _186 [[buffer(0)]], texture2d<float>
     }
     float2 param_7 = from;
     float param_8;
-    float _975 = nearest(param_7, param_8, tex1, tex1Smplr, tex3, tex3Smplr);
+    float _978 = nearest(param_7, param_8, tex1, tex1Smplr, tex3, tex3Smplr);
     float cover = param_8;
-    float depth = _975;
+    float depth = _978;
     if (cover == 0.0)
     {
-        bool _993;
+        bool _996;
         if (!mirror)
         {
-            _993 = tex1.read(uint2(int2(at * float2(4.0, 6.0))), 0).w == 0.0;
+            _996 = tex1.read(uint2(int2(at * float2(4.0, 6.0))), 0).w == 0.0;
         }
         else
         {
-            _993 = mirror;
+            _996 = mirror;
         }
-        if (_993)
+        if (_996)
         {
             discard_fragment();
         }
@@ -1258,56 +1258,56 @@ fragment main0_out main0(constant Uniforms& _186 [[buffer(0)]], texture2d<float>
     float steps = even ? 2.0 : 3.0;
     if (drawing && even)
     {
-        float _1027;
+        float _1030;
         if (top < 0.5)
         {
-            _1027 = 1.0;
+            _1030 = 1.0;
         }
         else
         {
-            _1027 = (top < 0.800000011920928955078125) ? 2.0 : 3.0;
+            _1030 = (top < 0.800000011920928955078125) ? 2.0 : 3.0;
         }
-        steps = _1027;
+        steps = _1030;
     }
     float close_by = smoothstep(8.0, 11.0, _186.u_player.w / _186.u_cell.y);
-    float3 _1045;
+    float3 _1048;
     if (drawing)
     {
-        _1045 = float3(0.0);
+        _1048 = float3(0.0);
     }
     else
     {
         float2 param_12 = from;
         float param_13 = depth;
-        _1045 = relief(param_12, param_13, tex1, tex1Smplr, tex3, tex3Smplr) * close_by;
+        _1048 = relief(param_12, param_13, tex1, tex1Smplr, tex3, tex3Smplr) * close_by;
     }
-    float3 form = _1045;
+    float3 form = _1048;
     steps *= ((1.0 + (0.25 * fast::min(form.z, 0.0))) - (0.20000000298023223876953125 * form.x));
     int2 key = int2(0);
     for (int i_1 = 0; i_1 < 6; i_1++)
     {
         int level0 = int((steps * powr(v[i_1] / top, 1.60000002384185791015625)) + 0.5);
-        int _1092 = i_1 / 3;
-        key[_1092] += (level0 << (2 * (i_1 % 3)));
+        int _1095 = i_1 / 3;
+        key[_1095] += (level0 << (2 * (i_1 % 3)));
     }
     float2 param_14 = cell + _186.u_grid.xy;
-    float _1116 = hash(param_14);
-    float letter = floor((tex2.read(uint2(key), 0)[int(_1116 * 4.0) & 3] * 255.0) + 0.5);
+    float _1119 = hash(param_14);
+    float letter = floor((tex2.read(uint2(key), 0)[int(_1119 * 4.0) & 3] * 255.0) + 0.5);
     float2 in_cell = fract(at);
     float2 slot = float2(mod(letter, 16.0), floor(letter / 16.0));
     float2 px = ((slot + float2(in_cell.x, 0.0)) * float2(32.0, 52.0)) + float2(0.0, 0.0 + ((1.0 - in_cell.y) * 40.0));
     float lod = log2(fast::max(32.0 / _186.u_cell.x, 40.0 / _186.u_cell.y)) - 0.800000011920928955078125;
     float ink = tex0.sample(tex0Smplr, (px / float2(int2(tex0.get_width(), tex0.get_height()))), level(lod)).x;
-    float _1177;
+    float _1180;
     if (top < 0.0500000007450580596923828125)
     {
-        _1177 = 0.0;
+        _1180 = 0.0;
     }
     else
     {
-        _1177 = 0.25 + (0.949999988079071044921875 * top);
+        _1180 = 0.25 + (0.949999988079071044921875 * top);
     }
-    float lit = _1177;
+    float lit = _1180;
     if (drawing)
     {
         lit = 0.07999999821186065673828125 + ((1.10000002384185791015625 * top) * top);
@@ -1332,28 +1332,28 @@ fragment main0_out main0(constant Uniforms& _186 [[buffer(0)]], texture2d<float>
         float3 param_17 = c_1;
         float param_18 = (sheet * 2.0) - 1.0;
         float param_19 = 0.550000011920928955078125;
-        float3 _1306 = grade(param_17, param_18, param_19, _186);
-        out.frag = float4(_1306, best.w * mix(0.449999988079071044921875, 1.0, facing));
+        float3 _1309 = grade(param_17, param_18, param_19, _186);
+        out.frag = float4(_1309, best.w * mix(0.449999988079071044921875, 1.0, facing));
         return out;
     }
-    bool _1322 = best.w > 0.4199999868869781494140625;
-    bool _1329;
-    if (_1322)
+    bool _1325 = best.w > 0.4199999868869781494140625;
+    bool _1332;
+    if (_1325)
     {
-        _1329 = best.w < 0.4699999988079071044921875;
+        _1332 = best.w < 0.4699999988079071044921875;
     }
     else
     {
-        _1329 = _1322;
+        _1332 = _1325;
     }
     float3 param_20 = c_1;
     float param_21 = drawing ? 0.0 : depth;
-    float param_22 = float(_1329);
+    float param_22 = float(_1332);
     put(param_20, param_21, param_22, _186, out.gl_FragDepth, out.frag);
     return out;
 }
 
-//@ bright.vert e6c6d661ffbc430c
+//@ bright.vert 6d64c9e4bd6a3ccb
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1391,7 +1391,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ bright.frag 100377bcb86ec653
+//@ bright.frag 35d11afdabc26042
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1431,7 +1431,7 @@ fragment main0_out main0(constant Uniforms& _61 [[buffer(0)]], texture2d<float> 
     return out;
 }
 
-//@ blur.vert 72e85e6bd977cd71
+//@ blur.vert c90e73471497f3c2
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1469,7 +1469,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ blur.frag b247ecfa66a22c94
+//@ blur.frag c37045a04b8635bd
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1508,7 +1508,7 @@ fragment main0_out main0(constant Uniforms& _49 [[buffer(0)]], texture2d<float> 
     return out;
 }
 
-//@ compose.vert 3db3caf24a7863ee
+//@ compose.vert db591bb1c352c659
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1546,7 +1546,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ compose.frag 0be39be14690cd63
+//@ compose.frag 8d9a4fa1dd487142
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -1650,7 +1650,7 @@ fragment main0_out main0(constant Uniforms& _72 [[buffer(0)]], texture2d<float> 
     return out;
 }
 
-//@ glyph.vert 4e555c0d14b38746
+//@ glyph.vert ffbff54a79db73ed
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -2200,7 +2200,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _207 [[buffe
     return out;
 }
 
-//@ glyph.frag 6f1d84b253a7ba33
+//@ glyph.frag 296a14b31670f328
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -2242,7 +2242,7 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> tex0 [[textu
     return out;
 }
 
-//@ floating.vert b64ac8aee4c47c62
+//@ floating.vert ecaa8364dae5fe65
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -2699,7 +2699,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _203 [[buffe
     return out;
 }
 
-//@ floating.frag a1d4209e75b94d77
+//@ floating.frag ed188184e717bb90
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -2738,7 +2738,7 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> tex0 [[textu
     return out;
 }
 
-//@ ui.vert 288e3aaf64f5e00e
+//@ ui.vert ceca1757d328c855
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -2796,7 +2796,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _115 [[buffe
     return out;
 }
 
-//@ ui.frag 83950d5e09a88ccb
+//@ ui.frag 36cf35a1282204e0
 #include <metal_stdlib>
 #include <simd/simd.h>
 

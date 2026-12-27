@@ -95,7 +95,8 @@ void put(vec3 c, float depth, float glows) {
 
 // Whether the world's character at this pixel is water.
 bool on_water() {
-    vec2 size = round(WORLD_CELL * u_view.w / 720.0);
+    // shortcut: the GPU may round a half the other way than `Renderer::grid`, as at 900 high; hand the cell over instead.
+    vec2 size = round(WORLD_CELL * u_view.w / 720.0) * u_view.z;
     ivec2 at = ivec2((gl_FragCoord.xy + mod(u_view.xy, size)) / size);
     return floor(texelFetch(tex4, at, 0).a * 16.0 + 0.5) - 1.0 == WATER;
 }

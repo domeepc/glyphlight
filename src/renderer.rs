@@ -81,6 +81,8 @@ pub struct Look {
     pub bloom: f32,
     /// Strength of the ground mist and of the lantern's light on it. 0 is none.
     pub fog: f32,
+    /// Draws the characters at twice the window's size and averages them down.
+    pub antialias: bool,
     /// Boughs against the window's edges, while `Scene::cut_away` is above 0.
     pub boughs: bool,
     /// Multiplies the colour of the lantern's light.
@@ -91,7 +93,7 @@ pub struct Look {
 
 impl Default for Look {
     fn default() -> Self {
-        Self { bloom: 1.0, fog: 1.0, boughs: true, lamp_tint: Vec3::ONE, sky_tint: Vec3::ONE }
+        Self { bloom: 1.0, fog: 1.0, antialias: false, boughs: true, lamp_tint: Vec3::ONE, sky_tint: Vec3::ONE }
     }
 }
 
@@ -657,8 +659,9 @@ impl Renderer {
             .collect();
     }
 
-    fn grid(&mut self, screen: Vec2, cell: Vec2, texels: Vec2, filter: FilterMode) -> Grid {
-        let cell = (cell * screen.y / 720.0).round().max(Vec2::ONE);
+    fn grid(&mut self, screen: Vec2, scale: f32, cell: Vec2, texels: Vec2, filter: FilterMode) -> Grid {
+        // Whole window pixels even when drawn larger, or letters would lie between them and blur.
+        let cell = (cell * screen.y / scale / 720.0).round().max(Vec2::ONE) * scale;
         // One spare cell each way, since the grid scrolls by less than a cell.
         let size = (screen / cell).ceil() + 1.0;
         let params = TextureParams {
@@ -740,16 +743,21 @@ impl Renderer {
     pub fn draw(&mut self, scene: &Scene, layers: &Layers) {
         let Layers { actors, still, close, ui } = layers;
         let look = self.look;
-        let screen = scene.camera.screen;
+        // Anti-aliasing draws everything but the words at twice the size; `compose` averages it down.
+        // shortcut: `bright` takes four taps each way, so above 720 high it now skips pixels; add taps if small glows shimmer.
+        let scale = if look.antialias { 2.0 } else { 1.0 };
+        let window = scene.camera.screen;
+        let camera = Camera { screen: window * scale, ..scene.camera };
+        let screen = camera.screen;
         if self.grids.as_ref().is_none_or(|(size, ..)| *size != screen) {
             if let Some((_, old, post)) = self.grids.take() {
                 for pass in old.map(|g| g.pass).into_iter().chain(post.glow).chain([post.scene]) {
                     self.ctx.delete_render_pass(pass);
                 }
             }
-            let world = self.grid(screen, WORLD_CELL, Vec2::ONE, FilterMode::Nearest);
+            let world = self.grid(screen, scale, WORLD_CELL, Vec2::ONE, FilterMode::Nearest);
             let [actor, still, near, mirror, upside] = [(); 5].map(|()| {
-                let mut grid = self.grid(screen, LETTER_CELL, LETTER_TEXELS, FilterMode::Linear);
+                let mut grid = self.grid(screen, scale, LETTER_CELL, LETTER_TEXELS, FilterMode::Linear);
                 grid.bindings.images.insert(2, self.shapes);
                 grid.bindings.images.push(world.bindings.images[1]);
                 grid
@@ -776,11 +784,12 @@ impl Renderer {
         let traced = self.tracer.work().frame.unwrap_or(now);
         let (lantern, radius) = traced.lamp;
 
-        let origin = scene.camera.origin();
+        // Scaled after snapping, so that characters keep their place whether anti-aliased or not.
+        let origin = scene.camera.origin() * scale;
         let frame = Uniforms {
             view: [origin.x, origin.y, screen.x, screen.y],
             light: lantern.extend(radius).to_array(),
-            player: scene.player.extend(scene.camera.pixels_per_unit()).to_array(),
+            player: scene.player.extend(camera.pixels_per_unit()).to_array(),
             mood: [scene.time, scene.moonlight, scene.dread, scene.camera.target.truncate().dot(AWAY) * 0.866],
             fx: [scene.memory, scene.cut_away, traced.centre.x, traced.centre.y],
             lamp: look.lamp_tint.extend(look.fog).to_array(),
@@ -793,7 +802,7 @@ impl Renderer {
         let still_glyphs = self.bind_glyphs(&still.glyphs, BufferUsage::Stream);
         let close_solids = self.bind_solids(close, BufferUsage::Stream);
         let framed = look.boughs && scene.cut_away > 0.0;
-        let over = if framed { foreground(&scene.camera, scene.time) } else { Vec::new() };
+        let over = if framed { foreground(&camera, scene.time) } else { Vec::new() };
         let over_glyphs = self.bind_glyphs(&over, BufferUsage::Stream);
         let ui_glyphs = self.bind_glyphs(&ui.glyphs, BufferUsage::Stream);
 
@@ -805,8 +814,8 @@ impl Renderer {
             self.chunks.iter().filter(|c| scene.camera.sees(c.centre - AWAY * 2.0 * TALL, c.radius)).collect();
         // Snapping the grid to whole cells pins characters to the world instead of the window. The actor
         // grid is pinned to the player instead, so he is sampled the same way wherever he walks.
-        let exact = scene.camera.exact_origin();
-        let him = scene.camera.world_pixels(scene.player);
+        let exact = camera.exact_origin();
+        let him = camera.world_pixels(scene.player);
         let pins = [Vec2::ZERO, him, Vec2::ZERO, Vec2::ZERO, him, Vec2::ZERO];
         // Per grid: its pin, the whole cells from there to its corner, and the sub-cell scroll.
         let snapped: [(Vec2, Vec2, Vec2); 6] = std::array::from_fn(|i| {
@@ -818,7 +827,8 @@ impl Renderer {
             let o = if pin == him { exact } else { origin };
             let first = ((o - pin) / cell).floor();
             let corner = pin + first * cell;
-            (corner, first, (o - corner).round())
+            // To a whole window pixel.
+            (corner, first, ((o - corner) / scale).round() * scale)
         });
 
         // In the order they are laid down. Things are mirrored only while there is water in view.
@@ -892,6 +902,8 @@ impl Renderer {
             }
             ctx.apply_bindings(&grid.bindings);
             ctx.apply_uniforms(UniformsSource::table(&Uniforms {
+                // `on_water()` in `letters.frag` finds the world's cell from the window's own height and the scale.
+                view: [origin.x, origin.y, scale, window.y],
                 cell: [grid.cell.x, grid.cell.y, scroll.x, scroll.y],
                 grid: [first.x, first.y, layer(i), (i == 3) as u8 as f32],
                 ..frame
@@ -930,15 +942,16 @@ impl Renderer {
             ctx.end_render_pass();
         }
 
-        // Words, bars and papers go on after, clean of any glow.
+        // Words, bars and papers go on after, clean of any glow, in the window's own pixels.
+        let plain = Uniforms { view: [0.0, 0.0, window.x, window.y], ..frame };
         ctx.begin_default_pass(PassAction::clear_color(0.0, 0.0, 0.0, 1.0));
         ctx.apply_pipeline(&self.compose);
         ctx.apply_bindings(&post.compose);
-        ctx.apply_uniforms(UniformsSource::table(&frame));
+        ctx.apply_uniforms(UniformsSource::table(&plain));
         ctx.draw(0, 6, 1);
         ctx.apply_pipeline(&self.ui);
         ctx.apply_bindings(&ui_glyphs);
-        ctx.apply_uniforms(UniformsSource::table(&frame));
+        ctx.apply_uniforms(UniformsSource::table(&plain));
         ctx.draw(0, 6, ui.glyphs.len() as i32);
         ctx.end_render_pass();
         ctx.commit_frame();
