@@ -1,4 +1,4 @@
-//! Rigid bodies over rapier: z is up and lengths are the world's units.
+//! Rigid bodies and cloth over rapier: z is up and lengths are the world's units.
 //!
 //! Scene queries (`ray_cast`, `move_character`) see the world as of the last `step`: a body added or moved since
 //! is not found there until the next one, and before the first step nothing is.
@@ -94,6 +94,41 @@ pub struct Contact {
     pub started: bool,
 }
 
+/// A rectangle of cloth to be added, flat as given: `cols` x `rows` points joined into a sheet. Its points are named by
+/// column, counted along `across`, and row, counted along `down`. It drapes over bodies and shoves them, but passes
+/// through itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Cloth {
+    /// Where point (0, 0) is.
+    pub corner: Vec3,
+    /// The whole edge from there along which columns count, and the one along which rows do. Not parallel.
+    pub across: Vec3,
+    pub down: Vec3,
+    /// At least 2 each. More costs more, and stretches more when it moves fast: 16 is a good number.
+    pub cols: usize,
+    pub rows: usize,
+    /// Weight of one square unit, above 0.
+    pub weight: f32,
+    /// How hard it is to bend, in hertz: 0 is silk.
+    pub stiffness: f32,
+    pub friction: f32,
+}
+
+impl Default for Cloth {
+    fn default() -> Self {
+        Self {
+            corner: Vec3::ZERO,
+            across: Vec3::X,
+            down: Vec3::NEG_Z,
+            cols: 16,
+            rows: 16,
+            weight: 0.3,
+            stiffness: 3.0,
+            friction: 0.5,
+        }
+    }
+}
+
 // Rapier is built on an older glam than the engine, so vectors cross as arrays.
 fn there(v: Vec3) -> Vector {
     v.to_array().into()
@@ -105,6 +140,11 @@ fn back(v: Vector) -> Vec3 {
 
 fn pose(position: Vec3, rotation: Quat) -> Pose {
     Pose::from_parts(there(position), Rotation::from_array(rotation.to_array()))
+}
+
+/// What `add_cloth` packed into the sheet's `user_data`.
+fn columns(sheet: &SoftBody) -> usize {
+    sheet.user_data as u32 as usize
 }
 
 fn touchy(collider: ColliderBuilder) -> ColliderBuilder {
@@ -184,6 +224,35 @@ impl Physics {
         Some(BodyId::of(self.world.insert(RigidBodyBuilder::fixed(), collider).0))
     }
 
+    /// Adds a cloth and gives its id, which `remove`, `transform` (its middle), rays and contacts know as that of a
+    /// dynamic body. The setters of bodies refuse it: it is moved by what holds it, by gravity and by the wind.
+    pub fn add_cloth(&mut self, cloth: &Cloth) -> BodyId {
+        let (cols, rows) = (cloth.cols.max(2), cloth.rows.max(2));
+        let material = SoftBodyMaterial {
+            edge_softness: SpringCoefficients::new(120.0, 1.0),
+            bend_softness: SpringCoefficients::new(cloth.stiffness, 1.0),
+            ..Default::default()
+        };
+        // Its shape is ignored: the surface collides.
+        let surface = touchy(ColliderBuilder::ball(1.0)).friction(cloth.friction);
+        // Rapier's first direction runs slowest, so point (col, row) is particle `row * cols + col`.
+        let (row, col) = (cloth.down / (rows - 1) as f32, cloth.across / (cols - 1) as f32);
+        let builder = SoftBodyBuilder::cloth(there(cloth.corner), there(row), there(col), rows, cols)
+            .mass(cloth.weight * cloth.across.cross(cloth.down).length())
+            .material(material)
+            .user_data(cols as u128 | (cloth.weight.to_bits() as u128) << 32)
+            .surface_collider(surface);
+        let handle = self.world.insert_soft_body(builder);
+        BodyId::of(self.world.soft_bodies[handle].root_body())
+    }
+
+    fn sheet(&self, cloth: BodyId) -> Option<(SoftBodyHandle, &SoftBody)> {
+        let handle = self.world.bodies.get(cloth.handle())?.soft_body()?;
+        let sheet = self.world.soft_bodies.get(handle)?;
+        // One put into `world` by hand is not ours: it has no grid.
+        (sheet.user_data != 0).then_some((handle, sheet))
+    }
+
     /// False if there is no such body, as with all that follows.
     pub fn remove(&mut self, body: BodyId) -> bool {
         self.world.remove_body(body.handle()).is_some()
@@ -230,8 +299,7 @@ impl Physics {
     }
 
     /// Walks a kinematic body `by`, sliding along what it cannot pass and shoving what it can. It climbs no
-    /// steps and feels no gravity but what is in `by`. Returns whether it stands on something; `None` if there
-    /// is no such body or it has no shape.
+    /// steps and feels no gravity but what is in `by`. Returns whether it stands on something; `None` if there is no such body, it is a cloth or it has no shape.
     pub fn move_character(&mut self, body: BodyId, by: Vec3, dt: f32) -> Option<bool> {
         let handle = body.handle();
         let found = self.world.bodies.get(handle)?;
