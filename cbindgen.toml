@@ -1,0 +1,40 @@
+# cbindgen --config cbindgen.toml --output include/glyphlight.h
+language = "C"
+cpp_compat = true
+documentation = true
+documentation_style = "c99"
+usize_is_size_t = true
+include_guard = "GLYPHLIGHT_H"
+no_includes = true
+sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+# Those that are not plain numbers in a signature, so cbindgen cannot write them.
+after_includes = """
+
+#define GLY_NO_BODY UINT64_MAX
+#define GLY_SAMPLE_RATE 44100"""
+header = "/* The C interface of glyphlight. Generated from src/ffi.rs: do not edit. See docs/C_API.md. */"
+
+[export]
+include = ["Material", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape"]
+# No constants: the Rust crate's own, and miniquad's, are no part of this.
+item_types = ["enums", "structs", "unions", "typedefs", "opaque", "functions"]
+
+# Enums of miniquad's that parsing it drags in.
+exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
+
+[export.rename]
+"App" = "GlyApp"
+"Batch" = "GlyBatch"
+"Physics" = "GlyPhysics"
+"Material" = "GlyMaterial"
+"Face" = "GlyFace"
+"KeyCode" = "GlyKey"
+
+[enum]
+rename_variants = "ScreamingSnakeCase"
+prefix_with_name = true
+
+# For the key codes, which are miniquad's.
+[parse]
+parse_deps = true
+include = ["miniquad"]
