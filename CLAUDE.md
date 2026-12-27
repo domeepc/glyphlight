@@ -28,7 +28,7 @@ every other language. It came out of The Counting Wood and must serve any game: 
 - `trace.rs`: rays against triangles, in plain Rust: the lantern's shadow map each frame, the moon's when a world is
   loaded. `probes.rs`: light that bounces. `fog.rs`: the lantern's light on the mist, summed along the view.
   `tracer.rs`: the thread that traces each frame's light; the next frame uploads it, so light is one frame behind.
-- `physics.rs`: rapier3d behind a small `Physics`. `audio.rs`: the mixer and its device. `gamepad.rs`: evdev; a stub
+- `physics.rs`: rapier3d behind a small `Physics`, bodies and cloth. `audio.rs`: the mixer and its device. `gamepad.rs`: evdev; a stub
   off Linux.
 - `ffi.rs`: the whole C interface, and the only file with `unsafe extern`. `include/glyphlight.h` is generated from it.
 - `docs/`: `GUIDE.md` for people who use the engine, `C_API.md` for those who call it from another language.

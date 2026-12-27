@@ -3,15 +3,15 @@
 A game engine that draws an isometric world out of characters and lights it with traced rays. Written in Rust, callable
 from C, C++ and any language that can call C.
 
-![A walker with a lantern pushes over a tower of crates](docs/demo.png)
+![A walker with a lantern pushes over a tower of crates, under a red banner](docs/demo.png)
 
 - **Ray traced light**, on the processor, so it needs no special graphics card: a lantern with shadows, moonlight, and
   light that bounces off what it falls on.
 - **Bloom** round everything that gives off light.
 - **Volumetric fog**: ground mist that the lantern shines into, with shadows in it.
 - **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
-- **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, scenery as a mesh, a character that walks, rays,
-  contacts.
+- **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, scenery as a mesh, a character that
+  walks, rays, contacts.
 - Water with reflections, text in four faces, a sound mixer, keyboard, mouse and gamepad.
 
 ## Try it
