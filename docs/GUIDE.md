@@ -128,6 +128,24 @@ and is pushed) or `Kinematic` (goes where you say).
 - Motion is not smoothed between steps, so on a screen faster than 60 Hz it can look slightly uneven.
 - `Physics::world` is Rapier's own world, for joints, sensors and the rest.
 
+### Cloth
+
+```rust,ignore
+let cape = physics.add_cloth(&Cloth { corner, across, down, cols: 12, rows: 16, ..Default::default() });
+physics.hold(cape, 0, 0, Some(walker));   // column, row; `None` fixes it in the air instead
+physics.hold(cape, 11, 0, Some(walker));
+physics.wind = vec3(2.0, 0.0, 0.0);       // blows cloth only
+physics.draw_cloth(cape, &mut app.layers.actors, red, Material::Cloth); // each frame
+```
+
+A cloth has a `BodyId`, which `remove`, `transform` (its middle), rays and contacts know; the setters of bodies refuse
+it. `move_hold` moves a point held in the air, `release` lets one go. Cloth drapes over bodies and shoves them, lets
+`move_character` through, and passes through itself. Removing the wearer drops the cape. A capsule does not turn with a
+figure's facing, so neither does a cape held to one.
+
+It comes to rest only in still air, and a steady wind gives little flutter: vary it. 16 by 16 points is a good size;
+32 by 32 lying on things can take several milliseconds a step, and stretches more when it moves fast.
+
 ## Sound
 
 ```rust,ignore
