@@ -79,6 +79,13 @@ impl Default for Body {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub body: BodyId,
+    pub distance: f32,
+    pub normal: Vec3,
+}
+
 /// Two bodies began or stopped touching.
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
@@ -241,6 +248,14 @@ impl Physics {
         self.world.bodies[handle].set_next_kinematic_translation(from.translation + moved.translation);
         Some(moved.grounded)
     }
+
+    /// The first body along `direction` within `max` units. A ray starting inside one hits it at 0.
+    pub fn ray_cast(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<Hit> {
+        let ray = Ray::new(there(origin), there(direction.try_normalize()?));
+        let (collider, hit) = self.world.cast_ray_and_get_normal(&ray, max, true, QueryFilter::default())?;
+        let body = BodyId::of(self.world.colliders.get(collider)?.parent()?);
+        Some(Hit { body, distance: hit.time_of_impact, normal: back(hit.normal) })
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +341,21 @@ mod tests {
         }
         let (him, crate_) = (physics.transform(him).unwrap().0, physics.transform(crate_).unwrap().0);
         assert!(crate_.x > 9.0 && him.x > 8.0, "{him} {crate_}");
+    }
+
+    #[test]
+    fn a_ray_hits_at_the_right_distance_once_stepped() {
+        let mut physics = Physics::new(Vec3::ZERO);
+        let ball = Body { kind: BodyKind::Fixed, position: vec3(5.0, 0.0, 0.0), ..Default::default() };
+        let ball = physics.add(&ball);
+        assert!(physics.ray_cast(Vec3::ZERO, Vec3::X, 100.0).is_none(), "not there before a step");
+        physics.step(STEP);
+        let hit = physics.ray_cast(Vec3::ZERO, Vec3::X * 7.0, 100.0).unwrap();
+        assert!(hit.body == ball && (hit.distance - 4.5).abs() < 1e-3 && hit.normal.x < -0.99);
+        assert!(physics.ray_cast(Vec3::ZERO, Vec3::X, 4.0).is_none());
+        assert!(physics.ray_cast(Vec3::ZERO, Vec3::ZERO, 4.0).is_none());
+        assert!(physics.remove(ball) && !physics.remove(ball) && physics.transform(ball).is_none());
+        assert!(physics.ray_cast(Vec3::ZERO, Vec3::X, 100.0).is_none());
     }
 
     #[test]
