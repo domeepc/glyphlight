@@ -433,6 +433,25 @@ typedef struct GlyHit {
   struct GlyVec3 normal;
 } GlyHit;
 
+// A sheet of cloth to be added. Start from `gly_cloth_def_default`. Its points are named by column, counted along
+// `across` from `corner`, and row, counted along `down`.
+typedef struct GlyClothDef {
+  // Where point (0, 0) is.
+  struct GlyVec3 corner;
+  // The whole edges from there, each at most 100 long and not parallel.
+  struct GlyVec3 across;
+  struct GlyVec3 down;
+  // 2 to 32 points each way, at least 0.02 apart. 16 is a good number: more costs more and stretches more.
+  uint32_t cols;
+  uint32_t rows;
+  // Weight of one square unit, 0.01 to 1000.
+  float weight;
+  // How hard it is to bend, in hertz, 0 to 60: 0 is silk.
+  float stiffness;
+  // 0 to 1000000.
+  float friction;
+} GlyClothDef;
+
 // Two bodies began or stopped touching.
 typedef struct GlyContact {
   uint64_t a;
@@ -660,6 +679,51 @@ bool gly_ray_cast(const struct GlyPhysics *physics,
                   struct GlyVec3 direction,
                   float max,
                   struct GlyHit *out);
+
+// A square of cloth of side 1 at the origin, hanging from its first row, with 16 by 16 points.
+struct GlyClothDef gly_cloth_def_default(void);
+
+// Adds a cloth and gives its id, a body id: `gly_body_remove`, `gly_body_transform` (its middle), rays and contacts
+// know it; the setters of bodies refuse it. `GLY_NO_BODY` on bad input.
+uint64_t gly_cloth_add(struct GlyPhysics *physics,
+                       const struct GlyClothDef *def);
+
+// Holds a point where it is: to the body `to`, which carries it along, or in the air if `to` is `GLY_NO_BODY`. False
+// on bad input, as with all `gly_cloth_*`.
+bool gly_cloth_hold(struct GlyPhysics *physics,
+                    uint64_t cloth,
+                    uint32_t col,
+                    uint32_t row,
+                    uint64_t to);
+
+// Moves a point held in the air to `position`, where the next step takes it. False for any other point.
+bool gly_cloth_move_hold(struct GlyPhysics *physics,
+                         uint64_t cloth,
+                         uint32_t col,
+                         uint32_t row,
+                         struct GlyVec3 position);
+
+// Lets a point go. True also if nothing held it.
+bool gly_cloth_release(struct GlyPhysics *physics, uint64_t cloth, uint32_t col, uint32_t row);
+
+// Writes where a point of a cloth is.
+bool gly_cloth_point(const struct GlyPhysics *physics,
+                     uint64_t cloth,
+                     uint32_t col,
+                     uint32_t row,
+                     struct GlyVec3 *out);
+
+// Models a cloth into `batch` as it now is, both of its sides.
+bool gly_cloth_draw(const struct GlyPhysics *physics,
+                    uint64_t cloth,
+                    struct GlyBatch *batch,
+                    struct GlyVec3 color,
+                    uint32_t material_id);
+
+// Sets the velocity of the air, at most 50 long, which blows cloth about and nothing else. Vary it to make cloth
+// flutter. False on bad input.
+bool gly_physics_wind(struct GlyPhysics *physics,
+                      struct GlyVec3 wind);
 
 // Takes the oldest contact not yet read. False when there is none (silently), or on null. 1024 are kept.
 bool gly_next_contact(struct GlyPhysics *physics,

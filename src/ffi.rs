@@ -12,7 +12,7 @@ use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::gamepad::PadState;
 use crate::mesh::{Batch, Material, Vertex};
-use crate::physics::{Body, BodyId, BodyKind, Physics, Shape};
+use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
 use crate::renderer::{Look, Scene};
 use crate::text::{self, Face};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
@@ -239,6 +239,27 @@ pub struct GlyBodyDef {
     pub density: f32,
     pub friction: f32,
     pub restitution: f32,
+}
+
+/// A sheet of cloth to be added. Start from `gly_cloth_def_default`. Its points are named by column, counted along
+/// `across` from `corner`, and row, counted along `down`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyClothDef {
+    /// Where point (0, 0) is.
+    pub corner: GlyVec3,
+    /// The whole edges from there, each at most 100 long and not parallel.
+    pub across: GlyVec3,
+    pub down: GlyVec3,
+    /// 2 to 32 points each way, at least 0.02 apart. 16 is a good number: more costs more and stretches more.
+    pub cols: u32,
+    pub rows: u32,
+    /// Weight of one square unit, 0.01 to 1000.
+    pub weight: f32,
+    /// How hard it is to bend, in hertz, 0 to 60: 0 is silk.
+    pub stiffness: f32,
+    /// 0 to 1000000.
+    pub friction: f32,
 }
 
 /// Where a ray met a body.
@@ -1142,6 +1163,144 @@ pub unsafe extern "C" fn gly_ray_cast(
     })
 }
 
+/// A square of cloth of side 1 at the origin, hanging from its first row, with 16 by 16 points.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_cloth_def_default() -> GlyClothDef {
+    let cloth = Cloth::default();
+    GlyClothDef {
+        corner: out3(cloth.corner),
+        across: out3(cloth.across),
+        down: out3(cloth.down),
+        cols: cloth.cols as u32,
+        rows: cloth.rows as u32,
+        weight: cloth.weight,
+        stiffness: cloth.stiffness,
+        friction: cloth.friction,
+    }
+}
+
+fn cloth(def: &GlyClothDef) -> Checked<Cloth> {
+    let side = |edge: GlyVec3, points: u32| {
+        let edge = three(edge)?;
+        if !(2..=32).contains(&points) {
+            return Err("cloth has 2 to 32 points each way");
+        }
+        within(edge.length(), 0.02 * (points - 1) as f32, 100.0, "points 0.02 apart or more, edges 100 or less")?;
+        Ok(edge)
+    };
+    let (across, down) = (side(def.across, def.cols)?, side(def.down, def.rows)?);
+    if across.normalize().cross(down.normalize()).length() < 0.01 {
+        return Err("the edges of a cloth must not be parallel");
+    }
+    Ok(Cloth {
+        corner: three(def.corner)?,
+        across,
+        down,
+        cols: def.cols as usize,
+        rows: def.rows as usize,
+        weight: within(def.weight, 0.01, 1000.0, "weight must be 0.01 to 1000")?,
+        stiffness: within(def.stiffness, 0.0, 60.0, "stiffness must be 0 to 60")?,
+        friction: within(def.friction, 0.0, LIMIT, "friction must be 0 to a million")?,
+    })
+}
+
+const NO_POINT: &str = "no such cloth or point";
+
+/// Adds a cloth and gives its id, a body id: `gly_body_remove`, `gly_body_transform` (its middle), rays and contacts
+/// know it; the setters of bodies refuse it. `GLY_NO_BODY` on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_add(physics: *mut Physics, def: *const GlyClothDef) -> u64 {
+    tried("gly_cloth_add", GLY_NO_BODY, || {
+        let physics = unsafe { get_mut(physics) }?;
+        Ok(physics.add_cloth(&cloth(unsafe { get(def) }?)?).0)
+    })
+}
+
+/// Holds a point where it is: to the body `to`, which carries it along, or in the air if `to` is `GLY_NO_BODY`. False
+/// on bad input, as with all `gly_cloth_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_hold(physics: *mut Physics, cloth: u64, col: u32, row: u32, to: u64) -> bool {
+    done("gly_cloth_hold", || {
+        let physics = unsafe { get_mut(physics) }?;
+        let to = (to != GLY_NO_BODY).then_some(BodyId(to));
+        let held = physics.hold(BodyId(cloth), col as usize, row as usize, to);
+        if held { Ok(()) } else { Err("no such cloth, point or body to hold it, or that body is a cloth") }
+    })
+}
+
+/// Moves a point held in the air to `position`, where the next step takes it. False for any other point.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_move_hold(
+    physics: *mut Physics,
+    cloth: u64,
+    col: u32,
+    row: u32,
+    position: GlyVec3,
+) -> bool {
+    done("gly_cloth_move_hold", || {
+        let physics = unsafe { get_mut(physics) }?;
+        let moved = physics.move_hold(BodyId(cloth), col as usize, row as usize, three(position)?);
+        if moved { Ok(()) } else { Err("no such cloth or point, or it is not held in the air") }
+    })
+}
+
+/// Lets a point go. True also if nothing held it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_release(physics: *mut Physics, cloth: u64, col: u32, row: u32) -> bool {
+    done("gly_cloth_release", || {
+        let physics = unsafe { get_mut(physics) }?;
+        if physics.release(BodyId(cloth), col as usize, row as usize) { Ok(()) } else { Err(NO_POINT) }
+    })
+}
+
+/// Writes where a point of a cloth is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_point(
+    physics: *const Physics,
+    cloth: u64,
+    col: u32,
+    row: u32,
+    out: *mut GlyVec3,
+) -> bool {
+    done("gly_cloth_point", || {
+        let at = unsafe { get(physics) }?.cloth_point(BodyId(cloth), col as usize, row as usize).ok_or(NO_POINT)?;
+        *unsafe { get_mut(out) }? = out3(at);
+        Ok(())
+    })
+}
+
+/// Models a cloth into `batch` as it now is, both of its sides.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_draw(
+    physics: *const Physics,
+    cloth: u64,
+    batch: *mut Batch,
+    color: GlyVec3,
+    material_id: u32,
+) -> bool {
+    done("gly_cloth_draw", || {
+        let physics = unsafe { get(physics) }?;
+        let batch = unsafe { get_mut(batch) }?;
+        let (color, material) = (three(color)?, material(material_id)?);
+        let mut drawn = false;
+        solid(batch, |b| drawn = physics.draw_cloth(BodyId(cloth), b, color, material))?;
+        if drawn { Ok(()) } else { Err("no such cloth") }
+    })
+}
+
+/// Sets the velocity of the air, at most 50 long, which blows cloth about and nothing else. Vary it to make cloth
+/// flutter. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_physics_wind(physics: *mut Physics, wind: GlyVec3) -> bool {
+    done("gly_physics_wind", || {
+        let physics = unsafe { get_mut(physics) }?;
+        let wind = three(wind)?;
+        within(wind.length(), 0.0, 50.0, "wind must be at most 50")?;
+        physics.wind = wind;
+        Ok(())
+    })
+}
+
 /// Takes the oldest contact not yet read. False when there is none (silently), or on null. 1024 are kept.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyContact) -> bool {
@@ -1271,6 +1430,105 @@ mod tests {
             while gly_next_contact(p, &mut contact) {}
             gly_physics_free(p);
             gly_physics_free(null_mut());
+        }
+    }
+
+    #[test]
+    fn bad_cloth_is_refused() {
+        unsafe {
+            let p = gly_physics_new(NONE);
+            let good = gly_cloth_def_default();
+            let x = |x| GlyVec3 { x, ..NONE };
+            for bad in [
+                GlyClothDef { corner: NAN, ..good },
+                GlyClothDef { across: NAN, ..good },
+                GlyClothDef { across: NONE, ..good },
+                GlyClothDef { across: x(101.0), ..good },
+                GlyClothDef { across: x(0.29), ..good },
+                GlyClothDef { down: x(1.0), ..good },
+                GlyClothDef { cols: 1, ..good },
+                GlyClothDef { rows: 33, ..good },
+                GlyClothDef { weight: 0.009, ..good },
+                GlyClothDef { weight: f32::NAN, ..good },
+                GlyClothDef { stiffness: 61.0, ..good },
+                GlyClothDef { friction: -1.0, ..good },
+            ] {
+                assert_eq!(gly_cloth_add(p, &bad), GLY_NO_BODY);
+            }
+            assert_eq!(gly_cloth_add(null_mut(), &good), GLY_NO_BODY);
+            assert_eq!(gly_cloth_add(p, null()), GLY_NO_BODY);
+            assert!(!gly_physics_wind(p, x(51.0)) && !gly_physics_wind(p, NAN) && !gly_physics_wind(null_mut(), ONE));
+
+            let ball = gly_body_add(p, &gly_body_def_default());
+            let cloth = gly_cloth_add(p, &good);
+            let batch = gly_batch_new();
+            let mut at = NONE;
+            // A body passed as cloth, a point outside, and a stale id.
+            for (id, col) in [(ball, 0), (cloth, 16), (GLY_NO_BODY, 0)] {
+                assert!(!gly_cloth_hold(p, id, col, 0, GLY_NO_BODY) && !gly_cloth_release(p, id, col, 0));
+                assert!(!gly_cloth_move_hold(p, id, col, 0, ONE) && !gly_cloth_point(p, id, col, 0, &mut at));
+            }
+            assert!(!gly_cloth_hold(p, cloth, 0, 0, 12345) && !gly_cloth_hold(p, cloth, 0, 0, cloth));
+            assert!(!gly_cloth_draw(p, ball, batch, ONE, 4) && !gly_cloth_draw(p, cloth, batch, ONE, 8));
+            assert!(!gly_cloth_draw(p, cloth, batch, NAN, 4) && !gly_cloth_draw(p, cloth, null_mut(), ONE, 4));
+            assert!((*batch).vertices.is_empty() && !gly_cloth_point(p, cloth, 0, 0, null_mut()));
+            assert!(gly_cloth_hold(p, cloth, 0, 0, ball) && !gly_cloth_move_hold(p, cloth, 0, 0, ONE));
+            assert!(gly_cloth_hold(p, cloth, 0, 0, GLY_NO_BODY) && !gly_cloth_move_hold(p, cloth, 0, 0, NAN));
+            assert!(!gly_body_set_velocity(p, cloth, ONE) && !gly_body_move(p, cloth, ONE));
+            assert!(!gly_character_move(p, cloth, ONE, 0.1, null_mut()));
+            assert!(gly_cloth_draw(p, cloth, batch, ONE, 4) && gly_body_remove(p, cloth));
+            assert!(!gly_cloth_draw(p, cloth, batch, ONE, 4) && !gly_cloth_point(p, cloth, 0, 0, &mut at));
+            gly_batch_free(batch);
+            gly_physics_free(p);
+        }
+    }
+
+    #[test]
+    fn cloth_at_the_limits_stays_finite() {
+        unsafe {
+            let p = gly_physics_new(GlyVec3 { z: -9.81, ..NONE });
+            let good = gly_cloth_def_default();
+            let edge = |x: f32, y: f32| GlyVec3 { x, y, z: 0.0 };
+            // Smallest and largest of what is allowed, small enough in points that a test can step them.
+            let defs = [
+                GlyClothDef { across: edge(0.1, 0.0), down: edge(0.0, 0.1), cols: 6, rows: 6, weight: 0.01, ..good },
+                GlyClothDef {
+                    across: edge(100.0, 0.0),
+                    down: edge(0.0, 100.0),
+                    cols: 6,
+                    rows: 6,
+                    weight: 1000.0,
+                    ..good
+                },
+                GlyClothDef { cols: 8, rows: 8, weight: 0.01, stiffness: 60.0, ..good },
+                GlyClothDef { cols: 8, rows: 8, stiffness: 0.0, friction: LIMIT, ..good },
+                GlyClothDef { across: edge(1.0, 0.0), down: edge(1.0, 0.02), cols: 2, rows: 2, ..good },
+            ];
+            let ball = gly_body_add(p, &gly_body_def_default());
+            let cloths = defs.map(|def| gly_cloth_add(p, &def));
+            assert!(cloths.iter().all(|&c| c != GLY_NO_BODY));
+            // Held, loose, and tied to a falling body.
+            assert!(gly_cloth_hold(p, cloths[0], 0, 0, GLY_NO_BODY) && gly_cloth_hold(p, cloths[2], 0, 0, ball));
+            assert!(gly_cloth_hold(p, cloths[1], 0, 0, GLY_NO_BODY) && gly_cloth_hold(p, cloths[3], 7, 0, GLY_NO_BODY));
+            for step in 0..600 {
+                // As strong as allowed, turning about every half second.
+                let way = if step / 30 % 2 == 0 { 28.0 } else { -28.0 };
+                assert!(gly_physics_wind(p, GlyVec3 { x: way, y: way, z: way }));
+                assert!(gly_physics_step(p, 1.0 / 60.0));
+            }
+            // A hold dragged as far as a number goes must not break the world either.
+            assert!(gly_cloth_move_hold(p, cloths[0], 0, 0, edge(LIMIT, -LIMIT)));
+            for _ in 0..60 {
+                assert!(gly_physics_step(p, 1.0 / 60.0));
+            }
+            for (&cloth, def) in cloths.iter().zip(&defs) {
+                for i in 0..def.cols * def.rows {
+                    let mut at = NONE;
+                    assert!(gly_cloth_point(p, cloth, i % def.cols, i / def.cols, &mut at));
+                    assert!(at.x.is_finite() && at.y.is_finite() && at.z.is_finite(), "{:?}", (cloth, i));
+                }
+            }
+            gly_physics_free(p);
         }
     }
 
