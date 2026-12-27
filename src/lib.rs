@@ -18,3 +18,8 @@ pub mod renderer;
 pub mod text;
 pub mod trace;
 mod tracer;
+
+/// Compiles the program in the guide, so that it cannot go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/GUIDE.md")]
+struct Guide;
