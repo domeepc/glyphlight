@@ -1,4 +1,4 @@
-//! A courtyard at night: a walker with a lantern among crates and falling balls.
+//! A courtyard at night: a walker with a lantern among crates and falling balls, and a banner in the wind.
 //!
 //! Walk with WASD or the arrows, Space drops another ball, Escape leaves.
 //! `cargo run --example demo -- --shot <file.ppm> [<width>x<height>]` saves one picture and exits.
@@ -7,7 +7,7 @@ use glyphlight::camera::{AWAY, Camera, RIGHT};
 use glyphlight::glam::{Quat, Vec2, Vec3, vec3};
 use glyphlight::mesh::{Batch, Material};
 use glyphlight::miniquad::KeyCode;
-use glyphlight::physics::{Body, BodyId, BodyKind, Physics, STEP, Shape};
+use glyphlight::physics::{Body, BodyId, BodyKind, Cloth, Physics, STEP, Shape};
 use glyphlight::rand::{Rng, noise};
 use glyphlight::renderer::Scene;
 use glyphlight::text::{self, Face};
@@ -15,6 +15,8 @@ use glyphlight::text::{self, Face};
 const MIDDLE: Vec2 = Vec2::new(64.0, 64.0);
 /// Frames before `--shot` saves: four seconds.
 const SHOT_FRAME: u64 = 240;
+/// How far right of the middle the banner's posts stand.
+const BANNER_POSTS: [f32; 2] = [1.35, 3.0];
 
 /// A point `right` and `away` of the middle as seen on screen.
 fn at(right: f32, away: f32, up: f32) -> Vec3 {
@@ -54,6 +56,13 @@ fn courtyard() -> Batch {
         let at = (MIDDLE + way * 5.6).extend(0.1);
         b.block(at, vec3(0.16, 0.36, 0.14), angle, stone, Material::Stone);
     }
+    // The banner's posts, in the wall's gap, and the bar between them.
+    let wood = vec3(0.46, 0.33, 0.2);
+    let [left, right] = BANNER_POSTS.map(|right| at(right, 3.6, 0.0));
+    for foot in [left, right] {
+        b.tube(&[(foot, 0.14), (foot + Vec3::Z * 3.4, 0.08)], wood, Material::Wood);
+    }
+    b.tube(&[(left + Vec3::Z * 3.33, 0.05), (right + Vec3::Z * 3.33, 0.05)], wood, Material::Wood);
     // Two lamps that give off light of their own.
     for (right, away, height, color) in [(-3.6, 2.7, 2.0, vec3(0.35, 0.9, 1.0)), (3.7, 2.8, 1.4, vec3(1.0, 0.45, 0.8))]
     {
@@ -80,6 +89,26 @@ fn courtyard() -> Batch {
     b
 }
 
+/// A banner held at four points of its top, closer together than it is wide, so that it hangs in folds.
+fn hang_banner(physics: &mut Physics) -> BodyId {
+    let middle = (BANNER_POSTS[0] + BANNER_POSTS[1]) * 0.5;
+    let top = |along: f32, width: f32| at(middle + (along - 0.5) * width, 3.6, 3.27);
+    let banner = physics.add_cloth(&Cloth {
+        corner: top(0.0, 2.0),
+        across: top(1.0, 2.0) - top(0.0, 2.0),
+        down: Vec3::NEG_Z * 1.6,
+        cols: 14,
+        rows: 14,
+        stiffness: 1.0,
+        ..Default::default()
+    });
+    for col in [0, 4, 9, 13] {
+        physics.hold(banner, col, 0, None);
+        physics.move_hold(banner, col, 0, top(col as f32 / 13.0, 1.35));
+    }
+    banner
+}
+
 #[derive(Clone, Copy)]
 struct Thing {
     id: BodyId,
@@ -94,6 +123,9 @@ struct Demo {
     facing: Vec2,
     stride: f32,
     things: Vec<Thing>,
+    banner: BodyId,
+    /// Seconds gone by, for the gusts.
+    clock: f32,
     rng: Rng,
 }
 
@@ -110,8 +142,18 @@ impl Demo {
             density: 8.0,
             ..Default::default()
         });
-        let mut demo =
-            Self { physics, ground, walker, facing: RIGHT, stride: 0.0, things: Vec::new(), rng: Rng::new(11) };
+        let banner = hang_banner(&mut physics);
+        let mut demo = Self {
+            physics,
+            ground,
+            walker,
+            facing: RIGHT,
+            stride: 0.0,
+            things: Vec::new(),
+            banner,
+            clock: 0.0,
+            rng: Rng::new(11),
+        };
         // A tower of crates to walk into, and two that stand about.
         let crates = [(-0.9, 0.0), (-0.9, 0.73), (-0.9, 1.46), (-0.9, 2.19), (1.0, 0.0), (2.1, 0.0)];
         for (i, (right, up)) in crates.into_iter().enumerate() {
@@ -145,6 +187,10 @@ impl Demo {
             self.facing = walk;
             self.stride += dt * 9.0;
         }
+        // Gusts from behind the wall: cloth hardly flutters in a steady wind.
+        self.clock += dt;
+        let gust = 2.0 + 1.6 * (self.clock * 2.3).sin();
+        self.physics.wind = (RIGHT * (self.clock * 1.3).sin() * 1.5 - AWAY * gust).extend(0.0);
         // Not yet on the first frames: the world is only seen by queries once it has stepped.
         self.physics.step(dt);
         self.physics.move_character(self.walker, (walk * 2.6).extend(-4.0) * dt, dt);
@@ -176,6 +222,7 @@ impl Demo {
                 Shape::Capsule { .. } => {}
             }
         }
+        self.physics.draw_cloth(self.banner, b, vec3(0.75, 0.09, 0.07), Material::Cloth);
         // Dark patches under all of it: pure black is the engine's contact shadow.
         let mut shadow = |p: Vec3, radius: f32| {
             b.blob(p.truncate().extend(0.02), vec3(radius, radius, 0.012), 0.0, Vec3::ZERO, Material::Glow);
