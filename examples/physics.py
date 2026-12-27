@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""The C interface from Python: a ball falls on a floor, without a window.
+
+Build the library first (`cargo build`); give its path if it is elsewhere.
+"""
+import ctypes as c
+import sys
+from pathlib import Path
+
+NAME = {"win32": "glyphlight.dll", "darwin": "libglyphlight.dylib"}.get(sys.platform, "libglyphlight.so")
+gly = c.CDLL(sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).parent.parent / "target" / "debug" / NAME))
+
+
+class Vec3(c.Structure):
+    _fields_ = [("x", c.c_float), ("y", c.c_float), ("z", c.c_float)]
+
+
+class Quat(c.Structure):
+    _fields_ = [("x", c.c_float), ("y", c.c_float), ("z", c.c_float), ("w", c.c_float)]
+
+
+class BodyDef(c.Structure):
+    _fields_ = [("kind", c.c_uint32), ("shape", c.c_uint32), ("size", Vec3), ("position", Vec3),
+                ("rotation", Quat), ("density", c.c_float), ("friction", c.c_float), ("restitution", c.c_float)]
+
+
+class Vertex(c.Structure):
+    _fields_ = [("position", Vec3), ("normal", Vec3), ("color", Vec3), ("material", c.c_uint32)]
+
+
+def declare(name, result, *arguments):
+    """Without this ctypes would cut pointers and ids down to an int."""
+    function = getattr(gly, name)
+    function.restype, function.argtypes = result, list(arguments)
+    return function
+
+
+batch_new = declare("gly_batch_new", c.c_void_p)
+batch_free = declare("gly_batch_free", None, c.c_void_p)
+batch_mesh = declare("gly_batch_mesh", c.c_bool, c.c_void_p, c.POINTER(Vertex), c.c_size_t,
+                     c.POINTER(c.c_uint32), c.c_size_t)
+physics_new = declare("gly_physics_new", c.c_void_p, Vec3)
+physics_free = declare("gly_physics_free", None, c.c_void_p)
+physics_step = declare("gly_physics_step", c.c_bool, c.c_void_p, c.c_float)
+body_def = declare("gly_body_def_default", BodyDef)
+body_add = declare("gly_body_add", c.c_uint64, c.c_void_p, c.POINTER(BodyDef))
+body_add_mesh = declare("gly_body_add_mesh", c.c_uint64, c.c_void_p, c.c_void_p)
+body_transform = declare("gly_body_transform", c.c_bool, c.c_void_p, c.c_uint64,
+                         c.POINTER(Vec3), c.POINTER(Quat))
+
+GROUND = 3
+NO_BODY = 2**64 - 1
+
+floor = batch_new()
+up, grey = Vec3(0, 0, 1), Vec3(0.3, 0.3, 0.3)
+corners = (Vertex * 4)(*(Vertex(Vec3(x, y, 0), up, grey, GROUND) for x, y in ((0, 0), (10, 0), (0, 10), (10, 10))))
+assert batch_mesh(floor, corners, 4, (c.c_uint32 * 6)(0, 1, 2, 2, 1, 3), 6)
+
+physics = physics_new(Vec3(0, 0, -9.81))
+assert body_add_mesh(physics, floor) != NO_BODY
+batch_free(floor)
+
+ball = body_def()
+ball.position = Vec3(5, 5, 3)
+ball = body_add(physics, c.byref(ball))
+assert ball != NO_BODY
+for _ in range(180):
+    assert physics_step(physics, 1 / 60)
+
+at, turned = Vec3(), Quat()
+assert body_transform(physics, ball, c.byref(at), c.byref(turned))
+assert abs(at.z - 0.5) < 0.02, at.z
+
+# Bad input is refused with a line on stderr, never a crash.
+assert body_add(physics, None) == NO_BODY
+assert not physics_step(physics, float("nan"))
+physics_free(physics)
+print(f"the ball came to rest at height {at.z:.3f}")
