@@ -272,8 +272,9 @@ impl Physics {
         })
     }
 
+    /// Not a cloth: rapier would take these and do nothing, or move only its frame.
     fn body(&mut self, body: BodyId) -> Option<&mut RigidBody> {
-        self.world.bodies.get_mut(body.handle())
+        self.world.bodies.get_mut(body.handle()).filter(|b| !b.is_soft_frame())
     }
 
     /// Puts it there at once, pushing nothing on the way.
@@ -302,7 +303,7 @@ impl Physics {
     /// steps and feels no gravity but what is in `by`. Returns whether it stands on something; `None` if there is no such body, it is a cloth or it has no shape.
     pub fn move_character(&mut self, body: BodyId, by: Vec3, dt: f32) -> Option<bool> {
         let handle = body.handle();
-        let found = self.world.bodies.get(handle)?;
+        let found = self.world.bodies.get(handle).filter(|b| !b.is_soft_frame())?;
         // Not from where it is: moves made since the last step would be lost.
         let from = *found.next_position();
         let collider = self.world.colliders.get(*found.colliders().first()?)?;
