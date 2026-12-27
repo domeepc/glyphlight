@@ -504,3 +504,96 @@ pub unsafe extern "C" fn gly_save_frame(app: *mut App, path: *const c_char) -> b
         Ok(())
     })
 }
+
+// --- Drawing ---
+
+fn loadable(batch: &Batch) -> Checked {
+    let inside = |p: Vec3| (0.0..=WORLD).contains(&p.x) && (0.0..=WORLD).contains(&p.y) && p.z.abs() <= WORLD_HEIGHT;
+    let all = batch.vertices.iter().map(|v| v.pos).chain(batch.glyphs.iter().chain(&batch.water).map(|g| g.pos));
+    if all.into_iter().all(inside) { Ok(()) } else { Err("a world must lie in x and y 0 to 1024, z -1000 to 1000") }
+}
+
+/// Uploads the static world in place of the last: `n` chunks, each a batch and its centre. All is copied. Slow, as
+/// the moonlight is traced here. No chunks at all empties the world. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_load_world(app: *mut App, chunks: *const GlyChunk, n: usize) -> bool {
+    done("gly_load_world", || {
+        let app = some(app)?;
+        let chunks = unsafe { slice(chunks, n) }?;
+        let copies = chunks
+            .iter()
+            .map(|chunk| {
+                let batch = unsafe { get(chunk.batch) }?;
+                loadable(batch)?;
+                let centre = two(chunk.centre)?;
+                let mut copy = Batch::default();
+                copy.append(batch);
+                Ok((centre, copy))
+            })
+            .collect::<Checked<Vec<_>>>()?;
+        unsafe { (*app).renderer.load_world(&copies) };
+        Ok(())
+    })
+}
+
+/// One of the four batches rebuilt each frame (a `GlyLayer`), empty as the frame begins. Borrowed: good only inside
+/// this callback, never to be freed. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_layer(app: *mut App, which: u32) -> *mut Batch {
+    tried("gly_layer", null_mut(), || {
+        let app = some(app)?;
+        let all = [GlyLayer::Actors, GlyLayer::Still, GlyLayer::Close, GlyLayer::Ui];
+        let which = pick(&all, which, "no such layer")?;
+        unsafe {
+            Ok(match which {
+                GlyLayer::Actors => &raw mut (*app).layers.actors,
+                GlyLayer::Still => &raw mut (*app).layers.still,
+                GlyLayer::Close => &raw mut (*app).layers.close,
+                GlyLayer::Ui => &raw mut (*app).layers.ui,
+            })
+        }
+    })
+}
+
+/// The look a window starts with.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_look_default() -> GlyLook {
+    let Look { bloom, fog, antialias, boughs, lamp_tint, sky_tint } = Look::default();
+    GlyLook { bloom, fog, antialias, boughs, lamp_tint: out3(lamp_tint), sky_tint: out3(sky_tint) }
+}
+
+fn look(l: &GlyLook) -> Checked<Look> {
+    let amount = |v: f32| within(v, 0.0, LIMIT, "strengths and tints must be 0 or more");
+    let tint = |v: GlyVec3| Ok::<_, &str>(vec3(amount(v.x)?, amount(v.y)?, amount(v.z)?));
+    Ok(Look {
+        bloom: amount(l.bloom)?,
+        fog: amount(l.fog)?,
+        antialias: l.antialias,
+        boughs: l.boughs,
+        lamp_tint: tint(l.lamp_tint)?,
+        sky_tint: tint(l.sky_tint)?,
+    })
+}
+
+/// Sets how frames look from now on. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -> bool {
+    done("gly_set_look", || {
+        let app = some(app)?;
+        let new = look(unsafe { get(settings) }?)?;
+        unsafe { (*app).renderer.look = new };
+        Ok(())
+    })
+}
+
+/// Where in the window (pixels, y up) `point` of the world falls as `scene` sees it. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_project(app: *mut App, scene: *const GlyScene, point: GlyVec3, out: *mut GlyVec2) -> bool {
+    done("gly_project", || {
+        let app = some(app)?;
+        let out = unsafe { get_mut(out) }?;
+        let scene = view(unsafe { get(scene) }?, unsafe { (*app).screen })?;
+        *out = out2(scene.camera.project(three(point)?));
+        Ok(())
+    })
+}
