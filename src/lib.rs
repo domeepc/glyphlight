@@ -3,6 +3,7 @@
 pub use {glam, miniquad};
 
 pub mod camera;
+mod fog;
 pub mod mesh;
 pub mod probes;
 pub mod rand;
