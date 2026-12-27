@@ -1,0 +1,53 @@
+# Glyphlight
+
+A game engine that draws an isometric world out of characters and lights it with traced rays. Written in Rust, callable
+from C, C++ and any language that can call C.
+
+![A walker with a lantern pushes over a tower of crates](docs/demo.png)
+
+- **Ray traced light**, on the processor, so it needs no special graphics card: a lantern with shadows, moonlight, and
+  light that bounces off what it falls on.
+- **Bloom** round everything that gives off light.
+- **Volumetric fog**: ground mist that the lantern shines into, with shadows in it.
+- **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
+- **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, scenery as a mesh, a character that walks, rays,
+  contacts.
+- Water with reflections, text in four faces, a sound mixer, keyboard, mouse and gamepad.
+
+## Try it
+
+```sh
+cargo run --example demo
+```
+
+Walk with WASD or the arrows, drop a ball with Space. Building needs Rust, a C compiler and libclang.
+
+## Use it
+
+From Rust, in `Cargo.toml`:
+
+```toml
+glyphlight = { path = "../glyphlight" } # or git = "<address of this repository>"
+```
+
+Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are
+examples in [C++](examples/demo.cpp) and [Python](examples/physics.py).
+
+## What it does not do
+
+- There is one style, characters, and one camera angle.
+- The light is one lantern and one moon in a fixed direction. Things made of `Glow` shine and bloom but light nothing.
+- Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
+- The world must lie between 0 and 1024 in x and y.
+- Gamepads work on Linux only.
+
+| System  | State |
+|---------|-------|
+| Linux   | Tested, OpenGL 3.3 |
+| macOS   | On Metal. Built and drawn in CI only |
+| Windows | The library and the Rust demo compile for `windows-gnu`; never run |
+
+## Licences
+
+The four fonts in `assets/fonts` carry their own licences, next to them; a program that includes the engine must ship
+these and the licences of the crates it uses. The engine itself has no licence yet.
