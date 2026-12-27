@@ -121,6 +121,31 @@ Characters need not be one size. Raise `world_grain` for calm, broad surfaces, a
 (`gly_batch_set_fine`) while adding a small or telling thing of the static world, to have it written with the small,
 shape-picked letters of figures. It is lit, misted, hidden and faded as before.
 
+## Fur and hair
+
+```rust,ignore
+let from = b.indices.len();
+b.tube(&body, brown, Material::Cloth);
+b.fur(from, &Fur { length: 0.13, lie: vec3(1.0, 0.0, -1.0), time, ..Default::default() });
+```
+
+`Batch::fur` grows a coat on every shape added since `from`, in that shape's own colours. Model the animal anew each frame
+with the same shapes in the same order, and every tuft keeps its place. `lie` is the way it is combed: the longer, the
+flatter, and the quieter the picture. In the static world, grow it on moss or a pelt with `Batch::fine` set.
+
+```rust,ignore
+let roots = scalp(vec3(0.16, 0.16, 0.2), face, 90);          // or your own: (place, way it grows)
+let mut hair = Hair::new(&roots, 0.85);                      // kept, one for each head
+hair.step(dt, head, turn, wind, &[(head, 0.17), (chest, 0.25)]); // each frame: what it must keep out of
+hair.draw(&mut app.layers.actors, dark_red, red, Material::Cloth);
+```
+
+`Hair` hangs, swings as the head moves and blows in the wind. A mane is a row of roots, a tail a few at one place.
+`stiffness`, `curl`, `thick`, `spread` and `strands` are its fields. Over a coat, add the fur's length to the balls.
+
+Both are thin solids: a tuft is 12 triangles, a strand of straight hair 42. Hair throws shadows, fur leaves that to what it
+grows on. `cargo run --example fur` shows them.
+
 ## Fonts
 
 There are four faces: `Mono`, which the whole world is written in, `Title`, `Typed` and `Hand`. Each can be given any

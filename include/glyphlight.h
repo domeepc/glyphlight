@@ -283,6 +283,10 @@ typedef struct GlyBatch GlyBatch;
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
 
+// Hair, a mane or a tail: locks that hang, swing and blow about, each drawn as a few strands. One belongs to one head,
+// and is kept from frame to frame.
+typedef struct GlyHair GlyHair;
+
 typedef struct GlyPhysics GlyPhysics;
 
 // What window `gly_run` opens.
@@ -402,6 +406,44 @@ typedef struct GlyRing {
   float radius;
 } GlyRing;
 
+// A coat for `gly_batch_fur`. Start from `gly_fur_default`.
+typedef struct GlyFur {
+  // 0 to 100, as is `thick`, the width of a tuft at its root.
+  float length;
+  float thick;
+  // Tufts to a square unit.
+  float density;
+  // The way it is combed. No length stands on end, 1 leans over halfway, more lies flatter.
+  struct GlyVec3 lie;
+  // 0 is brushed, 1 sticks out every way.
+  float unkempt;
+  // What the colour beneath is multiplied by at the root, and at the tip.
+  struct GlyVec3 root;
+  struct GlyVec3 tip;
+  // How far the wind carries the tips, in lengths of the fur. It comes in waves as `time` passes.
+  struct GlyVec3 wind;
+  float time;
+} GlyFur;
+
+// Where a lock of hair grows, from the middle of the head, and the way it grows there, of any length above zero.
+typedef struct GlyRoot {
+  struct GlyVec3 position;
+  struct GlyVec3 out;
+} GlyRoot;
+
+// How hair looks and hangs. Start from `gly_hair_style_default`.
+typedef struct GlyHairStyle {
+  // 0 falls limp from its roots, 1 keeps its shape.
+  float stiffness;
+  // 0 is straight, 1 is ringlets.
+  float curl;
+  // Width of a strand at its root, 0 to 100, and how far the strands of a lock stand from one another there.
+  float thick;
+  float spread;
+  // Strands to a lock, 1 to 64.
+  uint32_t strands;
+} GlyHairStyle;
+
 // A rotation. All zeros is not one; no rotation is w = 1.
 typedef struct GlyQuat {
   float x;
@@ -409,6 +451,12 @@ typedef struct GlyQuat {
   float z;
   float w;
 } GlyQuat;
+
+// Something hair keeps out of.
+typedef struct GlyBall {
+  struct GlyVec3 centre;
+  float radius;
+} GlyBall;
 
 // A body to be added. Start from `gly_body_def_default`.
 typedef struct GlyBodyDef {
@@ -639,6 +687,59 @@ bool gly_set_font(uint32_t face_id,
 
 // The width of `string` as `gly_batch_text` would write it. 0 on bad input.
 float gly_text_width(uint32_t face_id, float size, const char *string);
+
+// How many indices a batch holds: where the next solid begins, for `gly_batch_fur`. 0 on null.
+size_t gly_batch_index_count(const struct GlyBatch *batch);
+
+// A short, tidy coat that hangs down.
+struct GlyFur gly_fur_default(void);
+
+// Grows fur on every triangle from the index `from` on: ask `gly_batch_index_count` before adding what is to be furry.
+// It takes the colours of what it grows on. False, and nothing added, on bad input or above 200000 tufts.
+bool gly_batch_fur(struct GlyBatch *batch,
+                   size_t from,
+                   const struct GlyFur *fur);
+
+// Writes up to `n` roots for a head shaped like an ellipsoid of `radii`, whose face looks along `face`, combed back from
+// it. Gives how many it wrote, or 0 on bad input.
+size_t gly_scalp(struct GlyVec3 radii,
+                 struct GlyVec3 face,
+                 struct GlyRoot *roots,
+                 size_t n);
+
+// Hair of `length`, 0.01 to 100, with a lock to each of `n` roots, 1 to 4096. The caller's until `gly_hair_free`. NULL on
+// bad input.
+struct GlyHair *gly_hair_new(const struct GlyRoot *roots,
+                             size_t n,
+                             float length);
+
+// Frees hair. NULL does nothing.
+void gly_hair_free(struct GlyHair *hair);
+
+// What new hair has: straight and rather limp.
+struct GlyHairStyle gly_hair_style_default(void);
+
+// Changes how hair looks and hangs. False, and nothing changed, on bad input.
+bool gly_hair_set_style(struct GlyHair *hair, const struct GlyHairStyle *style);
+
+// Lets `dt` seconds pass, with the head now at `position` and turned by `rotation`. The hair stays out of the `n` `balls`:
+// give it the head itself and the shoulders. A jump farther than its own length puts it down there at rest. The wind is
+// at most 50. False on bad input.
+bool gly_hair_step(struct GlyHair *hair,
+                   float dt,
+                   struct GlyVec3 position,
+                   struct GlyQuat rotation,
+                   struct GlyVec3 wind,
+                   const struct GlyBall *balls,
+                   size_t n);
+
+// Models hair as of the last step, in colours from `root` to `tip`. Before the first step there is none. False, and nothing
+// added, on bad input.
+bool gly_hair_draw(const struct GlyHair *hair,
+                   struct GlyBatch *batch,
+                   struct GlyVec3 root,
+                   struct GlyVec3 tip,
+                   uint32_t material_id);
 
 // A sound of `n` mono samples, 44100 to the second, copied. The caller's until `gly_sound_free`. NULL on bad input.
 struct GlySound *gly_sound_new(const float *samples,

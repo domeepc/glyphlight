@@ -28,6 +28,7 @@ exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
 "Physics" = "GlyPhysics"
 "Material" = "GlyMaterial"
 "Face" = "GlyFace"
+"Hair" = "GlyHair"
 "KeyCode" = "GlyKey"
 
 [enum]

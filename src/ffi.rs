@@ -11,6 +11,7 @@ use crate::app::{self, App, Config};
 use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::gamepad::PadState;
+use crate::hair::{self, Fur, Hair};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
 use crate::renderer::{GRAIN, Look, STROKE, Scene, Slice};
@@ -212,6 +213,58 @@ pub struct GlyVertex {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GlyRing {
+    pub centre: GlyVec3,
+    pub radius: f32,
+}
+
+/// A coat for `gly_batch_fur`. Start from `gly_fur_default`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyFur {
+    /// 0 to 100, as is `thick`, the width of a tuft at its root.
+    pub length: f32,
+    pub thick: f32,
+    /// Tufts to a square unit.
+    pub density: f32,
+    /// The way it is combed. No length stands on end, 1 leans over halfway, more lies flatter.
+    pub lie: GlyVec3,
+    /// 0 is brushed, 1 sticks out every way.
+    pub unkempt: f32,
+    /// What the colour beneath is multiplied by at the root, and at the tip.
+    pub root: GlyVec3,
+    pub tip: GlyVec3,
+    /// How far the wind carries the tips, in lengths of the fur. It comes in waves as `time` passes.
+    pub wind: GlyVec3,
+    pub time: f32,
+}
+
+/// Where a lock of hair grows, from the middle of the head, and the way it grows there, of any length above zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyRoot {
+    pub position: GlyVec3,
+    pub out: GlyVec3,
+}
+
+/// How hair looks and hangs. Start from `gly_hair_style_default`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyHairStyle {
+    /// 0 falls limp from its roots, 1 keeps its shape.
+    pub stiffness: f32,
+    /// 0 is straight, 1 is ringlets.
+    pub curl: f32,
+    /// Width of a strand at its root, 0 to 100, and how far the strands of a lock stand from one another there.
+    pub thick: f32,
+    pub spread: f32,
+    /// Strands to a lock, 1 to 64.
+    pub strands: u32,
+}
+
+/// Something hair keeps out of.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyBall {
     pub centre: GlyVec3,
     pub radius: f32,
 }
@@ -854,6 +907,7 @@ fn solid(batch: &mut Batch, make: impl FnOnce(&mut Batch)) -> Checked {
     }
     batch.vertices.truncate(vertices);
     batch.indices.truncate(indices);
+    batch.shadowless.retain(|r| r.end <= indices);
     Err("these numbers make no finite shape")
 }
 
@@ -1000,6 +1054,183 @@ pub unsafe extern "C" fn gly_text_width(face_id: u32, size: f32, string: *const 
     tried("gly_text_width", 0.0, || {
         let size = within(size, 0.0, LIMIT, "a size below 0")?;
         Ok(text::width(face(face_id)?, &unsafe { words(string) }?, size))
+    })
+}
+
+// --- Fur and hair ---
+
+/// Most tufts one call grows, and most locks of one head of hair.
+const MOST_TUFTS: f32 = 200_000.0;
+const MOST_LOCKS: usize = 4096;
+
+/// How many indices a batch holds: where the next solid begins, for `gly_batch_fur`. 0 on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_index_count(batch: *const Batch) -> usize {
+    tried("gly_batch_index_count", 0, || Ok(unsafe { get(batch) }?.indices.len()))
+}
+
+/// A short, tidy coat that hangs down.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_fur_default() -> GlyFur {
+    let fur = Fur::default();
+    GlyFur {
+        length: fur.length,
+        thick: fur.thick,
+        density: fur.density,
+        lie: out3(fur.lie),
+        unkempt: fur.unkempt,
+        root: out3(fur.root),
+        tip: out3(fur.tip),
+        wind: out3(fur.wind),
+        time: fur.time,
+    }
+}
+
+/// Grows fur on every triangle from the index `from` on: ask `gly_batch_index_count` before adding what is to be furry.
+/// It takes the colours of what it grows on. False, and nothing added, on bad input or above 200000 tufts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_fur(batch: *mut Batch, from: usize, fur: *const GlyFur) -> bool {
+    done("gly_batch_fur", || {
+        let (batch, f) = (unsafe { get_mut(batch) }?, unsafe { get(fur) }?);
+        let size = |v| within(v, 0.0, 100.0, "fur's length and thickness must be 0 to 100");
+        sane(&[f.time])?;
+        let fur = Fur {
+            length: size(f.length)?,
+            thick: size(f.thick)?,
+            density: within(f.density, 0.0, LIMIT, "a density below 0")?,
+            lie: three(f.lie)?,
+            unkempt: within(f.unkempt, 0.0, 1.0, "unkempt must be 0 to 1")?,
+            root: three(f.root)?,
+            tip: three(f.tip)?,
+            wind: three(f.wind)?,
+            time: f.time,
+        };
+        if from > batch.indices.len() || !from.is_multiple_of(3) {
+            return Err("no triangle begins at that index");
+        }
+        within(batch.tufts(from, &fur), 0.0, MOST_TUFTS, "more than 200000 tufts")?;
+        solid(batch, |b| b.fur(from, &fur))
+    })
+}
+
+/// Writes up to `n` roots for a head shaped like an ellipsoid of `radii`, whose face looks along `face`, combed back from
+/// it. Gives how many it wrote, or 0 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_scalp(radii: GlyVec3, face: GlyVec3, roots: *mut GlyRoot, n: usize) -> usize {
+    tried("gly_scalp", 0, || {
+        let (radii, face) = (three(radii)?, three(face)?);
+        if radii.min_element() < THIN || roots.is_null() || n > MOST_LOCKS {
+            return Err("a head of no size, no room for roots, or more than 4096");
+        }
+        let made = hair::scalp(radii, face, n);
+        let count = made.len().min(n);
+        for (i, (position, out)) in made.into_iter().take(n).enumerate() {
+            unsafe { roots.add(i).write(GlyRoot { position: out3(position), out: out3(out) }) };
+        }
+        Ok(count)
+    })
+}
+
+/// Hair of `length`, 0.01 to 100, with a lock to each of `n` roots, 1 to 4096. The caller's until `gly_hair_free`. NULL on
+/// bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_new(roots: *const GlyRoot, n: usize, length: f32) -> *mut Hair {
+    tried("gly_hair_new", null_mut(), || {
+        if !(1..=MOST_LOCKS).contains(&n) {
+            return Err("hair has 1 to 4096 locks");
+        }
+        let length = within(length, 0.01, 100.0, "hair must be 0.01 to 100 long")?;
+        let roots = unsafe { slice(roots, n) }?
+            .iter()
+            .map(|r| match (three(r.position)?, three(r.out)?) {
+                (_, out) if out.length() < THIN => Err("a root that grows no way"),
+                root => Ok(root),
+            })
+            .collect::<Checked<Vec<_>>>()?;
+        Ok(Box::into_raw(Box::new(Hair::new(&roots, length))))
+    })
+}
+
+/// Frees hair. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_free(hair: *mut Hair) {
+    if !hair.is_null() {
+        drop(unsafe { Box::from_raw(hair) });
+    }
+}
+
+/// What new hair has: straight and rather limp.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_hair_style_default() -> GlyHairStyle {
+    let hair = Hair::new(&[], 1.0);
+    GlyHairStyle {
+        stiffness: hair.stiffness,
+        curl: hair.curl,
+        thick: hair.thick,
+        spread: hair.spread,
+        strands: hair.strands as u32,
+    }
+}
+
+/// Changes how hair looks and hangs. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_set_style(hair: *mut Hair, style: *const GlyHairStyle) -> bool {
+    done("gly_hair_set_style", || {
+        let (hair, style) = (unsafe { get_mut(hair) }?, unsafe { get(style) }?);
+        let share = |v| within(v, 0.0, 1.0, "stiffness and curl must be 0 to 1");
+        let size = |v| within(v, 0.0, 100.0, "thick and spread must be 0 to 100");
+        if !(1..=64).contains(&style.strands) {
+            return Err("a lock has 1 to 64 strands");
+        }
+        let (stiffness, curl) = (share(style.stiffness)?, share(style.curl)?);
+        let (thick, spread) = (size(style.thick)?, size(style.spread)?);
+        (hair.stiffness, hair.curl, hair.thick, hair.spread) = (stiffness, curl, thick, spread);
+        hair.strands = style.strands as usize;
+        Ok(())
+    })
+}
+
+/// Lets `dt` seconds pass, with the head now at `position` and turned by `rotation`. The hair stays out of the `n` `balls`:
+/// give it the head itself and the shoulders. A jump farther than its own length puts it down there at rest. The wind is
+/// at most 50. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_step(
+    hair: *mut Hair,
+    dt: f32,
+    position: GlyVec3,
+    rotation: GlyQuat,
+    wind: GlyVec3,
+    balls: *const GlyBall,
+    n: usize,
+) -> bool {
+    done("gly_hair_step", || {
+        let hair = unsafe { get_mut(hair) }?;
+        let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
+        let (position, rotation, wind) = (three(position)?, turn(rotation)?, three(wind)?);
+        within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
+        let balls = unsafe { slice(balls, n) }?
+            .iter()
+            .map(|b| Ok((three(b.centre)?, within(b.radius, 0.0, LIMIT, "a radius below 0")?)))
+            .collect::<Checked<Vec<_>>>()?;
+        hair.step(dt, position, rotation, wind, &balls);
+        Ok(())
+    })
+}
+
+/// Models hair as of the last step, in colours from `root` to `tip`. Before the first step there is none. False, and nothing
+/// added, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_draw(
+    hair: *const Hair,
+    batch: *mut Batch,
+    root: GlyVec3,
+    tip: GlyVec3,
+    material_id: u32,
+) -> bool {
+    done("gly_hair_draw", || {
+        let (hair, batch) = (unsafe { get(hair) }?, unsafe { get_mut(batch) }?);
+        let (root, tip, material) = (three(root)?, three(tip)?, material(material_id)?);
+        solid(batch, |b| hair.draw(b, root, tip, material))
     })
 }
 
@@ -1476,6 +1707,53 @@ mod tests {
 
     fn corner(x: f32, y: f32) -> GlyVertex {
         GlyVertex { position: GlyVec3 { x, y, z: 0.0 }, normal: UP, color: ONE, material: 3 }
+    }
+
+    #[test]
+    fn bad_fur_and_hair_are_refused_and_good_ones_grow() {
+        unsafe {
+            let b = gly_batch_new();
+            assert!(gly_batch_blob(b, UP, ONE, 0.0, ONE, 4));
+            let bare = gly_batch_index_count(b);
+            let good = gly_fur_default();
+            for bad in [
+                GlyFur { length: -1.0, ..good },
+                GlyFur { density: 1e6, ..good },
+                GlyFur { lie: NAN, ..good },
+                GlyFur { unkempt: 2.0, ..good },
+                GlyFur { time: f32::INFINITY, ..good },
+            ] {
+                assert!(!gly_batch_fur(b, 0, &bad));
+            }
+            assert!(!gly_batch_fur(b, 1, &good) && !gly_batch_fur(b, bare + 3, &good) && !gly_batch_fur(b, 0, null()));
+            assert_eq!(gly_batch_index_count(b), bare);
+            assert!(gly_batch_fur(b, 0, &good) && gly_batch_index_count(b) > bare);
+            gly_batch_clear(b);
+
+            let mut roots = [GlyRoot { position: NONE, out: NONE }; 40];
+            assert!(gly_hair_new(roots.as_ptr(), 40, 1.0).is_null() && gly_hair_new(null(), 3, 1.0).is_null());
+            assert_eq!(gly_scalp(NONE, UP, roots.as_mut_ptr(), 40) + gly_scalp(ONE, UP, null_mut(), 40), 0);
+            let n = gly_scalp(ONE, UP, roots.as_mut_ptr(), 40);
+            assert!(n > 10 && gly_hair_new(roots.as_ptr(), n, 0.0).is_null());
+            let hair = gly_hair_new(roots.as_ptr(), n, 2.0);
+            let style = gly_hair_style_default();
+            assert!(gly_hair_set_style(hair, &GlyHairStyle { curl: 1.0, ..style }));
+            assert!(!gly_hair_set_style(hair, &GlyHairStyle { strands: 0, ..style }));
+            assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) == 0);
+            let level = GlyQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+            let head = GlyBall { centre: UP, radius: 1.0 };
+            assert!(gly_hair_step(hair, 0.02, UP, level, ONE, &head, 1));
+            assert!(
+                !gly_hair_step(hair, -1.0, UP, level, ONE, &head, 1)
+                    && !gly_hair_step(hair, 0.1, NAN, level, ONE, null(), 0)
+            );
+            assert!(!gly_hair_step(hair, 0.1, UP, level, GlyVec3 { x: 51.0, ..NONE }, null(), 0));
+            assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) > 0);
+            assert!(!gly_hair_draw(hair, b, ONE, ONE, 8) && !gly_hair_draw(null(), b, ONE, ONE, 4));
+            gly_hair_free(hair);
+            gly_hair_free(null_mut());
+            gly_batch_free(b);
+        }
     }
 
     #[test]

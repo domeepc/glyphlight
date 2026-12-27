@@ -2,6 +2,7 @@
 use super::rand::noise;
 use glam::{Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 
 /// Height of all open water.
 pub const WATER_LEVEL: f32 = -0.2;
@@ -59,6 +60,8 @@ pub struct Batch {
     /// While set, the solids added are written with the small letters of figures, so that a small or telling thing
     /// can be told by its shape. It only matters in the static world: the other layers are written so already.
     pub fine: bool,
+    /// Runs of `indices` that throw no shadow, in order: fur, which lies on something that throws one already.
+    pub shadowless: Vec<Range<usize>>,
 }
 
 /// What the caller rebuilds every frame.
@@ -88,11 +91,13 @@ impl Batch {
         self.glyphs.clear();
         self.water.clear();
         self.fine = false;
+        self.shadowless.clear();
     }
 
     /// Adds what was built before, for things too many to model again every frame.
     pub fn append(&mut self, other: &Batch) {
-        let base = self.vertices.len() as u32;
+        let (base, first) = (self.vertices.len() as u32, self.indices.len());
+        self.shadowless.extend(other.shadowless.iter().map(|r| r.start + first..r.end + first));
         self.vertices.extend_from_slice(&other.vertices);
         self.indices.extend(other.indices.iter().map(|i| base + i));
         self.glyphs.extend_from_slice(&other.glyphs);

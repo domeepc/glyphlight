@@ -89,13 +89,20 @@ fn halve(tris: &mut [Tri], room: usize) {
     halve(r, half);
 }
 
-/// What of a batch stops light. Ground and water only receive it; pure black is a painted shadow.
+/// What of a batch stops light. Ground and water only receive it; pure black is a painted shadow, and
+/// fur leaves the shadow to what it grows on.
 pub fn solids(b: &Batch) -> Vec<Tri> {
+    let mut furry = b.shadowless.iter().peekable();
     b.indices
         .as_chunks::<3>()
         .0
         .iter()
-        .filter_map(|i| {
+        .enumerate()
+        .filter(move |(n, _)| {
+            while furry.next_if(|r| r.end <= n * 3).is_some() {}
+            furry.peek().is_none_or(|r| n * 3 < r.start)
+        })
+        .filter_map(|(_, i)| {
             let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
             let flat =
                 [Material::Ground, Material::Water].map(|m| m as u8 as f32).contains(&(a.material % crate::mesh::FINE));

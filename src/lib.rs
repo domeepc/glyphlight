@@ -8,6 +8,7 @@ pub mod camera;
 mod ffi;
 mod fog;
 pub mod gamepad;
+pub mod hair;
 pub mod mesh;
 #[cfg(target_os = "macos")]
 mod metal;

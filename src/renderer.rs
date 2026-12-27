@@ -847,7 +847,8 @@ impl Renderer {
 
     /// Hands a frame and the figures in it to the tracer.
     fn aim(&mut self, frame: Frame, actors: &Batch) {
-        let few = actors.indices.len() / 3 <= FIGURE_TRIANGLES;
+        let furry: usize = actors.shadowless.iter().map(|r| r.len()).sum();
+        let few = (actors.indices.len() - furry) / 3 <= FIGURE_TRIANGLES;
         let work = self.tracer.work();
         work.frame = Some(frame);
         work.figures = if few { trace::solids(actors) } else { Vec::new() };

@@ -139,6 +139,16 @@ ids are 64 bits wide.
 | | `gly_batch_text` | A line of text for the UI layer |
 | | `gly_set_font` | Writes a face in a font of yours, before `gly_run` |
 | | `gly_text_width` | How wide that text is |
+| Fur and hair | `gly_batch_index_count` | Where the next solid in a batch begins |
+| | `gly_fur_default` | A coat to start from |
+| | `gly_batch_fur` | Grows fur on what was added since |
+| | `gly_scalp` | Roots for a plain head |
+| | `gly_hair_new` | Hair, a mane or a tail |
+| | `gly_hair_free` | Frees it |
+| | `gly_hair_style_default` | A style to start from |
+| | `gly_hair_set_style` | Sets how it looks and hangs |
+| | `gly_hair_step` | Lets it swing for a moment |
+| | `gly_hair_draw` | Models it into a batch |
 | Sound | `gly_sound_new` | A sound from samples |
 | | `gly_sound_free` | Frees it |
 | | `gly_audio_open` | Opens the device with looping sounds |
@@ -189,6 +199,7 @@ Refused input includes:
   a weight outside 0.01 to 1000, a stiffness outside 0 to 60
 - a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
 - wind longer than 50
+- more than 200000 tufts of fur in a call, hair of no locks or more than 4096
 
 A scene with bad numbers is replaced by a plain view of the origin.
 

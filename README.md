@@ -20,7 +20,7 @@ from C, C++ and any language that can call C.
 cargo run --example demo
 ```
 
-Walk with WASD or the arrows, drop a ball with Space. Building needs Rust, a C compiler and libclang.
+Walk with WASD or the arrows, drop a ball with Space. `--example fur` shows fur and hair. Building needs Rust, a C compiler and libclang.
 
 ## Use it
 
