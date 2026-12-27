@@ -1650,7 +1650,7 @@ fragment main0_out main0(constant Uniforms& _72 [[buffer(0)]], texture2d<float> 
     return out;
 }
 
-//@ glyph.vert ffbff54a79db73ed
+//@ glyph.vert 02b4e8ec5d5f5b28
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -2103,26 +2103,35 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _207 [[buffe
     bool _1487;
     if (_1481)
     {
-        _1487 = in.pos.z > 0.89999997615814208984375;
+        _1487 = in.style.w > (-2.0);
     }
     else
     {
         _1487 = _1481;
     }
-    float _1488;
+    bool _1493;
     if (_1487)
     {
-        _1488 = 1.0 - smoothstep(0.300000011920928955078125, 0.699999988079071044921875, off.x + off.y);
+        _1493 = in.pos.z > 0.89999997615814208984375;
     }
     else
     {
-        _1488 = 0.0;
+        _1493 = _1487;
     }
-    hole *= _1488;
+    float _1494;
+    if (_1493)
+    {
+        _1494 = 1.0 - smoothstep(0.300000011920928955078125, 0.699999988079071044921875, off.x + off.y);
+    }
+    else
+    {
+        _1494 = 0.0;
+    }
+    hole *= _1494;
     float peak = fast::max(out.v_color.x, fast::max(out.v_color.y, out.v_color.z));
     float2 param_5 = (in.pos.xy * 91.0) + float2(in.pos.z);
-    float _1531 = hash(param_5);
-    float size = smoothstep(0.01200000010430812835693359375, 0.02999999932944774627685546875, peak) * smoothstep((hole * 1.25) - 0.25, hole * 1.25, _1531);
+    float _1537 = hash(param_5);
+    float size = smoothstep(0.01200000010430812835693359375, 0.02999999932944774627685546875, peak) * smoothstep((hole * 1.25) - 0.25, hole * 1.25, _1537);
     if (size <= 0.0)
     {
         out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
@@ -2131,26 +2140,26 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _207 [[buffe
         return out;
     }
     shape *= size;
-    bool _1551 = _207.u_fx.y > 0.5;
-    bool _1557;
-    if (_1551)
-    {
-        _1557 = in.style.w > 0.0;
-    }
-    else
-    {
-        _1557 = _1551;
-    }
+    bool _1557 = _207.u_fx.y > 0.5;
     bool _1563;
     if (_1557)
     {
-        _1563 = in.pos.z < 0.89999997615814208984375;
+        _1563 = in.style.w > 0.0;
     }
     else
     {
         _1563 = _1557;
     }
+    bool _1569;
     if (_1563)
+    {
+        _1569 = in.pos.z < 0.89999997615814208984375;
+    }
+    else
+    {
+        _1569 = _1563;
+    }
+    if (_1569)
     {
         shape *= (1.0 - ((0.60000002384185791015625 * (1.0 - smoothstep(0.60000002384185791015625, 1.60000002384185791015625, length(off) / fast::max(_207.u_fx.y, 1.0)))) * smoothstep(0.0, 0.300000011920928955078125, -(off.x + off.y))));
     }
@@ -2173,12 +2182,12 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _207 [[buffe
     float3 param_11 = out.v_color;
     float param_12 = at.z;
     float param_13 = 0.819999992847442626953125;
-    float3 _1626 = grade(param_11, param_12, param_13, _207);
-    out.v_color = _1626;
-    float3 _1641 = at;
-    float2 _1643 = _1641.xy + ((float2x2(float2(c, s), float2(-s, c)) * shape) * _207.u_player.w);
-    at.x = _1643.x;
-    at.y = _1643.y;
+    float3 _1632 = grade(param_11, param_12, param_13, _207);
+    out.v_color = _1632;
+    float3 _1647 = at;
+    float2 _1649 = _1647.xy + ((float2x2(float2(c, s), float2(-s, c)) * shape) * _207.u_player.w);
+    at.x = _1649.x;
+    at.y = _1649.y;
     if (_207.u_grid.z > 1.5)
     {
         float3 param_14 = float3(in.pos.xy, -0.20000000298023223876953125);
@@ -2189,8 +2198,8 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _207 [[buffe
         float2 slope = waves(param_15, param_16);
         at.x += ((((slope.x - slope.y) * 0.550000011920928955078125) * _207.u_player.w) * fast::min(((line - at.y) / _207.u_player.w) * 2.0, 1.0));
         float2 param_17 = at.xy - _207.u_view.xy;
-        float3 _1708 = afloat(param_17, _207);
-        float3 param_18 = _1708;
+        float3 _1714 = afloat(param_17, _207);
+        float3 param_18 = _1714;
         at.z = iso(param_18, _207).z - 0.0030000000260770320892333984375;
     }
     float3 param_19 = at;
@@ -2242,7 +2251,7 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> tex0 [[textu
     return out;
 }
 
-//@ floating.vert ecaa8364dae5fe65
+//@ floating.vert 0c324d053caa4160
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -2738,7 +2747,7 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> tex0 [[textu
     return out;
 }
 
-//@ ui.vert ceca1757d328c855
+//@ ui.vert 8ede5eb5c118c670
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>

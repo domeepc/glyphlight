@@ -111,7 +111,7 @@ void main() {
     // Cut a window through branches that hang between the camera and the player.
     vec2 from_player = (iso(pos).xy - iso(u_player.xyz + vec3(0, 0, 0.9)).xy) / u_player.w;
     float hole = 1.0 - smoothstep(2.0, 3.6, length(from_player * vec2(0.85, 1.0)) / max(u_fx.y, 1.0));
-    hole *= u_fx.y > 0.5 && pos.z > 0.9 ? 1.0 - smoothstep(0.3, 0.7, off.x + off.y) : 0.0;
+    hole *= u_fx.y > 0.5 && style.w > -2.0 && pos.z > 0.9 ? 1.0 - smoothstep(0.3, 0.7, off.x + off.y) : 0.0;
     // Glyphs shrink away, into the hole or into the dark, rather than popping.
     float peak = max(v_color.r, max(v_color.g, v_color.b));
     float size = smoothstep(0.012, 0.03, peak) * smoothstep(hole * 1.25 - 0.25, hole * 1.25, hash(pos.xy * 91.0 + pos.z));

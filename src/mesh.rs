@@ -41,7 +41,8 @@ pub struct Glyph {
     /// Height in world units, or in pixels when drawn as UI.
     pub size: f32,
     pub angle: f32,
-    /// How far wind bends it, in radians. Negative marks a glyph that gives off its own light.
+    /// How far wind bends it, in radians. Negative marks a glyph that gives off its own light; -2 or less
+    /// one that is also never cut away by `Scene::cut_away`.
     pub sway: f32,
 }
 

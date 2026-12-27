@@ -786,7 +786,8 @@ pub unsafe extern "C" fn gly_batch_block(
 }
 
 /// Adds one loose character (32 to 127, 127 a filled cell) `size` high. In the UI layer `position` and `size` are
-/// window pixels. `sway` is how far wind bends it; negative makes it give its own light. False on bad input.
+/// window pixels. `sway` is how far wind bends it; negative makes it give its own light, and -2 or less also
+/// keeps it from being cut away round the player. False on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_batch_glyph(
     batch: *mut Batch,
