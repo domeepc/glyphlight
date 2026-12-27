@@ -987,6 +987,13 @@ pub unsafe extern "C" fn gly_batch_text(
     })
 }
 
+/// Writes a face in another font: the `n` bytes of a TrueType or OpenType file, copied. Call it before `gly_run` and
+/// before any text is measured. Characters the font lacks keep the engine's own. False if it is refused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_font(face_id: u32, bytes: *const u8, n: usize) -> bool {
+    done("gly_set_font", || text::set_font(face(face_id)?, unsafe { slice(bytes, n) }?))
+}
+
 /// The width of `string` as `gly_batch_text` would write it. 0 on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_text_width(face_id: u32, size: f32, string: *const c_char) -> f32 {
@@ -1504,6 +1511,8 @@ mod tests {
             assert!(gly_batch_text(b, GlyVec2::default(), 0, 10.0, ONE, c"a\n\xffb".as_ptr()));
             assert_eq!((*b).glyphs.len(), 4);
             assert!(gly_text_width(0, 10.0, c"\t".as_ptr()) > 0.0);
+            assert!(!gly_set_font(9, [0u8; 4].as_ptr(), 4) && !gly_set_font(0, std::ptr::null(), 4));
+            assert!(!gly_set_font(0, [0u8; 4].as_ptr(), 4) && !gly_set_font(0, std::ptr::null(), 0));
             assert!((*b).vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_finite()));
             assert!(loadable(&*b).is_ok());
             assert!(gly_batch_glyph(b, GlyVec3 { x: -1.0, ..NONE }, 65, 1.0, 0.0, 0.0, ONE));

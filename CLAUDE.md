@@ -42,6 +42,8 @@ The graph does not see GLSL or C, so check these by hand:
 - `Camera::turn`: every screen direction on the ground comes from `Camera::right()` / `away()`, or in GLSL from
   `turned()` / `unturned()`. The moon and the traced moon map (with its mirrored trees) stay fixed to the world.
 - `text::Face`, `text::FONTS` (atlas order) and the row maths in `glyph.vert`.
+- `renderer::ink_top` is a constant in the shaders, also in the translated ones, so it must never follow a font given to
+  `text::set_font`: `Font::load` makes that one as tall as the engine's own instead.
 - The index order of `renderer::shapes`, the `INK_TOP` / `INK_ROWS` / `TEXELS` constants it injects, and `letters.frag`.
 - The image order of a letter grid in `Renderer::draw` and `tex0`..`tex4` in `letters.frag`.
 - `mesh::Material`, `renderer::RAMPS`, and the material constants in `solid.frag` and `cells.frag`.

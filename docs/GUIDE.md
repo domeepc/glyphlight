@@ -121,6 +121,26 @@ Characters need not be one size. Raise `world_grain` for calm, broad surfaces, a
 (`gly_batch_set_fine`) while adding a small or telling thing of the static world, to have it written with the small,
 shape-picked letters of figures. It is lit, misted, hidden and faded as before.
 
+## Fonts
+
+There are four faces: `Mono`, which the whole world is written in, `Title`, `Typed` and `Hand`. Each can be given any
+TrueType or OpenType font, before the window opens:
+
+```rust,no_run
+use glyphlight::text::{self, Face};
+
+let bytes = std::fs::read("my.ttf").expect("the font is there");
+text::set_font(Face::Mono, &bytes).expect("a usable font");
+// Then `app::run`.
+```
+
+- A font made for text of uneven width will do for `Mono` too: its letters are as tall as the engine's own, each stands
+  in the middle of its cell, and one that is too wide is squeezed.
+- In the other faces, a font with very wide letters is made smaller until they fit; print it at a larger size.
+- Only the characters 32 to 126 are used. Those a font lacks are drawn in the engine's own.
+- Of a font collection the first font is taken, and of a variable font its usual style.
+- A web font (`.woff`) must be converted first. Ship your font's licence with your game.
+
 ## Physics
 
 `Physics::step(dt)` moves the world in steps of 1/60 s, however long the frame was. A body is `Fixed`, `Dynamic` (falls

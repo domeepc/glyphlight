@@ -631,6 +631,12 @@ bool gly_batch_text(struct GlyBatch *batch,
                     struct GlyVec3 color,
                     const char *string);
 
+// Writes a face in another font: the `n` bytes of a TrueType or OpenType file, copied. Call it before `gly_run` and
+// before any text is measured. Characters the font lacks keep the engine's own. False if it is refused.
+bool gly_set_font(uint32_t face_id,
+                  const uint8_t *bytes,
+                  size_t n);
+
 // The width of `string` as `gly_batch_text` would write it. 0 on bad input.
 float gly_text_width(uint32_t face_id, float size, const char *string);
 

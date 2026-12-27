@@ -137,6 +137,7 @@ ids are 64 bits wide.
 | | `gly_batch_glyph` | One loose character |
 | | `gly_batch_water_tile` | A character floating on water |
 | | `gly_batch_text` | A line of text for the UI layer |
+| | `gly_set_font` | Writes a face in a font of yours, before `gly_run` |
 | | `gly_text_width` | How wide that text is |
 | Sound | `gly_sound_new` | A sound from samples |
 | | `gly_sound_free` | Frees it |

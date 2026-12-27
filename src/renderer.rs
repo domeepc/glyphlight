@@ -418,9 +418,10 @@ fn bake_atlas(ctx: &mut Context) -> TextureId {
     atlas
 }
 
-/// First atlas row of a letter picked by shape: just above the tallest ones.
+/// First atlas row of a letter picked by shape: just above the tallest ones. It is injected into the shaders, and into
+/// those translated for macOS for good, so it is the engine's own font's; a given one is set to the same height.
 fn ink_top() -> usize {
-    (FONTS[0].raster(b'd').1 as usize).saturating_sub(2)
+    (FONTS[0].bundled().raster(b'd').1 as usize).saturating_sub(2)
 }
 
 /// How much of each region (2 wide, 3 high, row by row from the top) a letter inks, 0..1 of the box.
@@ -443,7 +444,7 @@ fn shapes() -> Vec<u8> {
     let mut set: Vec<(u8, [f32; 6])> = (32..BLOCK).filter(|ch| !UNUSED.contains(ch)).map(|ch| (ch, ink(ch))).collect();
     // The densest letter stands for full in each region.
     let most: [f32; 6] = std::array::from_fn(|r| set.iter().map(|(_, c)| c[r]).fold(0.0, f32::max));
-    set.iter_mut().for_each(|(_, c)| *c = std::array::from_fn(|r| c[r] / most[r]));
+    set.iter_mut().for_each(|(_, c)| *c = std::array::from_fn(|r| c[r] / most[r].max(0.001)));
     let mut table = vec![0u8; SHAPES * SHAPES * 4];
     // Entry 0 stays blank.
     for (i, entry) in table.chunks_mut(4).enumerate().skip(1) {
