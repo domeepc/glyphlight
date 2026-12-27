@@ -136,6 +136,21 @@ impl Physics {
         BodyId::of(self.world.insert(builder.pose(pose(body.position, body.rotation)), collider).0)
     }
 
+    /// A fixed body shaped like the solids of `batch`, but for water and the pure black of painted shadows.
+    /// `None` if that leaves no triangle.
+    pub fn add_mesh(&mut self, batch: &Batch) -> Option<BodyId> {
+        let water = Material::Water as u8 as f32;
+        let solid = |t: &&[u32; 3]| {
+            let corners = t.map(|i| &batch.vertices[i as usize]);
+            corners[0].material != water && corners.iter().any(|v| v.color != Vec3::ZERO)
+        };
+        let triangles: Vec<[u32; 3]> = batch.indices.as_chunks().0.iter().filter(solid).copied().collect();
+        let points = batch.vertices.iter().map(|v| there(v.pos)).collect();
+        // Refused when there is no triangle.
+        let collider = touchy(ColliderBuilder::trimesh(points, triangles).ok()?);
+        Some(BodyId::of(self.world.insert(RigidBodyBuilder::fixed(), collider).0))
+    }
+
     /// False if there is no such body, as with all that follows.
     pub fn remove(&mut self, body: BodyId) -> bool {
         self.world.remove_body(body.handle()).is_some()
@@ -170,5 +185,31 @@ impl Physics {
     /// Sends a kinematic body to `position`, where the next step takes it.
     pub fn move_to(&mut self, body: BodyId, position: Vec3) -> bool {
         self.body(body).map(|b| b.set_next_kinematic_translation(there(position))).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{vec2, vec3};
+
+    fn floor(physics: &mut Physics) -> BodyId {
+        let mut batch = Batch::default();
+        batch.sheet(vec2(0.0, 0.0), 20.0, 4, Material::Ground, |_| (0.0, Vec3::ONE));
+        physics.add_mesh(&batch).unwrap()
+    }
+
+    fn run(physics: &mut Physics, seconds: f32) {
+        for _ in 0..(seconds / STEP) as usize {
+            physics.step(STEP);
+        }
+    }
+
+    #[test]
+    fn water_and_black_triangles_are_not_solid() {
+        let mut batch = Batch::default();
+        batch.sheet(vec2(0.0, 0.0), 1.0, 1, Material::Water, |_| (0.0, Vec3::ONE));
+        batch.sheet(vec2(0.0, 0.0), 1.0, 1, Material::Ground, |_| (0.0, Vec3::ZERO));
+        assert!(Physics::new(Vec3::ZERO).add_mesh(&batch).is_none());
     }
 }
