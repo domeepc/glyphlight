@@ -194,6 +194,15 @@ impl Physics {
         Some((back(pose.translation), Quat::from_array(pose.rotation.to_array())))
     }
 
+    pub fn kind(&self, body: BodyId) -> Option<BodyKind> {
+        let found = self.world.bodies.get(body.handle())?;
+        Some(match () {
+            () if found.is_dynamic() => BodyKind::Dynamic,
+            () if found.is_kinematic() => BodyKind::Kinematic,
+            () => BodyKind::Fixed,
+        })
+    }
+
     fn body(&mut self, body: BodyId) -> Option<&mut RigidBody> {
         self.world.bodies.get_mut(body.handle())
     }
