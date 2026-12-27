@@ -9,6 +9,7 @@ pub mod gamepad;
 pub mod mesh;
 #[cfg(target_os = "macos")]
 mod metal;
+pub mod physics;
 pub mod probes;
 pub mod rand;
 pub mod renderer;
