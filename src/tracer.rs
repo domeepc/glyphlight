@@ -1,0 +1,163 @@
+//! One frame's tracing, done on a thread of its own while the main one waits for the screen and
+//! readies the next frame. All that is traced goes over to the thread and comes back with the
+//! results, so that only one of the two ever holds it.
+use super::fog;
+use super::trace::{Bvh, Light, Tri};
+use glam::{UVec2, Vec2, Vec3};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// Figures further from the camera's target than this throw no moon shadows: they are off screen.
+const SHADOW_REACH: f32 = 16.0;
+/// A lantern or camera that moved further than this in a frame has jumped.
+const JUMP: f32 = 1.0;
+
+/// What a frame's light is traced for. The shaders must be told this lamp and centre, not later ones.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    /// Lantern position and radius. Radius 0 is out.
+    pub lamp: (Vec3, f32),
+    pub colour: Vec3,
+    /// What the camera looks at: the probes stand round it.
+    pub centre: Vec2,
+    pub time: f32,
+    /// `Scene::cut`.
+    pub cut: u32,
+}
+
+impl Frame {
+    /// Whether light traced for this frame still does for `next`, one frame late.
+    pub fn fits(&self, next: &Frame) -> bool {
+        next.cut == self.cut
+            && next.time >= self.time
+            && next.lamp.0.distance(self.lamp.0) < JUMP
+            && next.centre.distance(self.centre) < JUMP
+    }
+}
+
+type Rect = (UVec2, UVec2);
+
+#[derive(Default)]
+pub struct Work {
+    pub light: Light,
+    pub mist: fog::Fog,
+    /// The frame last traced, or about to be. `None` until a wood has been.
+    pub frame: Option<Frame>,
+    pub figures: Vec<Tri>,
+    /// Parts of the moon's map to upload, in this order.
+    pub patches: Vec<(Rect, Vec<u8>)>,
+    /// Where on the moon's map figures were last drawn.
+    shaded: Option<Rect>,
+}
+
+impl Work {
+    /// Forgets the last wood.
+    pub fn load(&mut self, light: Light) {
+        (self.light, self.frame, self.shaded) = (light, None, None);
+        self.patches.clear();
+    }
+
+    /// Traces `frame`: all round the lantern, the mist, the probes and the figures' shadows from the moon.
+    pub fn run(&mut self) {
+        let Some(Frame { lamp: (from, radius), colour, centre, time, .. }) = self.frame else { return };
+        let figures = Bvh::new(std::mem::take(&mut self.figures));
+        if radius > 0.0 {
+            self.light.trace_lantern(from, radius, &figures);
+            fog::fill(&self.light, (from, radius), &mut self.mist, time);
+        }
+        self.light.trace_probes(centre, (from, radius, colour), time);
+        // Put back the wood where figures stood, then shade where they stand now.
+        let now = self.light.footprint(&figures, centre, SHADOW_REACH);
+        self.patches.clear();
+        for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
+            let Some(rect) = rect else { continue };
+            self.patches.push((rect, self.light.patch(rect, figures)));
+        }
+        self.shaded = now;
+    }
+}
+
+/// The thread, started once: starting threads every frame stalls the NVIDIA driver on Windows.
+pub struct Tracer {
+    /// `None` while the thread has it.
+    work: Option<Work>,
+    to: Sender<Work>,
+    back: Receiver<Work>,
+}
+
+impl Tracer {
+    pub fn new() -> Self {
+        let (to, jobs) = channel::<Work>();
+        let (done, back) = channel();
+        // A panic in `run` drops `done`, so that whoever waits panics too instead of hanging.
+        std::thread::spawn(move || {
+            for mut work in jobs {
+                work.run();
+                if done.send(work).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { work: Some(Work::default()), to, back }
+    }
+
+    /// The work, waited for if the thread still has it.
+    pub fn work(&mut self) -> &mut Work {
+        self.work.get_or_insert_with(|| self.back.recv().expect("the tracing thread panicked"))
+    }
+
+    /// Runs the work on the thread.
+    pub fn start(&mut self) {
+        self.work();
+        if let Some(work) = self.work.take() {
+            self.to.send(work).expect("the tracing thread panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{Batch, Material};
+    use crate::trace::solids;
+    use glam::{vec2, vec3};
+
+    #[test]
+    fn the_thread_traces_what_tracing_here_does() {
+        let mut wood = Batch::default();
+        wood.sheet(Vec2::ZERO, 8.0, 4, Material::Ground, |_| (0.0, Vec3::ONE));
+        wood.block(vec3(5.0, 4.0, 1.0), Vec3::splat(0.5), 0.0, Vec3::ONE, Material::Wood);
+        let wood = [(Vec2::ZERO, wood)];
+        let (mut here, mut there) = (Work::default(), Tracer::new());
+        here.load(Light::new(&wood));
+        there.work().load(Light::new(&wood));
+        // A figure walking, so that the second frame has a patch to put back.
+        for (i, x) in [2.0, 3.0].into_iter().enumerate() {
+            let mut figure = Batch::default();
+            figure.block(vec3(x, 3.0, 1.0), Vec3::splat(0.3), 0.0, Vec3::ONE, Material::Wood);
+            let frame = Frame {
+                lamp: (vec3(4.0, 4.0, 1.0), 8.0),
+                colour: Vec3::ONE,
+                centre: vec2(4.0, 4.0),
+                time: i as f32,
+                cut: 0,
+            };
+            (here.frame, here.figures) = (Some(frame), solids(&figure));
+            here.run();
+            let work = there.work();
+            (work.frame, work.figures) = (Some(frame), solids(&figure));
+            there.start();
+            let back = there.work();
+            assert_eq!(back.patches.len(), i + 1);
+            assert!(back.patches == here.patches);
+            assert!(back.light.lantern == here.light.lantern);
+            assert!(back.light.probe_texels() == here.light.probe_texels());
+            assert!(back.mist.texels == here.mist.texels);
+        }
+        let old = here.frame.unwrap();
+        assert!(old.fits(&Frame { time: old.time + 0.1, centre: old.centre + 0.5, ..old }));
+        assert!(!old.fits(&Frame { lamp: (old.lamp.0 + 2.0, old.lamp.1), ..old }));
+        assert!(!old.fits(&Frame { centre: old.centre + 2.0, ..old }));
+        assert!(!old.fits(&Frame { time: old.time - 0.1, ..old }));
+        assert!(!old.fits(&Frame { cut: 1, ..old }));
+    }
+}

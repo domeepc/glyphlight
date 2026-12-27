@@ -9,3 +9,4 @@ pub mod probes;
 pub mod rand;
 pub mod text;
 pub mod trace;
+mod tracer;
