@@ -121,4 +121,4 @@ Rust from driver time. A difference within the spread between runs is noise.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.2.0.
+Last verified 2026-12-28, glyphlight 0.3.0.

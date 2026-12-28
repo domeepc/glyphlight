@@ -3,6 +3,7 @@
 //! results, so that only one of the two ever holds it.
 use super::fog;
 use super::renderer::{Lamp, Weather};
+use super::shade::Puff;
 use super::trace::{Bvh, Light, Tri};
 use super::weather::Drops;
 use glam::{IVec2, UVec2, Vec2, Vec3};
@@ -31,6 +32,9 @@ pub struct Frame {
     pub weather: Weather,
     /// Half the window in world units, across the screen and up it.
     pub view: Vec2,
+    /// `Look::shadows`, and the height of what the camera looks at.
+    pub shadows: bool,
+    pub height: f32,
     /// `Look::deep`: the colour of what comes straight from the great light, to be bounced.
     pub sun: Option<Vec3>,
 }
@@ -55,6 +59,7 @@ pub struct Work {
     /// The frame last traced, or about to be. `None` until a wood has been.
     pub frame: Option<Frame>,
     pub figures: Vec<Tri>,
+    pub smoke: Vec<Puff>,
     pub lamps: Vec<Lamp>,
     /// Parts of the moon's map to upload, in this order.
     pub patches: Vec<(Rect, Vec<u8>)>,
@@ -110,14 +115,18 @@ impl Work {
         }
         self.drops.fall(&self.light, &frame);
         let figures = Bvh::new(std::mem::take(&mut self.figures));
+        self.light.lamps.fine = frame.shadows;
         if radius > 0.0 {
             self.light.trace_lantern(from, radius, &figures);
             fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
         }
         self.light.trace_lamps(&self.lamps, &figures, centre, time);
         self.light.trace_blocks(centre, (from, radius, colour), time, frame.sun);
-        // Put back the wood where figures stood, then shade where they stand now.
-        let now = self.light.shadowed(&figures, centre, SHADOW_REACH);
+        // Put back the wood where figures stood, then shade where they stand now, unless they have a map of their own.
+        let now = self.light.shadowed(&figures, centre, SHADOW_REACH).filter(|_| !frame.shadows);
+        if frame.shadows {
+            self.light.trace_shade(&figures, &self.smoke, centre.extend(frame.height), (from, radius), at_once);
+        }
         for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
             let Some(rect) = rect else { continue };
             self.patches.extend(self.light.patches(rect, figures));

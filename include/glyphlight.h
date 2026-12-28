@@ -302,10 +302,80 @@ typedef uint32_t GlyShape;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// The kinds of `gly_emitter_preset`, and what of `size` each reads.
+enum GlyEmitterKind
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Flames that light what is round them. `x` is the radius of the hearth.
+  GLY_EMITTER_KIND_FIRE,
+  // Smoke that throws a soft shadow. `x` is the radius of the opening.
+  GLY_EMITTER_KIND_SMOKE,
+  // Sparks that fall and hop. `x` is the radius they start in.
+  GLY_EMITTER_KIND_SPARKS,
+  // Motes in the air. Half the size of the room.
+  GLY_EMITTER_KIND_DUST,
+  // Leaves that fall and lie. Half the size of the crown.
+  GLY_EMITTER_KIND_LEAVES,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyEmitterKind GlyEmitterKind;
+#else
+typedef uint32_t GlyEmitterKind;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// The shapes of `GlyEmitterDef`, and what of `extent` each reads.
+enum GlyEmitterShape
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  GLY_EMITTER_SHAPE_POINT,
+  // `x` is the radius.
+  GLY_EMITTER_SHAPE_ROUND,
+  // Half its size.
+  GLY_EMITTER_SHAPE_ROOM,
+  // The way from `position` to its other end.
+  GLY_EMITTER_SHAPE_LINE,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyEmitterShape GlyEmitterShape;
+#else
+typedef uint32_t GlyEmitterShape;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// What becomes of a particle that meets something.
+enum GlyMeets
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  GLY_MEETS_NOTHING,
+  GLY_MEETS_DIES,
+  GLY_MEETS_LIES,
+  // It keeps the share `bounce` of its speed.
+  GLY_MEETS_BOUNCES,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyMeets GlyMeets;
+#else
+typedef uint32_t GlyMeets;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // What the caller's function is given each frame.
 typedef struct GlyApp GlyApp;
 
 typedef struct GlyBatch GlyBatch;
+
+// Its fields may be changed at any time; what is in the air goes on by them.
+typedef struct GlyEmitter GlyEmitter;
 
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
@@ -542,6 +612,53 @@ typedef struct GlyBall {
   float radius;
 } GlyBall;
 
+// How an emitter's particles begin, move and look. Start from `gly_emitter_preset`.
+typedef struct GlyEmitterDef {
+  struct GlyVec3 position;
+  // A `GlyEmitterShape`.
+  uint32_t shape;
+  struct GlyVec3 extent;
+  // How many begin each second, up to 100000.
+  float rate;
+  // Shortest and longest life in seconds, 0.01 to 600.
+  float life_min;
+  float life_max;
+  // What they begin with, in units a second, and how far from it any may be.
+  struct GlyVec3 velocity;
+  float spread;
+  // Units a second gained each second upwards: below 0 it falls.
+  float lift;
+  // How soon the air takes them along, a second.
+  float drag;
+  // How fast the air whirls about, in units a second.
+  float turbulence;
+  // Radians a second any may turn.
+  float spin;
+  // Height of the character at first and at last.
+  float size_first;
+  float size_last;
+  struct GlyVec3 color_first;
+  struct GlyVec3 color_middle;
+  struct GlyVec3 color_last;
+  // How much of what is behind it hides, 0 to 1.
+  float opacity;
+  // Its characters over its life, or, `mixed`, any one of them for good. Filled up with 0; 16 need no 0.
+  char chars[16];
+  bool mixed;
+  // It gives off its own light and has a halo.
+  bool glows;
+  // How much light one takes, 0 to 1, for their shadow under `gly_set_shadows`.
+  float thick;
+  // A `GlyMeets`.
+  uint32_t meets;
+  float bounce;
+  // How far all of it together shines, 0 to 32, and in what colour: see `gly_emitter_lamp`. 0 is not at all.
+  float light_radius;
+  struct GlyVec3 light_color;
+  // No more than this many at a time, 1 to 5000.
+  uint32_t most;
+} GlyEmitterDef;
+
 // A body to be added. Start from `gly_body_def_default`.
 typedef struct GlyBodyDef {
   // A `GlyBody`.
@@ -742,6 +859,12 @@ bool gly_set_lamps(struct GlyApp *app,
 bool gly_set_plants(struct GlyApp *app,
                     bool on);
 
+// Has shadows answer the light from now on: soft where what throws them is far off, sharp at its foot, thrown by the
+// still layer and by smoke too, with corners and what a figure stands on darker. Pure black in the layers of figures,
+// the painted shadow, is then left out. Off at the start. False, and nothing changed, on bad input.
+bool gly_set_shadows(struct GlyApp *app,
+                     bool on);
+
 // Where the feet of the `n` figures besides the player are, until it is called again: with `gly_set_plants` on they
 // tread down what they stand on. False, and nothing changed, on bad input.
 bool gly_set_walkers(struct GlyApp *app,
@@ -940,6 +1063,42 @@ bool gly_hair_draw(const struct GlyHair *hair,
                    struct GlyVec3 root,
                    struct GlyVec3 tip,
                    uint32_t material_id);
+
+// Writes how an emitter of a `GlyEmitterKind` at `position` works: `size` as the kind reads it, 0.01 to 100. False, and
+// nothing written, on bad input.
+bool gly_emitter_preset(uint32_t kind,
+                        struct GlyVec3 position,
+                        struct GlyVec3 size,
+                        struct GlyEmitterDef *out);
+
+// An emitter; the same seed and steps give the same particles. The caller's until `gly_emitter_free`. NULL on bad input.
+struct GlyEmitter *gly_emitter_new(const struct GlyEmitterDef *def,
+                                   uint32_t seed);
+
+// Frees an emitter. NULL does nothing.
+void gly_emitter_free(struct GlyEmitter *emitter);
+
+// Changes an emitter, as to move it or let it go out. What is in the air goes on. False, and nothing changed, on bad
+// input.
+bool gly_emitter_set(struct GlyEmitter *emitter,
+                     const struct GlyEmitterDef *def);
+
+// Has `count` particles more, up to 5000, begin with the next step. False on bad input.
+bool gly_emitter_burst(struct GlyEmitter *emitter, uint32_t count);
+
+// Lets `dt` seconds pass, in the wind of `gly_set_weather` and among the solids of the static world. With NULL for
+// `app` the air is still and nothing is in the way. False on bad input.
+bool gly_emitter_step(struct GlyApp *app,
+                      struct GlyEmitter *emitter,
+                      float dt);
+
+// Adds an emitter's particles to a batch, the layer of figures as a rule. False on bad input.
+bool gly_emitter_draw(const struct GlyEmitter *emitter, struct GlyBatch *batch);
+
+// Writes the lamp that all of it together is, for `gly_set_lamps`. False, and nothing written, if it gives no light now
+// or on bad input.
+bool gly_emitter_lamp(const struct GlyEmitter *emitter,
+                      struct GlyLamp *out);
 
 // A sound of `n` mono samples, 44100 to the second, copied. The caller's until `gly_sound_free`. NULL on bad input.
 struct GlySound *gly_sound_new(const float *samples,

@@ -13,6 +13,7 @@ use crate::camera::Camera;
 use crate::gamepad::PadState;
 use crate::hair::{self, Fur, Hair};
 use crate::mesh::{Batch, FINE, Material, Vertex};
+use crate::particles::{self, Emitter, Meets};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
 use crate::plants::Plant;
 use crate::renderer::{Figures, GRAIN, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather};
@@ -72,6 +73,46 @@ pub enum GlyShape {
     Block,
     /// Upright: `x` is the radius, `z` half the straight part's height.
     Capsule,
+}
+
+/// The kinds of `gly_emitter_preset`, and what of `size` each reads.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyEmitterKind {
+    /// Flames that light what is round them. `x` is the radius of the hearth.
+    Fire,
+    /// Smoke that throws a soft shadow. `x` is the radius of the opening.
+    Smoke,
+    /// Sparks that fall and hop. `x` is the radius they start in.
+    Sparks,
+    /// Motes in the air. Half the size of the room.
+    Dust,
+    /// Leaves that fall and lie. Half the size of the crown.
+    Leaves,
+}
+
+/// The shapes of `GlyEmitterDef`, and what of `extent` each reads.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyEmitterShape {
+    Point,
+    /// `x` is the radius.
+    Round,
+    /// Half its size.
+    Room,
+    /// The way from `position` to its other end.
+    Line,
+}
+
+/// What becomes of a particle that meets something.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyMeets {
+    Nothing,
+    Dies,
+    Lies,
+    /// It keeps the share `bounce` of its speed.
+    Bounces,
 }
 
 /// Largest magnitude of any number taken in.
@@ -418,6 +459,55 @@ pub struct GlySound(Arc<[f32]>);
 
 /// Called once a frame: read input, fill layers, write the scene. Must not throw or longjmp.
 pub type GlyFrameFn = Option<unsafe extern "C" fn(app: *mut App, user: *mut c_void, scene: *mut GlyScene)>;
+
+/// How an emitter's particles begin, move and look. Start from `gly_emitter_preset`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyEmitterDef {
+    pub position: GlyVec3,
+    /// A `GlyEmitterShape`.
+    pub shape: u32,
+    pub extent: GlyVec3,
+    /// How many begin each second, up to 100000.
+    pub rate: f32,
+    /// Shortest and longest life in seconds, 0.01 to 600.
+    pub life_min: f32,
+    pub life_max: f32,
+    /// What they begin with, in units a second, and how far from it any may be.
+    pub velocity: GlyVec3,
+    pub spread: f32,
+    /// Units a second gained each second upwards: below 0 it falls.
+    pub lift: f32,
+    /// How soon the air takes them along, a second.
+    pub drag: f32,
+    /// How fast the air whirls about, in units a second.
+    pub turbulence: f32,
+    /// Radians a second any may turn.
+    pub spin: f32,
+    /// Height of the character at first and at last.
+    pub size_first: f32,
+    pub size_last: f32,
+    pub color_first: GlyVec3,
+    pub color_middle: GlyVec3,
+    pub color_last: GlyVec3,
+    /// How much of what is behind it hides, 0 to 1.
+    pub opacity: f32,
+    /// Its characters over its life, or, `mixed`, any one of them for good. Filled up with 0; 16 need no 0.
+    pub chars: [c_char; 16],
+    pub mixed: bool,
+    /// It gives off its own light and has a halo.
+    pub glows: bool,
+    /// How much light one takes, 0 to 1, for their shadow under `gly_set_shadows`.
+    pub thick: f32,
+    /// A `GlyMeets`.
+    pub meets: u32,
+    pub bounce: f32,
+    /// How far all of it together shines, 0 to 32, and in what colour: see `gly_emitter_lamp`. 0 is not at all.
+    pub light_radius: f32,
+    pub light_color: GlyVec3,
+    /// No more than this many at a time, 1 to 5000.
+    pub most: u32,
+}
 
 type Checked<T = ()> = Result<T, &'static str>;
 
@@ -777,7 +867,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
         let old = unsafe { (*app).renderer.look };
         // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
         // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
-        // `gly_set_open` and `gly_set_plants`.
+        // `gly_set_open`, `gly_set_plants` and `gly_set_shadows`.
         let kept = Look {
             sky: old.sky,
             weather: old.weather,
@@ -791,6 +881,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
             shafts: old.shafts,
             open: old.open,
             plants: old.plants,
+            shadows: old.shadows,
             ..new
         };
         unsafe { (*app).renderer.look = kept };
@@ -1028,6 +1119,18 @@ pub unsafe extern "C" fn gly_set_plants(app: *mut App, on: bool) -> bool {
     done("gly_set_plants", || {
         let app = some(app)?;
         unsafe { (*app).renderer.look.plants = on };
+        Ok(())
+    })
+}
+
+/// Has shadows answer the light from now on: soft where what throws them is far off, sharp at its foot, thrown by the
+/// still layer and by smoke too, with corners and what a figure stands on darker. Pure black in the layers of figures,
+/// the painted shadow, is then left out. Off at the start. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_shadows(app: *mut App, on: bool) -> bool {
+    done("gly_set_shadows", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.look.shadows = on };
         Ok(())
     })
 }
@@ -1611,6 +1714,202 @@ pub unsafe extern "C" fn gly_hair_draw(
     })
 }
 
+// --- Particles ---
+
+fn emitter_def(e: &Emitter) -> GlyEmitterDef {
+    let (shape, extent) = match e.shape {
+        particles::Shape::Point => (GlyEmitterShape::Point, Vec3::ZERO),
+        particles::Shape::Ball(radius) => (GlyEmitterShape::Round, vec3(radius, 0.0, 0.0)),
+        particles::Shape::Box(half) => (GlyEmitterShape::Room, half),
+        particles::Shape::Line(to) => (GlyEmitterShape::Line, to),
+    };
+    let (meets, bounce) = match e.meets {
+        Meets::Nothing => (GlyMeets::Nothing, 0.0),
+        Meets::Dies => (GlyMeets::Dies, 0.0),
+        Meets::Lies => (GlyMeets::Lies, 0.0),
+        Meets::Bounces(share) => (GlyMeets::Bounces, share),
+    };
+    let (light_radius, light_color) = e.light.unwrap_or((0.0, Vec3::ZERO));
+    GlyEmitterDef {
+        position: out3(e.at),
+        shape: shape as u32,
+        extent: out3(extent),
+        rate: e.rate,
+        life_min: e.life.0,
+        life_max: e.life.1,
+        velocity: out3(e.velocity),
+        spread: e.spread,
+        lift: e.lift,
+        drag: e.drag,
+        turbulence: e.turbulence,
+        spin: e.spin,
+        size_first: e.size[0],
+        size_last: e.size[1],
+        color_first: out3(e.color[0]),
+        color_middle: out3(e.color[1]),
+        color_last: out3(e.color[2]),
+        opacity: e.opacity,
+        chars: std::array::from_fn(|i| e.chars.get(i).map_or(0, |&ch| ch as c_char)),
+        mixed: e.mixed,
+        glows: e.glows,
+        thick: e.thick,
+        meets: meets as u32,
+        bounce,
+        light_radius,
+        light_color: out3(light_color),
+        most: e.most as u32,
+    }
+}
+
+/// Changes `e` to what `d` says, or nothing of it.
+fn set_emitter(e: &mut Emitter, d: &GlyEmitterDef) -> Checked {
+    let some = |v| within(v, 0.0, 1000.0, "spread, drag, turbulence and spin must be 0 to 1000");
+    let size = |v| within(v, 0.0, 100.0, "a particle's size must be 0 to 100");
+    let share = |v| within(v, 0.0, 1.0, "opacity, thick and bounce must be 0 to 1");
+    let life = |v| within(v, 0.01, 600.0, "a life must be 0.01 to 600 seconds");
+    let extent = three(d.extent)?;
+    let shapes = [
+        particles::Shape::Point,
+        particles::Shape::Ball(extent.x.abs()),
+        particles::Shape::Box(extent.abs()),
+        particles::Shape::Line(extent),
+    ];
+    let ends = [Meets::Nothing, Meets::Dies, Meets::Lies, Meets::Bounces(share(d.bounce)?)];
+    let chars = d.chars.iter().take_while(|&&ch| ch != 0).map(|&ch| character(ch as u8 as u32));
+    let chars = chars.collect::<Checked<Vec<u8>>>()?;
+    if chars.is_empty() || !(1..=particles::MOST as u32).contains(&d.most) {
+        return Err("no characters, or most is not 1 to 5000");
+    }
+    let light = lamp(&GlyLamp { at: d.position, radius: d.light_radius, color: d.light_color })?;
+    let mut new = e.clone();
+    new.at = three(d.position)?;
+    new.shape = pick(&shapes, d.shape, "no such emitter shape")?;
+    new.rate = within(d.rate, 0.0, 1e5, "the rate must be 0 to 100000")?;
+    new.life = (life(d.life_min)?, life(d.life_max)?);
+    new.velocity = three(d.velocity)?;
+    new.spread = some(d.spread)?;
+    new.lift = within(d.lift, -1000.0, 1000.0, "the lift must be -1000 to 1000")?;
+    new.drag = some(d.drag)?;
+    new.turbulence = some(d.turbulence)?;
+    new.spin = some(d.spin)?;
+    new.size = [size(d.size_first)?, size(d.size_last)?];
+    new.color = [three(d.color_first)?, three(d.color_middle)?, three(d.color_last)?];
+    new.opacity = share(d.opacity)?;
+    new.chars = chars;
+    new.mixed = d.mixed;
+    new.glows = d.glows;
+    new.thick = share(d.thick)?;
+    new.meets = pick(&ends, d.meets, "no such end for a particle")?;
+    new.light = (light.radius > 0.0).then_some((light.radius, light.color));
+    new.most = d.most as usize;
+    *e = new;
+    Ok(())
+}
+
+/// Writes how an emitter of a `GlyEmitterKind` at `position` works: `size` as the kind reads it, 0.01 to 100. False, and
+/// nothing written, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_preset(
+    kind: u32,
+    position: GlyVec3,
+    size: GlyVec3,
+    out: *mut GlyEmitterDef,
+) -> bool {
+    done("gly_emitter_preset", || {
+        let (at, size) = (three(position)?, three(size)?);
+        within(size.x, 0.01, 100.0, "the size must be 0.01 to 100")?;
+        if size.min_element() < 0.0 || size.max_element() > 100.0 {
+            return Err("the size must be 0.01 to 100");
+        }
+        use GlyEmitterKind::*;
+        let made = match pick(&[Fire, Smoke, Sparks, Dust, Leaves], kind, "no such kind of emitter")? {
+            Fire => Emitter::fire(at, size.x.min(4.0), 0),
+            Smoke => Emitter::smoke(at, size.x, 0),
+            Sparks => Emitter::sparks(at, size.x, 0),
+            Dust => Emitter::dust(at, size, 0),
+            Leaves => Emitter::leaves(at, size, 0),
+        };
+        *unsafe { get_mut(out) }? = emitter_def(&made);
+        Ok(())
+    })
+}
+
+/// An emitter; the same seed and steps give the same particles. The caller's until `gly_emitter_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_new(def: *const GlyEmitterDef, seed: u32) -> *mut Emitter {
+    tried("gly_emitter_new", null_mut(), || {
+        let mut emitter = Emitter::new(Vec3::ZERO, seed);
+        set_emitter(&mut emitter, unsafe { get(def) }?)?;
+        Ok(given(&EMITTERS, emitter))
+    })
+}
+
+/// Frees an emitter. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_free(emitter: *mut Emitter) {
+    unsafe { freed("gly_emitter_free", &EMITTERS, emitter) }
+}
+
+/// Changes an emitter, as to move it or let it go out. What is in the air goes on. False, and nothing changed, on bad
+/// input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_set(emitter: *mut Emitter, def: *const GlyEmitterDef) -> bool {
+    done("gly_emitter_set", || set_emitter(unsafe { live(&EMITTERS, emitter) }?, unsafe { get(def) }?))
+}
+
+/// Has `count` particles more, up to 5000, begin with the next step. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_burst(emitter: *mut Emitter, count: u32) -> bool {
+    done("gly_emitter_burst", || {
+        let emitter = unsafe { live(&EMITTERS, emitter) }?;
+        if count > particles::MOST as u32 {
+            return Err("a burst is 5000 at most");
+        }
+        emitter.burst(count as usize);
+        Ok(())
+    })
+}
+
+/// Lets `dt` seconds pass, in the wind of `gly_set_weather` and among the solids of the static world. With NULL for
+/// `app` the air is still and nothing is in the way. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_step(app: *mut App, emitter: *mut Emitter, dt: f32) -> bool {
+    done("gly_emitter_step", || {
+        let emitter = unsafe { live(&EMITTERS, emitter) }?;
+        let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
+        if app.is_null() {
+            emitter.step(dt, Vec2::ZERO, |_, _| None);
+        } else {
+            let wind = unsafe { (*app).renderer.look.weather.wind };
+            emitter.step(dt, wind, |from, to| unsafe { (*app).renderer.meets(from, to) });
+        }
+        Ok(())
+    })
+}
+
+/// Adds an emitter's particles to a batch, the layer of figures as a rule. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_draw(emitter: *const Emitter, batch: *mut Batch) -> bool {
+    done("gly_emitter_draw", || {
+        let emitter = unsafe { live(&EMITTERS, emitter.cast_mut()) }?;
+        emitter.draw(unsafe { get_mut(batch) }?);
+        Ok(())
+    })
+}
+
+/// Writes the lamp that all of it together is, for `gly_set_lamps`. False, and nothing written, if it gives no light now
+/// or on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_emitter_lamp(emitter: *const Emitter, out: *mut GlyLamp) -> bool {
+    tried("gly_emitter_lamp", false, || {
+        let (emitter, out) = (unsafe { live(&EMITTERS, emitter.cast_mut()) }?, unsafe { get_mut(out) }?);
+        let Some(lamp) = emitter.lamp() else { return Ok(false) };
+        let color = lamp.color.min(Vec3::splat(16.0));
+        *out = GlyLamp { at: out3(lamp.at), radius: lamp.radius, color: out3(color) };
+        Ok(true)
+    })
+}
+
 // --- Sound ---
 
 /// A sound of `n` mono samples, 44100 to the second, copied. The caller's until `gly_sound_free`. NULL on bad input.
@@ -2075,7 +2374,8 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live hair, rigs and poses, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, rigs and poses, a set each, so that no handle passes for another kind.
+static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
 static RIGS: Handles = Mutex::new(BTreeSet::new());
 static POSES: Handles = Mutex::new(BTreeSet::new());
@@ -2372,6 +2672,56 @@ mod tests {
 
     fn corner(x: f32, y: f32) -> GlyVertex {
         GlyVertex { position: GlyVec3 { x, y, z: 0.0 }, normal: UP, color: ONE, material: 3 }
+    }
+
+    #[test]
+    fn bad_emitters_are_refused_and_good_ones_burn() {
+        unsafe {
+            let mut def = std::mem::zeroed::<GlyEmitterDef>();
+            assert!(gly_emitter_new(&def, 1).is_null() && gly_emitter_new(null(), 1).is_null());
+            assert!(!gly_emitter_preset(5, UP, ONE, &mut def) && !gly_emitter_preset(0, UP, NONE, &mut def));
+            assert!(!gly_emitter_preset(0, NAN, ONE, &mut def) && !gly_emitter_preset(0, UP, ONE, null_mut()));
+            // Every kind passes its own check.
+            for kind in (0..5).rev() {
+                assert!(gly_emitter_preset(kind, UP, ONE, &mut def));
+                let e = gly_emitter_new(&def, 1);
+                assert!(!e.is_null());
+                gly_emitter_free(e);
+            }
+            let fire = gly_emitter_new(&def, 1);
+            for bad in [
+                GlyEmitterDef { shape: 4, ..def },
+                GlyEmitterDef { meets: 4, ..def },
+                GlyEmitterDef { rate: f32::NAN, ..def },
+                GlyEmitterDef { life_min: 0.0, ..def },
+                GlyEmitterDef { position: NAN, ..def },
+                GlyEmitterDef { chars: [0; 16], ..def },
+                GlyEmitterDef { chars: [7; 16], ..def },
+                GlyEmitterDef { most: 5001, ..def },
+                GlyEmitterDef { light_radius: 33.0, ..def },
+            ] {
+                assert!(!gly_emitter_set(fire, &bad) && gly_emitter_new(&bad, 1).is_null());
+            }
+            assert!(gly_emitter_set(fire, &GlyEmitterDef { chars: [b'*' as c_char; 16], ..def }));
+            let mut lamp = std::mem::zeroed::<GlyLamp>();
+            assert!(!gly_emitter_lamp(fire, &mut lamp) && gly_emitter_burst(fire, 9) && !gly_emitter_burst(fire, 5001));
+            for _ in 0..30 {
+                assert!(gly_emitter_step(null_mut(), fire, 0.02));
+            }
+            assert!(!gly_emitter_step(null_mut(), fire, -1.0) && !gly_emitter_step(null_mut(), null_mut(), 0.1));
+            assert!(gly_emitter_lamp(fire, &mut lamp) && lamp.color.x > 0.1 && !gly_emitter_lamp(fire, null_mut()));
+            let b = gly_batch_new();
+            assert!(gly_emitter_draw(fire, b) && !(*b).soft.is_empty() && !gly_emitter_draw(fire, null_mut()));
+            // Emitters and batches do not pass for one another.
+            gly_emitter_free(b.cast());
+            gly_batch_free(fire.cast());
+            assert!(!gly_emitter_draw(b.cast(), b) && gly_emitter_draw(fire, b));
+            gly_batch_free(b);
+            gly_emitter_free(fire);
+            gly_emitter_free(fire);
+            gly_emitter_free(null_mut());
+            assert!(!gly_emitter_step(null_mut(), fire, 0.1));
+        }
     }
 
     #[test]
@@ -2689,6 +3039,7 @@ mod tests {
             assert!(!gly_set_lamps(null_mut(), null(), 0) && !gly_set_cursor(null_mut(), null(), 0));
             assert!(!gly_set_deep(null_mut(), true) && !gly_set_shafts(null_mut(), 1.0));
             assert!(!gly_set_open(null_mut(), 0.0, 0.0, 1.0, 1.0, 1.0));
+            assert!(!gly_set_shadows(null_mut(), true));
             assert!(!gly_set_plants(null_mut(), true) && !gly_set_walkers(null_mut(), null(), 0));
             assert!(!gly_ripple(null_mut(), one, 1.0));
         }

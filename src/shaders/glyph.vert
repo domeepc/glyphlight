@@ -7,6 +7,8 @@ out vec2 v_uv;
 out vec3 v_color;
 #ifdef FLOATING
 out float v_glow;
+#else
+out float v_shown; // how much of what is behind it hides
 #endif
 uniform sampler2D tex0; // glyph atlas
 
@@ -46,6 +48,9 @@ void main() {
     float ch = mod(style.x, SPRIG);
     v_uv = (vec2(mod(ch, 16.0), floor(ch / 16.0) - 2.0) + cell) / vec2(textureSize(tex0, 0)) * GLYPH_PX;
     vec2 shape = vec2(corner.x * GLYPH_PX.x / GLYPH_PX.y, corner.y) * style.y;
+#ifndef FLOATING
+    v_shown = 1.0;
+#endif
 #if defined(FLOATING)
     // A character lying on water, packed as `mesh::Batch::water_tile` says.
     float t = u_mood.x;
@@ -136,6 +141,12 @@ void main() {
     float s = sin(style.z), c = cos(style.z);
     gl_Position = vec4((pos.xy + mat2(c, s, -s, c) * shape) / u_view.zw * 2.0 - 1.0, pos.z, 1.0);
 #else
+    // Smoke or fire, packed as `mesh::Batch::puff` says, that turns about its middle.
+    bool puff = u_grid.w > 4.5;
+    if (puff) {
+        v_shown = mod(floor(style.x / SPRIG), PARTS + 1.0) / PARTS;
+        shape.y -= style.y * 0.5;
+    }
     float t = u_mood.x;
     float wind = sin(t * 1.4 + pos.x * 0.6 + pos.y * 0.4) * 0.6
                + sin(t * 3.1 + pos.x * 1.9 - pos.y) * 0.25
@@ -192,6 +203,7 @@ void main() {
                * smoothstep(-0.2, 0.3, u_snow.x * 1.3 - hash(pos.xy * 53.0));
     // A gust turns up the pale side of what it bends.
     vec3 own = mix(plant ? color * (1.0 + 0.45 * push) : color, vec3(0.62, 0.68, 0.78), clamp(snow, 0.0, 1.0));
+    loose = true;
     v_color = style.w < 0.0 ? color : lit(pos, vec3(0, 0, 1), own) * 1.5;
 
     // Cut a window through branches that hang between the camera and the player.
@@ -205,7 +217,7 @@ void main() {
     // `Look::open` takes the world's own glyphs too.
     if (u_air.x > 0.0 && u_grid.w < 0.5) size *= smoothstep(-0.05, 0.05, hash(pos.xy * 57.0 + pos.z) - opened(pos));
     // Drops jump only from water.
-    if (u_grid.w > 3.5) size *= float((pos.z < 0.6 && damp(pos.xy) > 0.98) || splashes(pos.xy));
+    if (u_grid.w > 3.5 && !puff) size *= float((pos.z < 0.6 && damp(pos.xy) > 0.98) || splashes(pos.xy));
     if (size <= 0.0) {
         gl_Position = vec4(2, 2, 2, 1);
         return;

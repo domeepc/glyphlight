@@ -4,6 +4,8 @@ out vec4 frag;
 uniform sampler2D tex0; // glyph atlas
 #ifdef FLOATING
 in float v_glow;
+#else
+in float v_shown;
 #endif
 
 void main() {
@@ -12,6 +14,10 @@ void main() {
     // Light laid on the water; the frame's alpha takes only its glow.
     frag = vec4(v_color * ink, v_glow * ink);
 #else
+    if (u_grid.w > 4.5) {
+        frag = vec4(v_color, 1.0) * ink * v_shown;
+        return;
+    }
     if (ink < 0.25) discard;
     // Rain and snow are seen through.
     // Of what is mirrored, first only the depth.

@@ -1,6 +1,7 @@
 //! Deterministic randomness: the same seed always gives the same world.
 use glam::Vec2;
 
+#[derive(Clone)]
 pub struct Rng(u32);
 
 impl Rng {

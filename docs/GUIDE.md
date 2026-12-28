@@ -82,7 +82,7 @@ Units: z is up, 1 is about a metre, angles are in radians and colours go from 0 
 
 ## What to draw where
 
-A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `water_tile`, `plant`.
+A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `puff`, `water_tile`, `plant`.
 
 | Put in | For |
 |---|---|
@@ -96,7 +96,8 @@ A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `water_tile`,
 | `layers.ui` | Text and marks on the screen, in window pixels with y up |
 
 `Material` sets which characters a surface is made of and how it takes light. `Glow` ignores the light and blooms. Pure
-black is the contact shadow: put a flat black blob under a thing to ground it.
+black is the contact shadow: put a flat black blob under a thing to ground it. With `look.shadows` such blobs are
+left out, as the traced shade takes their place.
 
 ## A world too large to load at once
 
@@ -198,6 +199,7 @@ traced at once.
 | `shafts` | 0.0 | The great light seen in dust, and lamps glowing in the air; 1 is usual, at most 4 |
 | `open` | none | A hole looked through into a hall, see below |
 | `plants` | off | Plants answer the wind's direction and are trodden down, see below |
+| `shadows` | off | Shadows answer the light, softer the farther they fall, and corners are darker, see below |
 
 Characters need not be one size. Raise `world_grain` for calm, broad surfaces, and set `Batch::fine`
 (`gly_batch_set_fine`) while adding a small or telling thing of the static world, to have it written with the small,
@@ -258,6 +260,19 @@ fn each_frame(app: &mut App, others: &[Vec3], landed: Option<Vec3>) {
 For a plant of your own, `Batch::sprig` is a `glyph` that also knows how high it is over its root, so that a stalk of
 several characters bends as one, and whether it is a leaf. A `sway` near 0.24 suits grass, 0.13 reeds, 0.03 a tree.
 What stands is still: trunks, boughs and all shadows, for their light is traced once.
+
+### Shadows
+
+With `look.shadows` every shadow comes from a light and answers it. It is sharp at the foot of what throws it and softer
+the farther it falls, from the great light, the lantern and the lamps alike; the maps are finer; and what lies in
+`layers.still` and thick smoke throw shadows too. Corners, eaves, the ground under a table and round a figure's feet
+are darker in the light from all round, which a lamp shining straight in still brightens. All of it is traced; there
+is nothing to place by hand, and the painted black blobs are left out.
+
+It costs time on the thread that traces, about 1.3 ms a frame with one figure and 4 ms with twenty near four lamps, and
+some on the graphics card. The first frame after it is turned on takes longer. Its limits: darker corners reach 12 units
+round the camera and 6 up; the ground is taken to be at height 0; bushes and grass darken the ground under them
+but throw no shadow; loose glyphs lie in shadow, but with hard edges.
 
 ### Steps in water
 
@@ -358,6 +373,39 @@ hair.draw(&mut app.layers.actors, dark_red, red, Material::Cloth);
 
 Both are thin solids: a tuft is 12 triangles, a strand of straight hair 42. Hair throws shadows, fur leaves that to
 what it grows on. `cargo run --example fur` shows them.
+
+## Particles
+
+An `Emitter` is fire, smoke, sparks, dust, leaves or whatever else is many, small and soon gone. You keep it, step it and
+draw it, as you do `Physics` and `Hair`; the same seed and steps always give the same particles.
+
+```rust,ignore
+let mut fire = Emitter::fire(hearth, 0.35, 1);               // kept, one for each fire
+let mut smoke = Emitter::smoke(hearth + Vec3::Z * 0.9, 0.3, 2);
+let mut sparks = Emitter::sparks(hearth, 0.35, 3);
+let wind = app.renderer.look.weather.wind;                   // each frame
+for e in [&mut fire, &mut smoke, &mut sparks] {
+    e.step(app.dt, wind, |a, b| app.renderer.meets(a, b));   // or `|_, _| None`, or a ray of your own physics
+    e.draw(&mut app.layers.actors);
+}
+app.renderer.lamps = fire.lamp().into_iter().collect();
+```
+
+`dust` and `leaves` take half the size of a room or a crown. Every field may be changed at any time: `at` to move it,
+`rate` to 0 to let it go out, `burst(n)` for a puff at a footfall or a stroke on an anvil. `Emitter::new` has the plain
+start for one of your own: `shape`, `rate`, `life`, `velocity`, `spread`, `lift`, `drag`, `turbulence`, `spin`, and
+`size`, `color` and `chars` over its life.
+
+- What `glows` shines and has a halo. The rest is lit where it hangs and lies in shadow there, so dust is seen in a
+  shaft of light. With `look.shadows`, `thick` smoke throws a soft shadow.
+- `lamp` is one light for the whole emitter, that flickers with it and stays put while it does. Six lamps are obeyed at
+  a time: give `light` to the fire, not to its sparks.
+- `meets` says what becomes of one that meets something: `Dies`, `Lies` or `Bounces`. `Renderer::meets` knows the static
+  world, the ground at height 0 and water, not figures or bodies.
+- An emitter holds `most` particles, at most 5000. Step it for a few seconds before it is first seen, or the smoke has
+  yet to rise.
+
+`Batch::puff` draws one such soft character for you to move yourself.
 
 ## Fonts
 

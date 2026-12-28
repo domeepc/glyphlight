@@ -14,6 +14,7 @@ mod lamps;
 pub mod mesh;
 #[cfg(target_os = "macos")]
 mod metal;
+pub mod particles;
 pub mod physics;
 pub mod plants;
 pub mod probes;
@@ -21,6 +22,7 @@ pub mod rand;
 pub mod renderer;
 pub mod rig;
 mod ripples;
+mod shade;
 pub mod text;
 pub mod trace;
 mod tracer;

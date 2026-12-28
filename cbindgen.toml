@@ -15,7 +15,10 @@ after_includes = """
 header = "/* The C interface of glyphlight. Generated from src/ffi.rs: do not edit. See docs/C_API.md. */"
 
 [export]
-include = ["Material", "Plant", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape"]
+include = [
+    "Material", "Plant", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape", "GlyEmitterKind",
+    "GlyEmitterShape", "GlyMeets",
+]
 # No constants: the Rust crate's own, and miniquad's, are no part of this.
 item_types = ["enums", "structs", "unions", "typedefs", "opaque", "functions"]
 
@@ -32,6 +35,7 @@ exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
 "Plant" = "GlyPlant"
 "Face" = "GlyFace"
 "Hair" = "GlyHair"
+"Emitter" = "GlyEmitter"
 "KeyCode" = "GlyKey"
 
 [enum]

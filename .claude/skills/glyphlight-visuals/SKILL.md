@@ -3,11 +3,11 @@ name: glyphlight-visuals
 description: >
   Sets the look of a Glyphlight game: Look switches, materials, the lantern and lamps, sun and moon,
   halls with deep bounced light, god rays with shafts and Material::Glass, rain, snow, fog, water and
-  reflections, steps in water, plants in the wind, legibility and flicker. Use for "god rays", "stained
-  glass window", "make it day", "too dark", "hard to read", "the characters shimmer", "why is nothing
-  mirrored", or frame cost of an effect.
-  Not for game code (glyphlight-game), physics (glyphlight-physics) or editing shaders
-  (glyphlight-engine).
+  reflections, steps in water, plants in the wind, soft shadows and dark corners, legibility and flicker.
+  Use for "god rays", "stained glass window", "make it day", "too dark", "hard to read", "the characters shimmer", "why is nothing
+  mirrored", "shadows look hard or painted", or frame cost of an effect.
+  Not for fire, smoke and sparks (glyphlight-particles), game code (glyphlight-game), physics
+  (glyphlight-physics) or editing shaders (glyphlight-engine).
 ---
 
 # The look of a Glyphlight game
@@ -90,6 +90,12 @@ UI, close-ups or other loose glyphs.
 With `look.plants`, wind 0.3 is air and 1 hard; turn it slowly. Mix heights: grass, reeds and trees answer one gust at
 different times. `ripple` by weight and speed: 0.25 wading, 0.5 a walk, 1 a landing. Rings need light to be seen.
 
+### Shadows that ground things
+
+`look.shadows` makes shadows softer with distance, lets `layers.still` and smoke throw them and darkens corners and the ground
+at a figure's feet; painted black blobs are left out. A low lamp to one side tells the shape of a room, one overhead
+hides it. It adds 1 to 4 ms to the tracer: check a small machine.
+
 ## What glass and shafts do, and cost
 
 `Material::Glass` colours the great light, the lantern and the lamps, on floors, figures and bounce; with
@@ -119,17 +125,18 @@ passes lamp light dimly and shows shadows of whoever stands behind.
   since only it and bright water bloom.
 - **Grass ignores wind or figures** → `look.plants` is off, or `renderer.walkers` is not set.
 - **A step makes no ring** → `wet` is below about 0.6, or the foot is too high over the water.
+- **A bush throws no shadow, or far corners stay light** → limits of `look.shadows` (guide, "Shadows").
 - **A hole where black was meant** → pure black is the contact shadow → use a near-black such as 0.01.
 
 ## Related skills
 
-- `glyphlight-game`, `glyphlight-engine`.
+- `glyphlight-game`, `glyphlight-particles`, `glyphlight-engine`.
 - Optional, if installed: `game-visuals`, `shader-programming`, `performance-optimization`.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.2.0.
+Last verified 2026-12-28, glyphlight 0.3.0.
 
 - From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_lamps`,
-  `gly_set_plants`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
+  `gly_set_plants`, `gly_set_shadows`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
   `docs/C_API.md`, "Functions".

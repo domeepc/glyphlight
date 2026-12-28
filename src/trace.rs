@@ -4,9 +4,10 @@
 //! and patched where the figures stand. A world too large for one map (`Renderer::add`) has a window of it round the
 //! camera instead, traced a tile at a time.
 use super::lamps::Lamps;
-use super::mesh::{Batch, Material};
+use super::mesh::{Batch, Material, WATER_LEVEL};
 use super::probes::{self, Probes};
 use super::renderer::Lamp;
+use super::shade::{Puff, Shade};
 use glam::{IVec2, UVec2, Vec2, Vec3, Vec3A, ivec2, uvec2, vec2, vec3};
 use std::f32::consts::TAU;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -59,6 +60,8 @@ const MOVED: f32 = 0.006;
 const LEAPT: f32 = 0.09;
 /// What a frame may spend on that.
 const SLICE: Duration = Duration::from_micros(1500);
+/// And on looking round in the air for `Look::shadows`.
+pub(super) const STAGE: Duration = Duration::from_micros(1000);
 /// Texel rows handed to a thread at a time.
 const STRIP: usize = 4;
 /// Tiles along a side of the window of a streamed world's map. 128 units: the widest view at a zoom of 0.4, turned
@@ -154,11 +157,11 @@ fn triangles(b: &Batch, of: impl Fn(f32) -> bool) -> Vec<Tri> {
         .collect()
 }
 
-/// Needles and leaves: one small triangle for each glyph that moves in the wind above the ground.
-fn leaves(b: &Batch) -> Vec<Tri> {
+/// Needles and leaves: one small triangle for each glyph that moves in the wind at these heights.
+fn leaves(b: &Batch, high: std::ops::Range<f32>) -> Vec<Tri> {
     b.glyphs
         .iter()
-        .filter(|g| g.sway > 0.0 && g.pos.z > 0.9)
+        .filter(|g| g.sway > 0.0 && g.pos.z > high.start && g.pos.z <= high.end)
         .map(|g| {
             let turn = g.pos.x * 91.0 + g.pos.y * 57.0;
             let ab = vec3(turn.cos(), turn.sin(), 0.3) * g.size * 0.45;
@@ -171,6 +174,10 @@ fn leaves(b: &Batch) -> Vec<Tri> {
 impl Tri {
     pub(super) fn color(&self) -> Vec3 {
         self.color
+    }
+
+    pub(super) fn corners(&self) -> [Vec3; 3] {
+        [self.a, self.a + self.ab, self.a + self.ac]
     }
 
     pub(super) fn normal(&self) -> Vec3 {
@@ -215,11 +222,16 @@ impl Bvh {
         self.tris.is_empty()
     }
 
+    pub(super) fn tris(&self) -> &[Tri] {
+        &self.tris
+    }
+
     /// Pulls `far` in to the first triangle met between `near` and `far`, and gives that triangle.
     pub(super) fn hit(&self, from: Vec3, dir: Vec3, near: f32, far: &mut f32) -> Option<&Tri> {
         let inv = Vec3A::from(dir).recip();
         let origin = Vec3A::from(from);
-        let back = Vec3A::from(dir).cmplt(Vec3A::ZERO);
+        // By `inv`, as -0.0 is not below zero: a light due east or overhead has such a part.
+        let back = inv.cmplt(Vec3A::ZERO);
         // Where the ray enters a box, or infinity if it misses it.
         let enter = |n: &Bounds, far: f32| {
             let t0 = ((Vec3A::select(back, n.hi, n.lo) - origin) * inv).max_element().max(near);
@@ -322,7 +334,7 @@ pub(super) fn bands<T: Send>(out: &mut [T], run: usize, work: impl Fn(usize, &mu
 }
 
 /// 0..1 as 16 bits, high byte first: 8 would move shadow edges in visible steps.
-fn sixteen(x: f32) -> [u8; 2] {
+pub(super) fn sixteen(x: f32) -> [u8; 2] {
     ((x.clamp(0.0, 1.0) * 65535.0) as u16).to_be_bytes()
 }
 
@@ -338,11 +350,11 @@ fn dyed(bytes: [u8; 2]) -> Vec3 {
     vec3((n >> 11) as f32 / 31.0, (n >> 5 & 63) as f32 / 63.0, (n & 31) as f32 / 31.0)
 }
 
-/// The direction a texel of the lantern's map looks in. Rows crowd toward level, where the shadows are.
-fn lantern_ray(x: usize, y: usize) -> Vec3 {
-    let s = (y as f32 + 0.5) / LANTERN_SIZE.y as f32 * 2.0 - 1.0;
+/// The direction a texel of a lantern's map of this size looks in. Rows crowd toward level, where the shadows are.
+pub(super) fn lantern_ray_of(x: usize, y: usize, size: UVec2) -> Vec3 {
+    let s = (y as f32 + 0.5) / size.y as f32 * 2.0 - 1.0;
     let z = s * s.abs();
-    let (sin, cos) = ((x as f32 + 0.5) / LANTERN_SIZE.x as f32 * TAU).sin_cos();
+    let (sin, cos) = ((x as f32 + 0.5) / size.x as f32 * TAU).sin_cos();
     let level = (1.0 - z * z).sqrt();
     vec3(cos * level, sin * level, z)
 }
@@ -351,6 +363,8 @@ fn lantern_ray(x: usize, y: usize) -> Vec3 {
 pub(super) struct Part {
     solids: Bvh,
     crowns: Bvh,
+    /// Leaves too low to throw a shadow in the great light, which still shut in what is under them.
+    bushes: Bvh,
     paper: Bvh,
     glass: Bvh,
     /// The box round its share of the water.
@@ -377,8 +391,9 @@ impl Part {
             .chain(loose)
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
         let (paper, glass) = (made_of(b, Material::Paper), made_of(b, Material::Glass));
-        let [solids, crowns, paper, glass] = [solids(b), leaves(b), paper, glass].map(Bvh::sorted);
-        Self { solids, crowns, paper, glass, water, shore, lo, hi }
+        let (crowns, bushes) = (leaves(b, 0.9..f32::INFINITY), leaves(b, 0.3..0.9));
+        let [solids, crowns, bushes, paper, glass] = [solids(b), crowns, bushes, paper, glass].map(Bvh::sorted);
+        Self { solids, crowns, bushes, paper, glass, water, shore, lo, hi }
     }
 
     /// Its shore near enough to `p` to be all that tells how damp the ground there is.
@@ -430,6 +445,8 @@ pub struct Light {
     /// The coarse block round the fine one, see `Look::deep`.
     pub(super) deep: Probes,
     pub(super) lamps: Lamps,
+    /// See `Look::shadows`.
+    pub(super) shade: Shade,
     /// What the heights of `moon` run over from `MOON_LOW`.
     pub(super) span: f32,
     /// RG: how far the first blocker is, BA: the first paper. The panes' rows, RG: how far the first pane is, BA: its
@@ -569,6 +586,7 @@ impl Light {
             self.probes.stale(lo.truncate(), hi.truncate());
             self.deep.stale(lo.truncate(), hi.truncate());
             self.lamps.stale(lo, hi);
+            self.shade.stale(lo.truncate(), hi.truncate());
             self.soil(lo, hi);
         }
     }
@@ -873,9 +891,10 @@ impl Light {
             self.parts.iter().flatten().map(|p| &p.paper).filter(near).map(|t| (t, 0.05)).collect();
         let glass: Vec<(&Bvh, f32)> =
             self.parts.iter().flatten().map(|p| &p.glass).filter(near).map(|t| (t, 0.05)).collect();
-        self.lantern.resize(MAP * (1 + self.glazed as usize), 255);
+        let size = MAP * if self.lamps.fine { FINER * FINER } else { 1 };
+        self.lantern.resize(size * (1 + self.glazed as usize), 255);
         self.lantern.fill(255);
-        let (map, panes) = self.lantern.split_at_mut(MAP);
+        let (map, panes) = self.lantern.split_at_mut(size);
         cast(map, from, radius, LANTERN_FAR, &solid, 0);
         cast(map, from, radius, LANTERN_FAR, &paper, 2);
         cast(panes, from, radius, LANTERN_FAR, &glass, PANES);
@@ -887,6 +906,53 @@ impl Light {
         let paper: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.paper).collect();
         let glass: Option<Vec<&Bvh>> = self.glazed.then_some(self.parts.iter().flatten().map(|p| &p.glass).collect());
         self.lamps.update(lamps, (&solid, &paper, glass.as_deref()), figures, centre, time);
+    }
+
+    /// All that `Look::shadows` needs besides: `figures` and `smoke` round `centre`, whose height is that of what is
+    /// looked at, before the great light, the `lantern` and the lamps as last traced.
+    pub(super) fn trace_shade(
+        &mut self,
+        figures: &Bvh,
+        smoke: &[Puff],
+        centre: Vec3,
+        lantern: (Vec3, f32),
+        at_once: bool,
+    ) {
+        let mut shade = std::mem::take(&mut self.shade);
+        let bushes = self.parts.iter().flatten().map(|p| &p.bushes);
+        let trees: Vec<&Bvh> = self.all_trees().into_iter().chain(bushes).filter(|t| !t.is_empty()).collect();
+        shade.look_round(&trees, centre, at_once);
+        shade.fill_air(figures, centre.truncate());
+        shade.fill_cast(figures, smoke, centre.truncate(), self.toward, self.span.max(MOON_SPAN));
+        let lit = (lantern.1 > 0.0).then_some((0, lantern.0, LANTERN_FAR));
+        let lights: Vec<_> = lit.into_iter().chain(self.lamps.stand()).collect();
+        shade.fill_veils(smoke, &lights, 1 + super::lamps::MOST);
+        self.shade = shade;
+    }
+
+    /// The first thing met on the straight way between two points: where, the way its face looks, and whether it is
+    /// water. The ground is the plane at height 0.
+    pub(super) fn meets(&self, from: Vec3, to: Vec3) -> Option<(Vec3, Vec3, bool)> {
+        let (lo, hi) = (from.min(to), from.max(to));
+        let dir = to - from;
+        let mut far = 1.0;
+        let mut met = None;
+        for t in self.parts.iter().flatten().flat_map(|p| [&p.solids, &p.paper, &p.glass]) {
+            if !t.is_empty() && t.lo().cmple(hi).all() && t.hi().cmpge(lo).all() {
+                met = t.hit(from, dir, 0.0, &mut far).or(met);
+            }
+        }
+        if let Some(t) = met {
+            let n = t.normal();
+            return Some((from + dir * far, if n.dot(dir) > 0.0 { -n } else { n }, false));
+        }
+        if from.z < WATER_LEVEL || to.z > 0.0 || dir.z >= 0.0 {
+            return None;
+        }
+        let ground = to.truncate();
+        let water = self.damp(ground) > 0.9;
+        let level = if water { WATER_LEVEL } else { 0.0 };
+        (to.z <= level && from.z >= level).then(|| (from + dir * ((from.z - level) / -dir.z), Vec3::Z, water))
     }
 
     /// Takes the span that holds the tallest thing loaded, true when `moon` is rewritten for it.
@@ -1058,7 +1124,8 @@ pub(super) fn lantern_seen(map: &[u8], dir: Vec3, d: f32) -> f32 {
 /// `map_seen`, in the colour of the pane the light has come through on its way.
 pub(super) fn map_light(map: &[u8], dir: Vec3, d: f32, scale: f32) -> Vec3 {
     let seen = map_seen(map, dir, d, scale);
-    let at = MAP + map_texel(dir);
+    let finer = finer(map);
+    let at = MAP * finer * finer + map_texel(dir, finer);
     let Some(texel) = map.get(at..at + 4) else { return Vec3::splat(seen) };
     let pane = u16::from_be_bytes([texel[0], texel[1]]);
     let through = pane < u16::MAX && d > pane as f32 / 65535.0 * scale + 0.05;
@@ -1068,16 +1135,25 @@ pub(super) fn map_light(map: &[u8], dir: Vec3, d: f32, scale: f32) -> Vec3 {
 /// How much light paper lets through, as `PAPER_LETS` in the shaders.
 pub const PAPER_LETS: f32 = 0.4;
 
+/// How much finer than usual, along each side, the lantern's and the lamps' maps are with `Look::shadows`.
+pub(super) const FINER: usize = 2;
+
+/// Whether a map, with its panes or without, is one of those: 1 or `FINER`.
+fn finer(map: &[u8]) -> usize {
+    if map.len() >= MAP * FINER * FINER { FINER } else { 1 }
+}
+
 /// The byte at which the texel for a direction starts in a lantern's map.
-fn map_texel(dir: Vec3) -> usize {
-    let column = (dir.y.atan2(dir.x) / TAU).rem_euclid(1.0) * LANTERN_SIZE.x as f32;
-    let row = (0.5 + 0.5 * dir.z.signum() * dir.z.abs().sqrt()) * LANTERN_SIZE.y as f32;
-    ((row as u32).min(LANTERN_SIZE.y - 1) * LANTERN_SIZE.x + (column as u32).min(LANTERN_SIZE.x - 1)) as usize * 4
+fn map_texel(dir: Vec3, finer: usize) -> usize {
+    let size = LANTERN_SIZE * finer as u32;
+    let column = (dir.y.atan2(dir.x) / TAU).rem_euclid(1.0) * size.x as f32;
+    let row = (0.5 + 0.5 * dir.z.signum() * dir.z.abs().sqrt()) * size.y as f32;
+    ((row as u32).min(size.y - 1) * size.x + (column as u32).min(size.x - 1)) as usize * 4
 }
 
 /// `lantern_seen` for a map whose distance 1.0 is `scale`.
 pub(super) fn map_seen(map: &[u8], dir: Vec3, d: f32, scale: f32) -> f32 {
-    let at = map_texel(dir);
+    let at = map_texel(dir, finer(map));
     let read = |c: usize| u16::from_be_bytes([map[at + c], map[at + c + 1]]);
     let blocker = read(0) as f32 / 65535.0 * scale;
     let paper = read(2);
@@ -1094,11 +1170,12 @@ pub(super) fn cast(map: &mut [u8], from: Vec3, radius: f32, scale: f32, trees: &
     if trees.is_empty() {
         return;
     }
-    let width = LANTERN_SIZE.x as usize;
+    let size = LANTERN_SIZE * finer(map) as u32;
+    let width = size.x as usize;
     let (panes, channel) = (channel == PANES, channel % PANES);
     bands(map, width * 4 * 4, |band, texels| {
         for (i, texel) in texels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let dir = lantern_ray(i % width, band * 4 + i / width);
+            let dir = lantern_ray_of(i % width, band * 4 + i / width, size);
             let held = u16::from_be_bytes([texel[channel], texel[channel + 1]]);
             // Nothing lies under the ground.
             let mut far = if dir.z < 0.0 { radius.min((from.z + 0.3) / -dir.z) } else { radius };
@@ -1171,7 +1248,7 @@ fn shade(
 }
 
 /// The height the light from `toward` first meets something on its way down past `top` to the ground at `g`.
-fn height(trees: &[&Bvh], g: Vec2, top: f32, toward: Vec3) -> f32 {
+pub(super) fn height(trees: &[&Bvh], g: Vec2, top: f32, toward: Vec3) -> f32 {
     met_at(trees, g, top, toward).0
 }
 
@@ -1381,6 +1458,14 @@ mod tests {
         // Slanting in from the side, it is stopped by the wall rather than passing under the roof.
         let (far, _) = light.lands(vec3(0.0, 3.0, 8.0), vec3(0.4, 0.0, -1.0));
         assert!(far < 8.0, "{far}");
+        // And what flies any way: onto the roof, the ground, the water, past all of it, and under the ground.
+        let meets = |a: Vec3, b: Vec3| light.meets(a, b).map(|(at, n, water)| (at.z, n, water));
+        assert_eq!(meets(vec3(3.0, 3.0, 5.0), vec3(3.0, 3.0, 1.0)), Some((3.0, Vec3::Z, false)));
+        assert_eq!(meets(vec3(1.0, 6.0, 1.0), vec3(1.0, 6.0, -1.0)), Some((0.0, Vec3::Z, false)));
+        let (z, _, water) = meets(vec3(7.0, 3.0, 1.0), vec3(7.0, 3.0, -1.0)).unwrap();
+        assert!((z - WATER_LEVEL).abs() < 1e-5 && water);
+        assert_eq!(meets(vec3(1.0, 6.0, 1.0), vec3(1.0, 6.0, 0.5)), None);
+        assert_eq!(meets(vec3(1.0, 6.0, -3.0), vec3(1.0, 6.0, -4.0)), None);
     }
 
     /// A yard of ground with a pond and a post in it, its corner at `at`.

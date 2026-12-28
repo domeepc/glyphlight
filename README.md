@@ -7,6 +7,8 @@ from C, C++ and any language that can call C.
 
 - **Ray traced light**, on the processor, so it needs no special graphics card: a lantern with shadows, moonlight, and
   light that bounces off what it falls on.
+- **Shadows** that soften with distance, from sun, moon and every lamp, and darker corners, all of it traced.
+- **Particles**: fire that lights what is round it, smoke that throws shadows, sparks, dust, leaves.
 - **Bloom** round everything that gives off light.
 - **Volumetric fog**: ground mist that the lantern shines into, with shadows in it.
 - **Coloured glass**: light comes through it in its colour, with shafts behind it.
@@ -31,7 +33,7 @@ and libclang.
 From Rust, in `Cargo.toml`:
 
 ```toml
-glyphlight = "0.2"
+glyphlight = "0.3"
 ```
 
 Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are

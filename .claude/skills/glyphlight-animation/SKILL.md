@@ -127,5 +127,5 @@ Fur grows on a rig's part or on what it draws (`Batch::fur`); `hair::Hair` is st
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.2.0. No state machine, root motion, retargeting, animation events,
+Last verified 2026-12-28, glyphlight 0.3.0. No state machine, root motion, retargeting, animation events,
 morph targets or textures.

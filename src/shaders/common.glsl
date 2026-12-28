@@ -23,9 +23,10 @@ uniform vec4 u_lamps[2 * LAMPS]; // per slot: where and radius; colour and the d
 uniform vec4 u_rings[RINGS]; // steps in water: where xy, seconds since z, strength w, below 0 if not in open water
 uniform vec4 u_plants; // the wind as plants follow it xy, `Look::plants` z, how many treads w
 uniform vec4 u_treads[TREADS]; // where plants are trodden xyz, how far down w
+uniform vec4 u_shade;  // `Look::shadows` x, height of the lowest layer of air y
 
 // Traced by `engine/trace.rs`.
-uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; the lantern, then the lamps, then each one's panes
+uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; the lantern, then the lamps, then each one's panes; under them what `shade.rs` makes
 uniform sampler2D u_moon;    // RG: how low the great light reaches, B: the water here mirrors a tree; under it, the panes
 uniform sampler2D u_probes;  // RGB: root of the bounced light, A: open sky; layers side by side
 uniform sampler2D u_fog;     // root of the lantern's light on the mist, kept at four heights
@@ -100,9 +101,15 @@ float sixteen(vec2 rg) {
     return (rg.r * 65280.0 + rg.g * 255.0) / 65535.0;
 }
 
+// Texels of a map of the lantern's kind.
+vec2 map_size() {
+    return LANTERN_SIZE * (u_shade.x > 0.5 ? FINER : 1.0);
+}
+
 // A texel of a map: `map` is 0 for the lantern's, then a lamp's slot and one, then in the same order their panes'.
 vec4 map_at(vec2 at, int map) {
-    ivec2 p = ivec2(mod(at.x, LANTERN_SIZE.x), clamp(at.y, 0.0, LANTERN_SIZE.y - 1.0) + float(map) * LANTERN_SIZE.y);
+    vec2 size = map_size();
+    ivec2 p = ivec2(mod(at.x, size.x), clamp(at.y, 0.0, size.y - 1.0) + float(map) * size.y);
     return texelFetch(u_lantern, p, 0);
 }
 
@@ -121,7 +128,7 @@ float past(vec2 at, float d, int map, float far) {
 
 // Where in a map the direction `dir` lies.
 vec2 toward_at(vec3 dir) {
-    return vec2(atan(dir.y, dir.x) / 6.2831853, 0.5 + 0.5 * sign(dir.z) * sqrt(abs(dir.z))) * LANTERN_SIZE - 0.5;
+    return vec2(atan(dir.y, dir.x) / 6.2831853, 0.5 + 0.5 * sign(dir.z) * sqrt(abs(dir.z))) * map_size() - 0.5;
 }
 
 // 0..1: how much of a light reaches `d` away in the direction `dir`, by its map.
@@ -165,6 +172,11 @@ float lamp_seen(vec3 dir, float d) {
     return map_seen(dir, d, 0, LANTERN_FAR);
 }
 
+float lamp_soft(vec3 dir, float d, vec3 n, int map, float far);
+
+// Set by `glyph.vert`: a loose character is lit as one point, for which the soft edges are not worth what they cost.
+bool loose = false;
+
 // What the lamps give a surface at `p` that faces `n`.
 vec3 lamps(vec3 p, vec3 n) {
     vec3 sum = vec3(0.0);
@@ -175,7 +187,8 @@ vec3 lamps(vec3 p, vec3 n) {
         if (d >= at.w) continue;
         vec3 toward = to / max(d, 0.001);
         float square = max(dot(n, toward), 0.0);
-        float seen = map_seen(-toward, d - 0.2 * (1.0 - square), i + 1, colour.w);
+        float seen = u_shade.x > 0.5 && !loose ? lamp_soft(-toward, d, n, i + 1, colour.w)
+                                     : map_seen(-toward, d - 0.2 * (1.0 - square), i + 1, colour.w);
         sum += colour.rgb * pow(1.0 - d / at.w, 1.7) * seen * (0.34 + 0.66 * square) * stained(-toward, d, i + 1, colour.w);
     }
     return sum;
@@ -212,14 +225,35 @@ float under_moon(ivec2 at, float z) {
     return smoothstep(-0.3, -0.06, z - low);
 }
 
-// 0..1: how much of the moon `p` sees. The map lies on the ground, slanted along the light.
-float moon_seen(vec3 p) {
+// 0..1: how much of the moon `p` sees past the world. The map lies on the ground, slanted along the light.
+float world_seen(vec3 p) {
     vec2 at = (p.xy - u_toward.xy / u_toward.z * p.z) / MOON_TEXEL - 0.5;
     ivec2 i = ivec2(floor(at)) - ivec2(u_window.xy);
     if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i + 1, moon_size()))) return 1.0;
     vec2 f = at - floor(at);
     return mix(mix(under_moon(i, p.z), under_moon(i + ivec2(1, 0), p.z), f.x),
                mix(under_moon(i + ivec2(0, 1), p.z), under_moon(i + ivec2(1, 1), p.z), f.x), f.y);
+}
+
+// A texel of the figures' own map of the great light, which starts where all maps of the lantern's kind end.
+const int CAST_TOP = int(LANTERN_SIZE.y * FINER) * 2 * (LAMPS + 1), VEIL_TOP = CAST_TOP + CAST_SIDE, AIR_TOP = VEIL_TOP + VEIL.y;
+vec4 cast_at(ivec2 at) {
+    if (any(greaterThan(abs(vec2(at) - u_fx.zw / CAST_TEXEL), vec2(CAST_SIDE / 2 - 2)))) return vec4(0.0);
+    return texelFetch(u_lantern, ivec2(mod(vec2(at), float(CAST_SIDE))) + ivec2(0, CAST_TOP), 0);
+}
+
+// What smoke, by one texel of that map, leaves of the great light at the height `z`.
+float past_smoke(vec4 texel, float z) {
+    float high = texel.a * u_tall.x + MOON_LOW;
+    return 1.0 - texel.b * smoothstep(0.3, -0.3, z - high);
+}
+
+// The same past figures and smoke too, for what needs no soft edge.
+float moon_seen(vec3 p) {
+    float seen = world_seen(p);
+    if (u_shade.x < 0.5 || seen <= 0.0) return seen;
+    vec4 t = cast_at(ivec2(floor((p.xy - u_toward.xy / u_toward.z * p.z) / CAST_TEXEL)));
+    return seen * smoothstep(-0.2, -0.05, p.z - sixteen(t.rg) * u_tall.x - MOON_LOW) * past_smoke(t, p.z);
 }
 
 // The colour in which one texel lets the great light down to `z`, and in w whether that is below its pane.
@@ -369,6 +403,149 @@ float cloud(vec2 p) {
     return smoothstep(0.42, 0.66, noise(q * 0.075) * 0.75 + noise(q * 0.19 + 17.0) * 0.25);
 }
 
+// What follows is for `Look::shadows`. A shadow is as wide at its edge as what throws it is far from where it falls:
+// first that distance is looked for, then as wide a round of the map is asked whether it is lit.
+const int LOOKS = 12, TAPS = 8;
+// A character of a figure is made of many samples, so each may ask for less.
+int asked(int of) {
+    return u_grid.z > 0.5 ? of / 2 : of;
+}
+
+// How wide the great light is at a unit's distance, and the widest edge; how wide a lamp is, and its widest in radians.
+const float SUN_WIDE = 0.06, SUN_MOST = 1.1, LAMP_WIDE = 0.15, LAMP_MOST = 0.3;
+
+// Points of a round of radius 1, always the same ones, or shadows would crawl.
+vec2 point_in(int i, float far) {
+    float turn = float(i) * 2.399963;
+    return vec2(cos(turn), sin(turn)) * far;
+}
+
+// How low the great light reaches at a world texel of the world's map or the figures'.
+float low_at(ivec2 at, bool figures) {
+    if (figures) return sixteen(cast_at(at).rg) * u_tall.x + MOON_LOW;
+    ivec2 i = at - ivec2(u_window.xy);
+    if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, moon_size()))) return MOON_LOW;
+    return sixteen(texelFetch(u_moon, held(i), 0).rg) * u_tall.x + MOON_LOW;
+}
+
+// How far over a surface through `z` what one texel holds is, `tilt` being how the surface climbs over the map.
+float over(ivec2 at, vec2 g, float z, vec2 tilt, bool figures) {
+    vec2 off = (vec2(at) + 0.5) * (figures ? CAST_TEXEL : MOON_TEXEL) - g;
+    return low_at(at, figures) - z - clamp(dot(tilt, off), -1.0, 1.0);
+}
+
+float sun_part(vec2 g, float z, vec2 tilt, bool figures) {
+    float texel = figures ? CAST_TEXEL : MOON_TEXEL, sum = 0.0, count = 0.0;
+    int looks = asked(LOOKS), taps = asked(TAPS);
+    for (int i = 0; i < looks; i++) {
+        vec2 at = g + point_in(i, SUN_MOST * (float(i) + 0.5) / float(looks));
+        float gap = over(ivec2(floor(at / texel)), g, z, tilt, figures);
+        if (gap > 0.08) {
+            sum += gap;
+            count += 1.0;
+        }
+    }
+    if (count == 0.0) return 1.0;
+    float wide = clamp(sum / count / u_toward.z * SUN_WIDE, texel, SUN_MOST), seen = 0.0;
+    for (int i = 0; i < taps; i++) {
+        vec2 at = (g + point_in(i, wide * sqrt((float(i) + 0.5) / float(taps)))) / texel - 0.5, f = fract(at);
+        ivec2 p = ivec2(floor(at));
+        vec4 gaps = vec4(over(p, g, z, tilt, figures), over(p + ivec2(1, 0), g, z, tilt, figures),
+                         over(p + ivec2(0, 1), g, z, tilt, figures), over(p + ivec2(1, 1), g, z, tilt, figures));
+        vec4 clear = 1.0 - smoothstep(0.04, 0.10, gaps);
+        seen += mix(mix(clear.x, clear.y, f.x), mix(clear.z, clear.w, f.x), f.y);
+    }
+    return seen / float(taps);
+}
+
+// 0..1: how much of the great light a surface at `p` that faces `n` sees.
+float sun_seen(vec3 p, vec3 n) {
+    // Off the surface a little, or it would lie in its own shadow.
+    p += n * 0.04;
+    vec2 slant = u_toward.xy / u_toward.z, g = p.xy - slant * p.z;
+    vec2 tilt = -n.xy / max(dot(n, vec3(slant, 1.0)), 0.15);
+    float seen = min(sun_part(g, p.z, tilt, false), sun_part(g, p.z, tilt, true));
+    return seen * past_smoke(cast_at(ivec2(floor(g / CAST_TEXEL))), p.z);
+}
+
+// The way a texel of a map looks: `trace::lantern_ray_of`.
+vec3 way_of(vec2 at) {
+    vec2 s = (at + 0.5) / map_size();
+    float y = s.y * 2.0 - 1.0, z = y * abs(y), turn = s.x * 6.2831853;
+    return vec3(vec2(cos(turn), sin(turn)) * sqrt(max(1.0 - z * z, 0.0)), z);
+}
+
+// How far behind what a texel holds the surface is there that faces `n` and lies `d` away along `dir`.
+float behind(vec2 at, vec3 dir, float d, vec3 n, int map, float far) {
+    float faces = dot(n, dir), there = dot(n, way_of(at));
+    float to = faces < -0.03 && there < -0.01 ? clamp(d * faces / there, d * 0.6, d * 1.7) : d;
+    return to - held_at(at, map, far).x;
+}
+
+// `map_seen` with edges as wide as they would be, for a surface that faces `n`.
+float lamp_soft(vec3 dir, float d, vec3 n, int map, float far) {
+    vec2 here = held_at(floor(toward_at(dir) + 0.5), map, far);
+    float through = here.y < far * 0.999 && d > here.y + 0.05 ? PAPER_LETS : 1.0;
+    // What smoke takes on the way.
+    vec2 at = (toward_at(dir) + 0.5) / map_size() * vec2(VEIL) - 0.5, f = fract(at);
+    for (int i = 0; i < 4; i++) {
+        vec2 c = vec2(float(i & 1), float(i >> 1)), p = floor(at) + c, w = mix(1.0 - f, f, c);
+        ivec2 q = ivec2(mod(p.x, float(VEIL.x)), clamp(p.y, 0.0, float(VEIL.y - 1)));
+        vec2 smoke = texelFetch(u_lantern, q + ivec2(map * VEIL.x, VEIL_TOP), 0).rg;
+        through -= through * w.x * w.y * smoke.r * smoothstep(-0.3, 0.3, d - smoke.g * far);
+    }
+    vec3 u = normalize(abs(dir.z) < 0.9 ? cross(dir, vec3(0, 0, 1)) : cross(dir, vec3(1, 0, 0))), v = cross(dir, u);
+    float sum = 0.0, count = 0.0;
+    int looks = asked(LOOKS), taps = asked(TAPS);
+    for (int i = 0; i < looks; i++) {
+        vec2 off = point_in(i, LAMP_MOST * float(i) / float(looks));
+        vec2 at = floor(toward_at(normalize(dir + u * off.x + v * off.y)) + 0.5);
+        float gap = behind(at, dir, d, n, map, far);
+        if (gap > 0.06) {
+            sum += d - gap;
+            count += 1.0;
+        }
+    }
+    if (count == 0.0) return through;
+    float b = max(sum / count, 0.2);
+    float wide = clamp(LAMP_WIDE * (1.0 / b - 1.0 / d), 6.2831853 / map_size().x, LAMP_MOST), seen = 0.0;
+    for (int i = 0; i < taps; i++) {
+        vec2 off = point_in(i, wide * sqrt((float(i) + 0.5) / float(taps)));
+        vec2 at = toward_at(normalize(dir + u * off.x + v * off.y)), p = floor(at), f = at - p;
+        vec4 gaps = vec4(behind(p, dir, d, n, map, far), behind(p + vec2(1, 0), dir, d, n, map, far),
+                         behind(p + vec2(0, 1), dir, d, n, map, far), behind(p + vec2(1, 1), dir, d, n, map, far));
+        vec4 clear = 1.0 - smoothstep(0.02, 0.10, gaps);
+        seen += mix(mix(clear.x, clear.y, f.x), mix(clear.z, clear.w, f.x), f.y);
+    }
+    return seen / float(taps) * through;
+}
+
+// How open one cell of the block of air is.
+float air_at(ivec3 cell) {
+    ivec2 xy = ivec2(mod(vec2(cell.xy), float(AIR_SIDE)));
+    int k = int(mod(float(cell.z), float(AIR_LAYERS)));
+    ivec2 tile = ivec2((k / 4) % AIR_ACROSS, k / 4 / AIR_ACROSS) * AIR_SIDE;
+    return texelFetch(u_lantern, tile + xy + ivec2(0, AIR_TOP), 0)[k & 3];
+}
+
+// 0..1: how much of the light from all round reaches a surface at `p` that faces `n`, past what is near by.
+float unshut(vec3 p, vec3 n) {
+    float low = u_shade.y, top = low + float(AIR_LAYERS) * AIR_STEP;
+    float inside = (1.0 - smoothstep(10.0, 11.5, length(p.xy - u_fx.zw))) * (1.0 - smoothstep(top - 1.5, top - 0.5, p.z));
+    if (inside <= 0.0) return 1.0;
+    vec3 at = (p + n * AIR_STEP) / AIR_STEP - 0.5;
+    at.z = clamp(at.z, low / AIR_STEP, top / AIR_STEP - 1.001);
+    ivec3 i = ivec3(floor(at));
+    vec3 f = at - floor(at);
+    float open = 0.0;
+    for (int c = 0; c < 8; c++) {
+        ivec3 corner = ivec3(c & 1, c >> 1 & 1, c >> 2);
+        vec3 w = mix(1.0 - f, f, vec3(corner));
+        open += w.x * w.y * w.z * air_at(i + corner);
+    }
+    return mix(1.0, min(open / AIR_FLAT, 1.0), inside);
+}
+
 // 0..1: how far `Look::open` has taken what is at `p`.
 float opened(vec3 p) {
     float within = 1.0 - smoothstep(u_hole.z - min(2.5, u_hole.z * 0.4), u_hole.z, length(p.xy - u_hole.xy));
@@ -384,9 +561,10 @@ float open_sky(vec3 p, vec3 n) {
 vec3 lit(vec3 p, vec3 n, vec3 albedo) {
     // Off the surface, or a probe inside it would have its say.
     vec4 around = probes(p + n * 0.3, n);
+    if (u_shade.x > 0.5) around *= unshut(p, n);
     // Sky from all round, and the moon itself where nothing stands in its way.
     float facing = max(dot(n, u_toward.xyz), 0.0);
-    float direct = facing > 0.0 ? moon_seen(p) * facing : 0.0;
+    float direct = facing > 0.0 ? (u_shade.x > 0.5 && !loose ? sun_seen(p, n) : moon_seen(p)) * facing : 0.0;
     if (u_toward.w > 0.0) direct *= 1.0 - u_toward.w * cloud(p.xy);
     vec3 moon = vec3(0.30, 0.42, 0.72) * u_mood.y
               * (0.4 * around.a * u_open.rgb + 0.6 * direct * u_direct.rgb * moon_stained(p).rgb) * u_sky.rgb;
@@ -399,7 +577,7 @@ vec3 lit(vec3 p, vec3 n, vec3 albedo) {
         vec3 toward = to / max(d, 0.001);
         float square = max(dot(n, toward), 0.0);
         // A surface seen edge on by the light would otherwise shadow itself in stripes.
-        float seen = lamp_seen(-toward, d - 0.2 * (1.0 - square));
+        float seen = u_shade.x > 0.5 && !loose ? lamp_soft(-toward, d, n, 0, LANTERN_FAR) : lamp_seen(-toward, d - 0.2 * (1.0 - square));
         lamp = LAMP * u_lamp.rgb * pow(reach, 1.7) * (0.12 * around.a + 0.88 * seen) * (0.34 + 0.66 * square)
              * stained(-toward, d, 0, LANTERN_FAR);
     }
