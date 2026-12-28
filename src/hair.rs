@@ -4,6 +4,7 @@ use crate::mesh::{Batch, Material, Vertex};
 use crate::rand::{Rng, noise};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use std::f32::consts::TAU;
+use std::sync::LazyLock;
 
 /// How a coat looks. It takes the colours of what it grows on, so a patterned hide has a patterned coat.
 #[derive(Clone, Copy)]
@@ -104,6 +105,9 @@ impl Batch {
     /// grows on does: by its own sides, thin as it is, it would only glitter.
     fn strand(&mut self, path: &[Joint], root: Vec3, tip: Vec3, material: f32) {
         const SIDES: usize = 3;
+        static ROUND: LazyLock<[Vec2; SIDES + 1]> =
+            LazyLock::new(|| std::array::from_fn(|s| Vec2::from_angle(s as f32 / SIDES as f32 * TAU)));
+        let rounds = &*ROUND;
         let (base, last) = (self.vertices.len(), path.len() - 1);
         for (i, &(at, radius, out)) in path.iter().enumerate() {
             let dir = (path[(i + 1).min(last)].0 - path[i.saturating_sub(1)].0).normalize_or(Vec3::Z);
@@ -111,8 +115,7 @@ impl Batch {
             let v = u.cross(dir);
             // Never pure black, which is a painted shadow.
             let color = root.lerp(tip, i as f32 / last as f32).max(Vec3::splat(0.004));
-            for side in 0..=SIDES {
-                let round = Vec2::from_angle(side as f32 / SIDES as f32 * TAU);
+            for round in rounds {
                 let to = u * round.x + v * round.y;
                 let normal = (out + to * 0.45).normalize_or(out);
                 self.vertices.push(Vertex { pos: at + to * radius, normal, color, material });
