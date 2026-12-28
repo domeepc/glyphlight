@@ -13,7 +13,7 @@ description: >
 
 Glyphlight draws an isometric world of characters. The game owns its state and gives the engine one function a
 frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bodies and cloth,
-`glyphlight-animation` for skeletons and clips, and
+`glyphlight-animation` for skeletons and clips, `glyphlight-particles` for fire, smoke and dust, and
 `glyphlight-engine` only when the engine must change.
 
 ## When to use
@@ -103,11 +103,12 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
 
 ## Related skills
 
-- `glyphlight-visuals`, `glyphlight-physics`, `glyphlight-animation`, `glyphlight-engine`.
+- `glyphlight-visuals`, `glyphlight-physics`, `glyphlight-animation`, `glyphlight-particles`,
+  `glyphlight-engine`.
 - Optional, if installed: `game-loop`, `input-systems`, `camera-systems`, `audio-design`.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.2.0.
+Last verified 2026-12-28, glyphlight 0.3.0.
 
 - The C binary interface is not promised between versions: use header and library from the same build.

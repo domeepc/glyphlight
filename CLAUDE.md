@@ -31,17 +31,19 @@ every other language. It came out of The Counting Wood and must serve any game: 
   `fog.rs`: the lantern's light on the mist, summed along the view. `weather.rs`: the drops of rain and snow.
   `ripples.rs`: steps in water. `plants.rs`: what `Batch::plant` grows, and the wind and feet as plants follow them.
   `lamps.rs`: the lights besides the lantern, each with a map like the lantern's.
+  `shade.rs`: what `Look::shadows` adds, the figures' fine map, smoke before the lamps and how open the air is.
   `tracer.rs`: the thread that traces each frame's light; the next frame uploads it, so light is one frame behind.
 - `rig.rs`: skeletons, clips, poses, two bone IK and CPU skinning into a `Batch`. `glb.rs`: the JSON reader and loader
   behind `Rig::load`, which trust nothing in a file. `tools/figure.py` makes `tests/figure.glb` with Blender.
+- `particles.rs`: `Emitter`, stepped and drawn by the game as `Physics` and `Hair` are, so it needs no window.
 - `hair.rs`: fur grown on a batch's solids, and hair that swings, both drawn as thin solids.
 - `physics.rs`: rapier3d behind a small `Physics`, bodies and cloth. `audio.rs`: the mixer and its device. `gamepad.rs`: evdev; a stub
   off Linux.
 - `ffi.rs`: the whole C interface, and the only file with `unsafe extern`. `include/glyphlight.h` is generated from it.
 - `docs/`: `GUIDE.md` for people who use the engine, `C_API.md` for those who call it from another language.
 - `.claude/skills/`: how to make a game with the engine (`glyphlight-game`, `glyphlight-visuals`, `glyphlight-physics`),
-  to animate figures (`glyphlight-animation`) and to change the engine (`glyphlight-engine`); keep them true when the
-  API changes.
+  to animate figures (`glyphlight-animation`), for particles (`glyphlight-particles`) and to change the engine
+  (`glyphlight-engine`); keep them true when the API changes.
 
 ## Things that must change together
 
@@ -74,18 +76,26 @@ The graph does not see GLSL or C, so check these by hand:
   taller one moves every letter by a hair.
 - `Uniforms::toward` is the light the moon's map on the GPU was traced for (`Light::toward`), not the newest wish.
 - `u_grid.w` in `glyph.vert` while loose glyphs are drawn: 0 the world's (snow lies on them), 1 what moves, 3 rain and
-  snow, 4 drops off water, shown only where `glyph.vert` finds some.
+  snow, 4 drops off water, shown only where `glyph.vert` finds some, 5 the soft ones of `Batch::puff`.
 - Water's slope is `waves()` plus `rings()` wherever it is read: `solid.frag`, `letters.frag`, twice in `glyph.vert`.
   `rings()` may read no image: `letters.frag` is not given the light's maps.
   `u_snow.w` counts `u_rings`, `u_plants.w` counts `u_treads`. `Uniforms` stays within 4096 bytes, for Metal.
 - `Batch::sprig` packs height over the root and leaf into `Glyph::ch` by `mesh::SPRIG`; `glyph.vert` unpacks them, and
   its `leaning()` reads the gusts by `DRIFT` and `GUSTS`, as `Renderer::draw` sums the wind.
 - `u_turn.w` is `Look::wash`, and `u_cell.x` is `Look::stroke` while loose glyphs are drawn.
+- `u_lantern` also holds, under the lamps' maps, `shade.rs`'s figures' map, veils and air: `renderer::shade_rows` and
+  `CAST_TOP`, `VEIL_TOP`, `AIR_TOP` in `common.glsl`. The lamps' maps are `trace::FINER` times as fine with
+  `Look::shadows` on, and stacked at their plain size with it off (`trace::map_texel`, `map_size()`).
+- `Shade`'s layouts and `cast_at`, `past_smoke`, `lamp_soft` and `air_at` in `common.glsl`; `u_shade` is
+  `Look::shadows` of the traced frame and the height of the lowest layer of air.
+- `Batch::puff` packs opacity and thickness into a `Glyph`, `Glyph::smoke` and the `puff` part of `glyph.vert` unpack
+  them.
 - `mesh::Vertex` / `mesh::Glyph` fields and the vertex attributes in `Renderer::new`.
 - `Batch::water_tile` packs a floating character into a `Glyph`; the `FLOATING` part of `glyph.vert` unpacks it.
 - `u_grid`: z = 1 off the world grid, 2 for mirrored figures, 3 for mirrored scenery, 4 for the depth of both; w = 1 on
   close-ups.
-- Pure black means contact shadow to `letters.frag`: nothing else may output it.
+- Pure black means contact shadow to `letters.frag`: nothing else may output it. With `Look::shadows` `solid.frag`
+  leaves it out.
 - The alpha of the finished frame marks what glows, for `bloom.frag`.
 - `renderer::Slice`'s two vectors and the `u_cell` / `u_grid` that `compose` in `bloom.frag` reads them from.
 - `trace.rs` and the shaders: the map layouts (`lantern_ray` and `lamp_seen`; `moon_seen` and `mirrored`), `MIRRORED`.
@@ -109,7 +119,8 @@ The graph does not see GLSL or C, so check these by hand:
   needs a new switch or a new version.
 - **The C interface trusts nobody.** Every pointer, length, number and enum is checked in `ffi.rs` before use. Bad input
   is refused with a line on stderr, never a crash. Functions are added, not changed; a changed one needs a new version.
-- **Light is ray traced in Rust**, never faked in a shader; only `Glow` things and bright water bloom.
+- **Light is ray traced in Rust**, never faked in a shader; only `Glow` things, particles that shine and bright
+  water bloom.
 - **Everything on screen is made of characters**, and nothing flickers: grids are pinned to the world, or to
   `Scene::player`.
 - **DRY, KISS, YAGNI**: one source for each fact, plain functions and structs, only what was asked for.

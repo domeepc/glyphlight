@@ -46,6 +46,7 @@ struct Demo {
             samples[i] = std::sin(i * 0.09f) * (1.0f - float(i) / samples.size());
         tap = gly_sound_new(samples.data(), samples.size());
         rigged();
+        burning();
     }
     Demo(const Demo &) = delete;
     Demo &operator=(const Demo &) = delete;
@@ -68,6 +69,20 @@ struct Demo {
         gly_pose_free(pose);
         gly_rig_free(rig);
         gly_batch_free(batch);
+    }
+
+    // The calls of an emitter, drawn into a batch that is not shown.
+    static void burning() {
+        GlyEmitterDef def;
+        gly_emitter_preset(GLY_EMITTER_KIND_FIRE, {0.0f, 0.0f, 0.0f}, {0.3f, 0.0f, 0.0f}, &def);
+        GlyEmitter *fire = gly_emitter_new(&def, 1);
+        GlyBatch *batch = gly_batch_new();
+        gly_emitter_step(nullptr, fire, 0.1f); // In a game each frame, with its `GlyApp`.
+        gly_emitter_draw(fire, batch);
+        GlyLamp lamp; // For `gly_set_lamps`.
+        gly_emitter_lamp(fire, &lamp);
+        gly_batch_free(batch);
+        gly_emitter_free(fire);
     }
 
     // 0 to 1, the same run every time.

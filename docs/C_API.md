@@ -129,6 +129,7 @@ ids are 64 bits wide.
 | | `gly_set_sky` | Where the sun or moon stands, the tints of its straight and all-round light, its face in water, cloud shadows |
 | | `gly_set_weather` | Rain, snow, wet, lying snow and wind |
 | | `gly_set_plants` | Plants lean with the wind, gusts run through them, and walkers tread them down |
+| | `gly_set_shadows` | Shadows that answer the light, soft with distance, and darker corners |
 | | `gly_set_walkers` | Where figures besides the player stand, for the same |
 | | `gly_ripple` | A step in water: rings, and drops that jump up |
 | | `gly_set_lamps` | Lights besides the lantern, up to 32 units far; the six that matter most to the view are obeyed |
@@ -182,6 +183,14 @@ ids are 64 bits wide.
 | | `gly_hair_set_style` | Sets how it looks and hangs |
 | | `gly_hair_step` | Lets it swing for a moment |
 | | `gly_hair_draw` | Models it into a batch |
+| Particles | `gly_emitter_preset` | Fire, smoke, sparks, dust or leaves to start from (`GlyEmitterKind`) |
+| | `gly_emitter_new` | An emitter |
+| | `gly_emitter_free` | Frees it |
+| | `gly_emitter_set` | Changes it; what is in the air goes on |
+| | `gly_emitter_burst` | Many at once |
+| | `gly_emitter_step` | Lets it burn for a moment, in the wind and among the world's solids |
+| | `gly_emitter_draw` | Adds its particles to a batch |
+| | `gly_emitter_lamp` | The one light that all of it gives, for `gly_set_lamps` |
 | Sound | `gly_sound_new` | A sound from samples |
 | | `gly_sound_free` | Frees it |
 | | `gly_audio_open` | Opens the device with looping sounds |
@@ -216,7 +225,8 @@ ids are 64 bits wide.
 A `GlyRig` and its `GlyPose`s are handles of their own kinds: each call checks that they are live, of the right
 kind, and that the pose has a transform for every bone of the rig. Loading takes the bytes of a `.glb` file, not a
 path; [the guide](GUIDE.md#from-blender) says how to export one. A rig built in code is animated by `gly_pose_set`;
-there is no call to make clips. Hair from `gly_hair_new` is a handle of its own kind too.
+there is no call to make clips. Hair from `gly_hair_new` and an emitter from
+`gly_emitter_new` are handles of their own kinds too. With NULL for the app, `gly_emitter_step` needs no window.
 
 ## Failure
 
@@ -238,6 +248,7 @@ Refused input includes:
 - a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
 - wind longer than 50
 - a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
+- an emitter's `most` outside 1 to 5000, a life outside 0.01 to 600 seconds, or no characters
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
 
 A scene with bad numbers is replaced by a plain view of the origin.

@@ -5,19 +5,21 @@ use super::camera::{Camera, TALL};
 use super::fog;
 use super::lamps;
 pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
-#[cfg(any(test, not(target_os = "macos")))]
-use super::mesh::SPRIG;
 use super::mesh::{Batch, FINE, Glyph, Layers, Vertex};
+#[cfg(any(test, not(target_os = "macos")))]
+use super::mesh::{PARTS, SPRIG};
 // These take the place of miniquad's.
 #[cfg(target_os = "macos")]
 use super::metal::{
     Bindings, BlendState, BufferId, BufferSource, Context, Pipeline, PipelineParams, RenderPass, ShaderId, TextureId,
     UniformsSource,
 };
+use super::particles::Met;
 use super::plants::{Bent, TREADS};
 use super::probes;
 use super::rand::Rng;
 use super::ripples::{self, Rings};
+use super::shade;
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
 use super::trace::{self, Light, Part};
 use super::tracer::{Frame, Tracer};
@@ -162,6 +164,10 @@ pub struct Look {
     /// Plants that answer the wind's direction: all loose glyphs that bend lean the way it blows, gusts run through
     /// them, they spring back, and whoever walks (see `Renderer::walkers`) treads them down. Off, they sway as ever.
     pub plants: bool,
+    /// Shadows that answer the light: soft where what throws them is far off and sharp at its foot, finer round the
+    /// figures, thrown by `Layers::still` and smoke too, and corners, eaves and what a figure stands on darker in the
+    /// light from all round. The pure black that is painted at a figure's feet is then left out.
+    pub shadows: bool,
 }
 
 /// How what is in `Layers::actors`, `still` and `close` is shown. The default changes nothing.
@@ -320,6 +326,7 @@ impl Default for Look {
             shafts: 0.0,
             open: Open::default(),
             plants: false,
+            shadows: false,
         }
     }
 }
@@ -421,6 +428,8 @@ struct Uniforms {
     plants: [f32; 4],
     /// Where plants are pressed down, and how far.
     treads: [[f32; 4]; TREADS],
+    /// `Look::shadows`, and the height of the lowest layer of air.
+    shade: [f32; 4],
 }
 
 // The most that Metal takes without a buffer.
@@ -489,6 +498,8 @@ pub struct Renderer {
     shapes: TextureId,
     glyph: Pipeline,
     water: Pipeline,
+    /// For `Batch::soft`: what is lit, and what shines.
+    soft: [Pipeline; 2],
     ui: Pipeline,
     fore: Pipeline,
     atlas: TextureId,
@@ -575,6 +586,10 @@ fn source(body: &str, define: &str) -> String {
          const float MOON_TEXEL = {};\nconst float MOON_LOW = {}.0;\nconst int LAMPS = {};\n\
          const int RINGS = {};\nconst float RING_LIFE = {:?};\nconst int TREADS = {TREADS};\n\
          const float DRIFT = {DRIFT:?};\nconst float GUSTS = {GUSTS:?};\nconst float SPRIG = {SPRIG:?};\n\
+         const float PARTS = {PARTS:?};\nconst float FINER = {}.0;\nconst ivec2 VEIL = ivec2({}, {});\n\
+         const int CAST_SIDE = {};\nconst float CAST_TEXEL = {:?};\n\
+         const int AIR_SIDE = {};\nconst int AIR_LAYERS = {};\nconst int AIR_ACROSS = {};\n\
+         const float AIR_STEP = {:?};\nconst float AIR_FLAT = {:?};\n\
          const int DEEP_SIDE = {};\nconst int DEEP_LAYERS = {};\nconst int DEEP_ACROSS = {};\n\
          const float DEEP_STEP = {:?};\nconst float DEEP_RISE = {:?};\nconst float PAPER_LETS = {:?};\n\
          {}\n{define}\nconst vec2 GLYPH_PX = vec2({CELL_W}.0, {CELL_H}.0);\nconst float TEXT_ROWS = {}.0;\n\
@@ -596,6 +611,16 @@ fn source(body: &str, define: &str) -> String {
         lamps::MOST,
         ripples::MOST,
         ripples::LIFE,
+        trace::FINER,
+        shade::VEIL.x,
+        shade::VEIL.y,
+        shade::CAST_SIDE,
+        shade::CAST_TEXEL,
+        shade::AIR_SIDE,
+        shade::AIR_LAYERS,
+        shade::AIR_ACROSS,
+        shade::AIR_STEP,
+        shade::flat(),
         probes::DEEP_SIDE,
         probes::DEEP_LAYERS,
         probes::DEEP_ACROSS,
@@ -634,9 +659,13 @@ fn shader(ctx: &mut Context, name: &str) -> ShaderId {
     ]
     .map(|name| UniformDesc::new(name, UniformType::Float4));
     let mut uniforms = uniforms.to_vec();
-    for (name, count) in
-        [("u_lamps", 2 * lamps::MOST), ("u_rings", ripples::MOST), ("u_plants", 1), ("u_treads", TREADS)]
-    {
+    for (name, count) in [
+        ("u_lamps", 2 * lamps::MOST),
+        ("u_rings", ripples::MOST),
+        ("u_plants", 1),
+        ("u_treads", TREADS),
+        ("u_shade", 1),
+    ] {
         uniforms.push(UniformDesc::new(name, UniformType::Float4).array(count));
     }
     let meta = ShaderMeta {
@@ -735,9 +764,21 @@ fn probe_size() -> UVec2 {
     uvec2((probes::SIDE * probes::LAYERS) as u32, (probes::SIDE + deep) as u32)
 }
 
-/// The lantern's map, and below it one for each lamp.
+/// Maps of a lantern's kind: its own and one for each lamp.
+const MAPS: u32 = 1 + lamps::MOST as u32;
+
+/// The lantern's map, below it one for each lamp, and as many for their panes. There is room for all of them
+/// `trace::FINER`, and under that for what `shade` makes, see `shade_rows`.
 fn lantern_size() -> UVec2 {
-    trace::LANTERN_SIZE * uvec2(1, 2 * (1 + lamps::MOST as u32))
+    let [.., air] = shade_rows();
+    uvec2(trace::LANTERN_SIZE.x * trace::FINER as u32, air as u32 + shade::air_size().y)
+}
+
+/// Where in that image the figures' map, the veils and the air begin.
+fn shade_rows() -> [i32; 3] {
+    let cast = trace::LANTERN_SIZE.y * trace::FINER as u32 * 2 * MAPS;
+    let veils = cast + shade::CAST_SIDE as u32;
+    [cast, veils, veils + shade::VEIL.y].map(|row| row as i32)
 }
 
 /// The moon's map, with the panes' rows if there are any.
@@ -757,6 +798,27 @@ fn light_map(ctx: &mut Context, size: UVec2, pixels: &[u8]) -> TextureId {
             ..Default::default()
         },
     )
+}
+
+/// On GL miniquad tests depth only for what also writes it: this turns the one on without the other, and back. Metal's
+/// pipelines have it right.
+fn test_depth_only(_on: bool) {
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        if _on {
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDepthFunc(gl::GL_LEQUAL);
+        }
+        gl::glDepthMask(!_on as u8);
+    }
+}
+
+/// `Batch::soft` parted into what is lit and what shines, each from the farthest on.
+fn soft_order(glyphs: Vec<Glyph>, far: impl Fn(&Glyph) -> f32) -> [Vec<Glyph>; 2] {
+    let (mut lit, mut shining): (Vec<Glyph>, Vec<Glyph>) = glyphs.into_iter().partition(|g| g.sway >= 0.0);
+    lit.sort_by(|a, b| far(b).total_cmp(&far(a)));
+    shining.sort_by(|a, b| far(b).total_cmp(&far(a)));
+    [lit, shining]
 }
 
 /// Rows of the target the glow is blurred on.
@@ -958,6 +1020,18 @@ impl Renderer {
                 ..Default::default()
             },
         );
+        // Smoke and fire hide one another by how thick they are, not by depth. Only fire marks what it covers as glowing.
+        let soft = [unmarked, over].map(|alpha_blend| {
+            glyph_pipeline(
+                "glyph",
+                PipelineParams {
+                    depth_test: Comparison::LessOrEqual,
+                    color_blend: over,
+                    alpha_blend,
+                    ..Default::default()
+                },
+            )
+        });
         let ui = glyph_pipeline("ui", PipelineParams { color_blend: blend, ..Default::default() });
         // Window pixels like the UI, but depth-tested: something held up close still covers the foreground.
         let fore = glyph_pipeline("ui", PipelineParams { color_blend: blend, alpha_blend: unmarked, ..depth });
@@ -974,6 +1048,7 @@ impl Renderer {
             shapes,
             glyph,
             water,
+            soft,
             ui,
             fore,
             atlas,
@@ -1202,11 +1277,12 @@ impl Renderer {
         if std::mem::take(&mut work.redrawn) {
             self.ctx.texture_update(self.moon, &work.light.moon);
         }
-        let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32);
+        let finer = if frame.shadows { trace::FINER } else { 1 };
+        let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32 * finer as i32);
         // A lantern's map, and under all of them its panes.
         let image = self.lantern;
         let put = |ctx: &mut Context, slot: i32, maps: &[u8]| {
-            for (map, below) in maps.chunks(trace::MAP).zip([0, 1 + lamps::MOST as i32]) {
+            for (map, below) in maps.chunks(trace::MAP * finer * finer).zip([0, MAPS as i32]) {
                 ctx.texture_update_part(image, 0, h * (slot + below), w, h, map);
             }
         };
@@ -1216,6 +1292,21 @@ impl Renderer {
         }
         for (slot, map) in work.light.lamps.changed() {
             put(&mut self.ctx, 1 + slot as i32, map);
+        }
+        if frame.shadows {
+            let [cast, veils, air] = shade_rows();
+            let shade = &mut work.light.shade;
+            let (side, tile) = (shade::CAST_SIDE as i32, (shade::CAST_SIDE / shade::TILES) as i32);
+            let rows = shade.cast.chunks(shade::CAST_SIDE * tile as usize * 4);
+            for (row, texels) in rows.enumerate().filter(|(row, _)| shade.sent.contains(row)) {
+                self.ctx.texture_update_part(image, 0, cast + row as i32 * tile, side, tile, texels);
+            }
+            if std::mem::take(&mut shade.fresh) {
+                let size = shade::VEIL.as_ivec2();
+                self.ctx.texture_update_part(image, 0, veils, size.x * MAPS as i32, size.y, &shade.veils);
+            }
+            let size = shade::air_size().as_ivec2();
+            self.ctx.texture_update_part(image, 0, air, size.x, size.y, &shade.air);
         }
         let fine = probes::SIDE as i32;
         let across = probe_size().x as i32;
@@ -1230,14 +1321,28 @@ impl Renderer {
         }
     }
 
-    /// Hands a frame and the figures in it to the tracer.
-    fn aim(&mut self, frame: Frame, actors: &Batch) {
-        let furry: usize = actors.shadowless.iter().map(|r| r.len()).sum();
-        let few = (actors.indices.len() - furry) / 3 <= FIGURE_TRIANGLES;
+    /// Hands a frame and the figures in it to the tracer, with `Look::shadows` what lies still and the smoke too.
+    fn aim(&mut self, frame: Frame, actors: &Batch, still: &Batch) {
+        let count = |b: &Batch| (b.indices.len() - b.shadowless.iter().map(|r| r.len()).sum::<usize>()) / 3;
         let work = self.tracer.work();
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
-        work.figures = if few { trace::solids(actors) } else { Vec::new() };
+        work.figures = if count(actors) <= FIGURE_TRIANGLES { trace::solids(actors) } else { Vec::new() };
+        work.smoke.clear();
+        if frame.shadows {
+            if work.figures.len() + count(still) <= FIGURE_TRIANGLES {
+                work.figures.append(&mut trace::solids(still));
+            }
+            work.smoke.extend(actors.soft.iter().chain(&still.soft).filter_map(Glyph::smoke));
+        }
+    }
+
+    /// What is first met on the straight way between two points of the static world, for `Emitter::step`. The ground is
+    /// taken to lie at height 0. The first call in a frame waits for the light to be traced: make it after what else
+    /// the frame has to do.
+    pub fn meets(&mut self, from: Vec3, to: Vec3) -> Option<Met> {
+        let met = self.tracer.work().light.meets(from, to);
+        met.map(|(at, normal, water)| Met { at, normal, water })
     }
 
     pub fn draw(&mut self, scene: &Scene, layers: &Layers) {
@@ -1300,6 +1405,8 @@ impl Renderer {
             turn: scene.camera.turn,
             toward: sky.toward,
             weather,
+            shadows: look.shadows,
+            height: scene.camera.target.z,
             view: (window * 0.5 / scene.camera.pixels_per_unit()).min(Vec2::splat(40.0)),
             // What `lit()` gives for what comes straight from it.
             sun: look.deep.then(|| Vec3::new(0.30, 0.42, 0.72) * scene.moonlight * 0.6 * sky.direct * look.sky_tint),
@@ -1315,7 +1422,7 @@ impl Renderer {
             self.upload();
         }
         if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
-            self.aim(now, actors);
+            self.aim(now, actors, still);
             self.tracer.work().forget();
             self.tracer.work().run();
             self.upload();
@@ -1334,6 +1441,7 @@ impl Renderer {
         let haze = if traced.sun.is_some() { light.deep.open_over(traced.centre) } else { 1.0 };
         let open = look.open.held();
         let (first, wrap) = (light.first, light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE)));
+        let shade = [traced.shadows as u8 as f32, light.shade.floor(), 0.0, 0.0];
         let falling = std::mem::take(&mut self.tracer.work().drops.glyphs);
 
         // Scaled after snapping, so that characters keep their place whether anti-aliased or not.
@@ -1367,6 +1475,7 @@ impl Renderer {
             rings,
             plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
             treads,
+            shade,
             grid: [0.0; 4],
         };
         let splashes = self.rings.drops(scene.time);
@@ -1381,6 +1490,11 @@ impl Renderer {
         let ui_glyphs = self.bind_glyphs(&ui.glyphs, BufferUsage::Stream);
         let rain_glyphs = self.bind_glyphs(&falling, BufferUsage::Stream);
         let splash_glyphs = self.bind_glyphs(&splashes, BufferUsage::Stream);
+        // Farthest first, and what shines over all that is lit.
+        let (into, soft) = (scene.camera.away(), actors.soft.iter().chain(&still.soft));
+        let far = |g: &Glyph| g.pos.truncate().dot(into) * 0.866 - g.pos.z * 0.5;
+        let soft =
+            soft_order(soft.copied().collect(), far).map(|g| (self.bind_glyphs(&g, BufferUsage::Stream), g.len()));
 
         let ctx = &mut self.ctx;
         let (_, grids, post) = self.grids.as_ref().unwrap();
@@ -1478,22 +1592,14 @@ impl Renderer {
             // Right after the world, so that whoever wades, and whatever is shown close up, lies over it.
             if i == 1 {
                 ctx.apply_pipeline(&self.water);
-                // On GL miniquad tests depth only for what writes it, and these must not hide each other.
-                #[cfg(not(target_os = "macos"))]
-                unsafe {
-                    gl::glEnable(gl::GL_DEPTH_TEST);
-                    gl::glDepthFunc(gl::GL_LEQUAL);
-                    gl::glDepthMask(0);
-                }
+                // These must not hide each other.
+                test_depth_only(true);
                 for c in &visible {
                     ctx.apply_bindings(&c.water);
                     ctx.apply_uniforms(UniformsSource::table(&Uniforms { turn: faded(frame.turn, c.shown), ..frame }));
                     ctx.draw(0, 6, c.water_count);
                 }
-                #[cfg(not(target_os = "macos"))]
-                unsafe {
-                    gl::glDepthMask(1)
-                };
+                test_depth_only(false);
                 ctx.apply_pipeline(&self.letters);
             }
             ctx.apply_bindings(&grid.bindings);
@@ -1521,6 +1627,14 @@ impl Renderer {
             let turn = faded(frame.turn, shown);
             ctx.apply_uniforms(UniformsSource::table(&Uniforms { grid: [0.0, 0.0, 0.0, kind], turn, ..frame }));
             ctx.draw(0, 6, count);
+        }
+        for ((bindings, count), pipeline) in soft.iter().zip(&self.soft).filter(|((_, count), _)| *count > 0) {
+            ctx.apply_pipeline(pipeline);
+            test_depth_only(true);
+            ctx.apply_bindings(bindings);
+            ctx.apply_uniforms(UniformsSource::table(&Uniforms { grid: [0.0, 0.0, 0.0, 5.0], ..frame }));
+            ctx.draw(0, 6, *count as i32);
+            test_depth_only(false);
         }
         ctx.apply_pipeline(&self.fore);
         ctx.apply_bindings(&over_glyphs);
@@ -1575,11 +1689,13 @@ impl Renderer {
             ui_glyphs.vertex_buffers[1],
             rain_glyphs.vertex_buffers[1],
             splash_glyphs.vertex_buffers[1],
+            soft[0].0.vertex_buffers[1],
+            soft[1].0.vertex_buffers[1],
         ] {
             ctx.delete_buffer(buffer);
         }
         // Traced while this frame waits for the screen, and used in the next.
-        self.aim(now, actors);
+        self.aim(now, actors, still);
         self.tracer.start();
     }
 

@@ -33,6 +33,9 @@ pub const FINE: f32 = 16.0;
 /// What `Batch::sprig` packs into `Glyph::ch` is counted in these, above every face's characters.
 pub const SPRIG: f32 = 1024.0;
 
+/// Steps of what `Batch::puff` packs: its opacity, and above it how thick it is.
+pub(crate) const PARTS: f32 = 63.0;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Vertex {
@@ -64,6 +67,8 @@ pub struct Batch {
     pub glyphs: Vec<Glyph>,
     /// Characters lying on water, see `water_tile`. Only the static world has any.
     pub water: Vec<Glyph>,
+    /// Characters seen through, see `puff`. Only `Layers::actors` and `still` have any.
+    pub soft: Vec<Glyph>,
     /// While set, the solids added are written with the small letters of figures, so that a small or telling thing
     /// can be told by its shape. It only matters in the static world: the other layers are written so already.
     pub fine: bool,
@@ -91,12 +96,24 @@ impl Layers {
     }
 }
 
+impl Glyph {
+    /// The ball of smoke that one made by `Batch::puff` is, if it takes any light.
+    pub(crate) fn smoke(&self) -> Option<(Vec3, f32, f32)> {
+        let thick = (self.ch / SPRIG / (PARTS + 1.0)).floor() / PARTS;
+        (thick > 0.0 && self.size > 0.0 && self.pos.is_finite()).then(|| {
+            let shown = (self.ch / SPRIG).floor() % (PARTS + 1.0) / PARTS;
+            (self.pos, (self.size * 0.8).min(2.0), thick * shown.sqrt())
+        })
+    }
+}
+
 impl Batch {
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
         self.glyphs.clear();
         self.water.clear();
+        self.soft.clear();
         self.fine = false;
         self.shadowless.clear();
     }
@@ -109,6 +126,7 @@ impl Batch {
         self.indices.extend(other.indices.iter().map(|i| base + i));
         self.glyphs.extend_from_slice(&other.glyphs);
         self.water.extend_from_slice(&other.water);
+        self.soft.extend_from_slice(&other.soft);
     }
 
     /// A character floating at `pos`, which `glyph.vert` tilts with the waves. `moon` is how far it lies
@@ -133,6 +151,17 @@ impl Batch {
         self.glyph(pos, ch, size, angle, sway, color);
         let above = 2 * (up.clamp(0.0, 63.0) * 16.0) as u32 + leaf as u32;
         self.glyphs.last_mut().unwrap().ch += SPRIG * above as f32;
+    }
+
+    /// A character of smoke or fire with its middle at `pos`, laid softly over what is behind it: `opacity` from 0 to 1.
+    /// With `thick` it is lit, and takes that share, 0 to 1, of the light through its middle under `Look::shadows`; with
+    /// none it shines by itself and has a halo. It packs both into `ch`, as `glyph.vert` unpacks them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn puff(&mut self, pos: Vec3, ch: u8, size: f32, angle: f32, color: Vec3, opacity: f32, thick: Option<f32>) {
+        let share = |v: f32| (v.clamp(0.0, 1.0) * PARTS + 0.5) as u32;
+        let packed = share(opacity) + (PARTS as u32 + 1) * share(thick.unwrap_or(0.0));
+        let sway = if thick.is_some() { 0.0 } else { -2.0 };
+        self.soft.push(Glyph { pos, color, ch: ch as f32 + SPRIG * packed as f32, size, angle, sway });
     }
 
     pub(crate) fn vertex(&mut self, pos: Vec3, normal: Vec3, color: Vec3, material: Material) {
@@ -259,6 +288,12 @@ mod tests {
         assert!(b.indices.iter().all(|&i| (i as usize) < b.vertices.len()));
         // What is marked fine says so in its material, until the batch is cleared.
         assert!(b.vertices.iter().all(|v| v.material < FINE));
+        // A puff that is thick gives its smoke back, and one that shines none.
+        b.puff(Vec3::ONE, b'%', 0.5, 0.0, Vec3::ONE, 1.0, Some(0.5));
+        b.puff(Vec3::ONE, b'%', 0.5, 0.0, Vec3::ONE, 1.0, None);
+        let (at, _, thick) = b.soft[0].smoke().unwrap();
+        assert!(at == Vec3::ONE && (thick - 0.5).abs() < 0.02 && b.soft[1].smoke().is_none());
+        assert_eq!(b.soft[0].ch % SPRIG, b'%' as f32);
         b.fine = true;
         b.block(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
         assert_eq!(b.vertices.last().unwrap().material, FINE + Material::Wood as u8 as f32);

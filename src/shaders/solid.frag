@@ -193,7 +193,8 @@ void main() {
     if (u_air.y > 0.0 && u_grid.z < 0.5 && u_grid.w < 0.5) c += dust(v_pos);
     // Contact shadows are pure black and thinned, so the ground shows through them.
     bool shadow = actor && max(c.r, max(c.g, c.b)) == 0.0;
-    if (shadow && bayer(gl_FragCoord.xy + u_grid.xy) > 0.6) discard;
+    // With `Look::shadows` the light itself makes them.
+    if (shadow && (u_shade.x > 0.5 || bayer(gl_FragCoord.xy + u_grid.xy) > 0.6)) discard;
     if (mirror) {
         // The shadow at his feet is not mirrored either, and what is high up fades.
         if (shadow) discard;

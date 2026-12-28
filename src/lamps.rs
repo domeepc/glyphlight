@@ -1,7 +1,7 @@
 //! Lamps besides the lantern: the few that matter most to the view, each with a distance map of its own like the
 //! lantern's. A still lamp's scenery is traced once; figures near it are laid over that each frame.
 use super::renderer::Lamp;
-use super::trace::{Bvh, MAP, PANES, cast};
+use super::trace::{Bvh, FINER, MAP, PANES, cast};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 
 /// Lamps that are obeyed at once.
@@ -37,6 +37,8 @@ struct Slot {
 
 #[derive(Default)]
 pub struct Lamps {
+    /// `Look::shadows`: the maps, and the lantern's, are `FINER`.
+    pub(super) fine: bool,
     slots: [Slot; MOST],
     time: Option<f32>,
 }
@@ -122,7 +124,9 @@ impl Lamps {
                 slot.lamp = None;
                 continue;
             }
+            let size = MAP * if self.fine { FINER * FINER } else { 1 };
             let traced = slot.stale
+                || slot.bare.len() != size * (1 + glass.is_some() as usize)
                 || slot.reach == 0.0
                 || slot.from.distance(lamp.at) > MOVED
                 || lamp.radius > slot.reach
@@ -131,14 +135,14 @@ impl Lamps {
                 // Some room to grow, so that a flickering lamp is not traced every frame.
                 (slot.from, slot.reach, slot.stale) = (lamp.at, (lamp.radius * 1.25).clamp(4.0, FARTHEST), false);
                 slot.bare.clear();
-                slot.bare.resize(MAP * (1 + glass.is_some() as usize), 255);
+                slot.bare.resize(size * (1 + glass.is_some() as usize), 255);
                 for (trees, past, channel) in [(solid, 0.4, 0), (paper, 0.05, 2), (glass.unwrap_or(&[]), 0.05, PANES)] {
                     let trees: Vec<(&Bvh, f32)> = trees
                         .iter()
                         .filter(|t| (slot.from.clamp(t.lo(), t.hi()) - slot.from).length() < slot.reach)
                         .map(|&t| (t, past))
                         .collect();
-                    let (map, panes) = slot.bare.split_at_mut(MAP);
+                    let (map, panes) = slot.bare.split_at_mut(size);
                     let map = if channel == PANES { panes } else { map };
                     cast(map, slot.from, slot.reach, slot.reach, &trees, channel);
                 }
@@ -148,7 +152,7 @@ impl Lamps {
             if traced || shaded || slot.shaded {
                 slot.shown.clone_from(&slot.bare);
                 if shaded {
-                    cast(&mut slot.shown[..MAP], slot.from, slot.reach, slot.reach, &[(figures, CARRIED)], 0);
+                    cast(&mut slot.shown[..size], slot.from, slot.reach, slot.reach, &[(figures, CARRIED)], 0);
                 }
                 (slot.shaded, slot.fresh) = (shaded, true);
             }
@@ -166,6 +170,12 @@ impl Lamps {
                 Some(Lit { at: s.from, radius: lamp.radius, color, map: &s.shown, reach: s.reach })
             })
             .collect()
+    }
+
+    /// The lamps' maps: the place of each below the lantern's, where it was traced from and its reach.
+    pub fn stand(&self) -> impl Iterator<Item = (usize, Vec3, f32)> {
+        let slots = self.slots.iter().enumerate().filter(|(_, s)| s.lamp.is_some() && s.reach > 0.0);
+        slots.map(|(i, s)| (i + 1, s.from, s.reach))
     }
 
     /// For the shaders, by slot: where and how far, then colour and the map's reach. And how many slots to look at.
