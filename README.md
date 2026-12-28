@@ -7,8 +7,10 @@ from C, C++ and any language that can call C.
 
 - **Ray traced light**, on the processor, so it needs no special graphics card: a lantern with shadows, moonlight, and
   light that bounces off what it falls on.
-- **Shadows** that soften with distance, from sun, moon and every lamp, and darker corners, all of it traced.
+- **Soft shadows and ambient occlusion**: shadows from sun, moon and every lamp soften with distance, and corners are
+  darker, all of it traced. Off until you set `Look::shadows`.
 - **Particles**: fire that lights what is round it, smoke that throws shadows, sparks, dust, leaves.
+- **Weather**: rain, lying snow, clouds and wind, under a sun or a moon.
 - **Bloom** round everything that gives off light.
 - **Volumetric fog**: ground mist that the lantern shines into, with shadows in it.
 - **Coloured glass**: light comes through it in its colour, with shafts behind it.
@@ -17,7 +19,9 @@ from C, C++ and any language that can call C.
   walks, rays, contacts.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
-- Water with reflections and rings from every step, text in four faces, a sound mixer, keyboard, mouse and gamepad.
+- **Fur and hair** that hang, swing and blow.
+- Water with reflections and rings from every step, text in four faces or your own fonts, a sound mixer, keyboard, mouse
+  and gamepad.
 
 ## Try it
 
@@ -39,11 +43,28 @@ glyphlight = "0.3"
 Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are
 examples in [C++](examples/demo.cpp) and [Python](examples/physics.py).
 
+A campfire with soft shadows takes a few lines:
+
+![A walker beside a campfire throws a long, soft shadow, and smoke rises over the flames](docs/campfire.png)
+
+```rust,ignore
+app.renderer.look.shadows = true;
+let mut fire = Emitter::fire(hearth, 0.35, 1);      // kept from frame to frame
+let mut smoke = Emitter::smoke(hearth + Vec3::Z * 0.9, 0.3, 2);
+
+let wind = app.renderer.look.weather.wind;          // each frame
+for e in [&mut fire, &mut smoke] {
+    e.step(app.dt, wind, |a, b| app.renderer.meets(a, b));
+    e.draw(&mut app.layers.actors);
+}
+app.renderer.lamps = fire.lamp().into_iter().collect();
+```
+
 ## What it does not do
 
 - There is one style, characters, and one camera angle.
 - The light is a lantern, up to six lamps and one great light, sun or moon. Things made of `Glow` shine and bloom but
-  light nothing.
+  light nothing; a fire made of particles does, by a lamp.
 - Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
 - The world must lie between 0 and 1024 in x and y.
 - Gamepads work on Linux only.
