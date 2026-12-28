@@ -82,11 +82,12 @@ Units: z is up, 1 is about a metre, angles are in radians and colours go from 0 
 
 ## What to draw where
 
-A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `water_tile`.
+A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `water_tile`, `plant`.
 
 | Put in | For |
 |---|---|
 | `Renderer::load_world` | Scenery that never moves, in chunks of (centre, batch). Slow to load, cheap to draw |
+| `Renderer::add`, `remove` | The same, a chunk at a time, for a world too large to load at once (below) |
 | `Renderer::fade` | How much of one of those chunks is drawn, 0 to 1. Its light is still traced, so a room without its roof stays dark |
 | `Camera::turn` | Radians the view is turned about the vertical; `Camera::right()` and `away()` are the screen's directions on the ground. The world and its moon stay put |
 | `layers.actors` | Figures and whatever moves. `Scene::player` pins their characters, so that they do not flicker |
@@ -96,6 +97,80 @@ A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `water_tile`.
 
 `Material` sets which characters a surface is made of and how it takes light. `Glow` ignores the light and blooms. Pure
 black is the contact shadow: put a flat black blob under a thing to ground it.
+
+## A world too large to load at once
+
+Keep only what is near loaded. A `renderer::Piece` is a chunk made ready, the slow part, and can be made on any thread;
+`Renderer::add` puts it in the world and gives the key that `remove` takes it out by.
+
+```rust,no_run
+use glyphlight::glam::{IVec2, Vec2, Vec3, ivec2};
+use glyphlight::mesh::{Batch, Material};
+use glyphlight::renderer::{Piece, Renderer};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// Units to the side of a chunk, and how many chunks are kept each way of the camera's.
+const SIDE: f32 = 32.0;
+const NEAR: i32 = 3;
+
+fn build(at: IVec2) -> Piece {
+    let mut b = Batch::default();
+    let corner = at.as_vec2() * SIDE;
+    b.sheet(corner, SIDE, 64, Material::Ground, |_| (0.0, Vec3::new(0.2, 0.24, 0.16)));
+    Piece::new(corner + SIDE / 2.0, b)
+}
+
+struct World {
+    wanted: Sender<IVec2>,
+    made: Receiver<(IVec2, Piece)>,
+    /// The key of each chunk in the world, `None` while it is being made.
+    kept: HashMap<IVec2, Option<usize>>,
+}
+
+impl World {
+    fn new() -> Self {
+        let (wanted, jobs) = channel::<IVec2>();
+        let (done, made) = channel();
+        std::thread::spawn(move || jobs.into_iter().try_for_each(|at| done.send((at, build(at)))));
+        Self { wanted, made, kept: HashMap::new() }
+    }
+
+    /// Once a frame.
+    fn follow(&mut self, target: Vec2, renderer: &mut Renderer) {
+        let here = (target / SIDE).floor().as_ivec2();
+        for y in -NEAR..=NEAR {
+            for x in -NEAR..=NEAR {
+                let at = here + ivec2(x, y);
+                self.kept.entry(at).or_insert_with(|| {
+                    let _ = self.wanted.send(at);
+                    None
+                });
+            }
+        }
+        // One a frame: uploading is work too.
+        if let Ok((at, piece)) = self.made.try_recv()
+            && let Some(key) = self.kept.get_mut(&at)
+        {
+            *key = Some(renderer.add(piece));
+        }
+        // One further out, so that walking to and fro does not build the same chunks over.
+        self.kept.retain(|&at, key| {
+            let near = (at - here).abs().max_element() <= NEAR + 1;
+            if let (false, Some(key)) = (near, *key) {
+                renderer.remove(key);
+            }
+            near
+        });
+    }
+}
+# fn main() {}
+```
+
+The great light is then traced only round the camera, so the world may run for thousands of units. Keep chunks loaded
+well past the window's edge, here three each way: their light is traced over the frames after they are added, and a
+chunk added in view is seen to settle. Anything may stand up to about 61 units high. `load_world` makes the world whole
+again.
 
 ## Light and the look
 
@@ -114,12 +189,150 @@ traced at once.
 | `lamp_tint`, `sky_tint` | white | Multiply the colours of the lantern and of the night |
 | `grain` | 1.0 | Size of the characters of the world and the figures, 0.5 to 2: smaller is finer. Loose glyphs and words keep their size |
 | `world_grain` | 1.0 | Size of the static world's characters beside `grain`: above 1, broad surfaces are larger and quieter |
+| `figures` | 1, 1, 0 | Figures apart from the world: `grain` beside the grain (below 1, finer), `wash` as a share of the wash, `shade` how deep their shade is (1: near black but for what faces the light) |
 | `wash` | 0.0 | How much of each cell's own shaded colour lies behind its letter, 0 to 1: surfaces read as solid, letters as their texture |
 | `stroke` | 1.0 | Width of the strokes of loose glyphs that bend in the wind, 0.25 to 1: finer grass of the same height |
+| `sky` | the night | Where the great light stands and what colour it gives, see below |
+| `weather` | none | Rain, snow, wet, lying snow and wind, see below |
+| `deep` | off | Bounced light in large spaces, see below |
+| `shafts` | 0.0 | The great light seen in dust, and lamps glowing in the air; 1 is usual, at most 4 |
+| `open` | none | A hole looked through into a hall, see below |
+| `plants` | off | Plants answer the wind's direction and are trodden down, see below |
 
 Characters need not be one size. Raise `world_grain` for calm, broad surfaces, and set `Batch::fine`
 (`gly_batch_set_fine`) while adding a small or telling thing of the static world, to have it written with the small,
 shape-picked letters of figures. It is lit, misted, hidden and faded as before.
+
+### Day and weather
+
+`Look::sky` moves the great light and parts its colour. `Scene::moonlight` stays its strength and `sky_tint` the colour
+of everything the sky lights.
+
+| `Sky` | Default | |
+|---|---|---|
+| `toward` | `trace::MOON` | The way to the light. Held well above the ground: its longest shadows are about three times a thing's height |
+| `direct` | white | Multiplies what comes straight from it, which shadows take away |
+| `open` | white | Multiplies what comes from all round, which shadows keep |
+| `face` | 1 | How much of its round image shows in water. 0 by day |
+| `clouds` | 0 | Soft shadows drifting over the land |
+
+So a day is high `moonlight`, a warm `direct`, a bluish `open`, a pale `sky_tint` and `face` 0; a `wash` near 1 makes it
+read like ink on paper. Move `toward` a little each frame: the shadows are traced anew in the background and follow a
+fraction of a second behind. A leap of more than five degrees is traced at once, which costs a frame or two.
+
+`Look::weather` is all 0 to begin with. `rain` and `snow` are how much falls; neither falls through a roof. `wet`
+darkens what lies under the sky and lets it shine, `white` lays snow on what looks up, and both are the game's to raise
+and lower over time. `wind` is the way it blows over the ground, its length the strength (1 is hard): it bends what
+bends, slants rain and snow, and carries clouds and mist. For lightning, brighten `sky` for a moment.
+
+### Plants and wind
+
+`Batch::plant` grows a round patch of grass or reeds, a bush or a tree with trunk, boughs, twigs and leaves; the same
+seed gives the same one. It takes the ground to be level, so lay several small patches over a slope.
+
+With `look.plants` on, every loose glyph with a `sway` above 0 leans the way `Weather::wind` blows, more as it blows
+harder. Gusts run over the land with the wind; plants follow late, tall ones slower, and swing past upright when it
+drops. Leaves flutter besides. Whoever walks parts the undergrowth, which rises again within some three seconds:
+`Scene::player` always, others by `renderer.walkers`. Off, all sways as it did before.
+
+```rust
+# use glyphlight::{app::App, glam::{Vec3, vec2, vec3}, mesh::Batch, plants::Plant, renderer::Weather};
+fn garden(world: &mut Batch) {
+    let green = vec3(0.25, 0.42, 0.2);
+    world.plant(Plant::Grass, vec3(64.0, 64.0, 0.0), 12.0, 1, green);
+    world.plant(Plant::Tree, vec3(67.0, 66.0, 0.0), 6.0, 2, green);
+}
+
+fn each_frame(app: &mut App, others: &[Vec3], landed: Option<Vec3>) {
+    app.renderer.look.plants = true;
+    app.renderer.look.weather = Weather { wind: vec2(0.8, 0.3), wet: 1.0, ..Default::default() };
+    app.renderer.walkers.clear();
+    app.renderer.walkers.extend(others);
+    // A foot has come down.
+    if let Some(foot) = landed {
+        app.renderer.ripple(foot, 0.7);
+    }
+}
+```
+
+For a plant of your own, `Batch::sprig` is a `glyph` that also knows how high it is over its root, so that a stalk of
+several characters bends as one, and whether it is a leaf. A `sway` near 0.24 suits grass, 0.13 reeds, 0.03 a tree.
+What stands is still: trunks, boughs and all shadows, for their light is traced once.
+
+### Steps in water
+
+`Renderer::ripple(at, strength)` starts rings where a foot comes down, in open water and in the puddles that `wet` makes
+on `Material::Ground`. They bend what is mirrored and what floats, end at the water's edge and are gone in some three
+seconds; from a strength of 0.3 drops jump up. Call it for every footfall: on dry land nothing is seen. Whoever wades
+leaves a wake if it is called weakly, about 0.25, every fifth of a unit he moves. `at` is the foot, in a pond the point
+on its bed. The newest 32 rings are kept. They go by `Scene::time`, so they stop when it does.
+
+## Halls and caves
+
+Things may stand up to 61 units high. Above 14 the heights of the great light's map are kept a fourth as finely, and the
+view reaches farther in depth; a world with nothing so tall is drawn as before. A tall world loaded whole should start
+some 40 units or more from the origin, or the high parts near its edge are taken to be in the light.
+
+Turn on `look.deep` for what is large and roofed. A coarse second block of probes, 2 units apart, reaching 30 units each
+way and 35 high, then carries the bounced light: a closed hall is dark away from its lamps and openings, what the sun or
+moon falls on through a door lights what is round it, and snow and rain know a roof from far off. It settles over a few
+frames as the camera moves. Make outer walls and roofs a unit or more thick, or light is seen to seep through them.
+
+`app.renderer.lamps` are lights besides the lantern, each `Lamp { at, radius, color }`: the radius up to 32, the colour
+what a surface right at it gets (the lantern's is 2.3, 1.38, 0.6). Set them anew each frame or leave them. The six that
+matter most to the view are obeyed; one that gives way fades over a third of a second. A lamp that stays put is traced
+once; flicker it by its colour or radius, not its place. Figures throw shadows from the lamps near them, except from one
+they hold, within 0.7 of it. Do not shut a lamp inside a solid: its own model is ignored only within 0.4.
+
+`look.shafts` shows the great light in the dust where it comes through doors, windows and broken roofs (with `deep`,
+indoors only), and lets lamps glow in the air.
+
+`Material::Paper` is for screens and paper doors: lamp light passes it, dimly, it glows by what lies behind it, and
+whoever stands between a lamp and the paper is seen on it as a shadow. The sun lights the paper through but does not
+pass to the floor behind.
+
+`Material::Glass` is for windows of the static world. Some of its characters are written and the rest is seen through.
+The great light, the lantern and the lamps come through it in its colour, which falls on floors and figures and is
+bounced; with `look.shafts` above 0 the great light's shafts behind it stand in the air in that colour, with `deep` or
+without. Rain, snow and the open sky stop at it. Light that crosses several panes takes the colour of the first, and
+glass among `layers` only looks like glass. The light's maps take twice the memory from the first pane on.
+
+Water is ground that dips below `mesh::WATER_LEVEL`, a `Material::Water` sheet at that height and characters from
+`water_tile` floating on it, all in the static world; with no such characters in view, nothing is mirrored. The sheet's
+vertex colour is not a colour but the offset from the moon's image, so give a far one where no moon should show. Water
+mirrors the figures in `layers.actors`, what lies in `layers.still`, the static world's solids and the grass and reeds
+at its edge, and these hide one another as seen from the water. The ground hides what is behind it but is not itself
+mirrored. UI, close-ups and other loose glyphs are not mirrored.
+
+`look.open` looks into a hall or under rock. What stands above `height` over the ground within `radius` of `at`
+dissolves by `amount`, its edge soft and still; what is cut away still casts its shadow and stops the rain. Keep the
+radius inside the walls and they stand as a rim, which shows how large the place is.
+
+```rust
+# use glyphlight::{app::App, glam::{vec2, vec3}, renderer::{Lamp, Open}};
+# fn light(app: &mut App, time: f32) {
+let flicker = 1.0 + 0.08 * (time * 11.0).sin() * (time * 7.0).sin();
+app.renderer.lamps =
+    vec![Lamp { at: vec3(52.0, 40.0, 3.0), radius: 18.0, color: vec3(2.3, 1.38, 0.6) * flicker }];
+app.renderer.look.deep = true;
+app.renderer.look.shafts = 1.0;
+app.renderer.look.open = Open { at: vec2(50.0, 40.0), radius: 14.0, height: 9.0, amount: 1.0 };
+# }
+```
+
+## A pointer of your own
+
+While `app.cursor` is Some, it is drawn at the mouse over everything, each character with a dark copy behind it, and the
+system's pointer is hidden. Each `CursorGlyph` has its middle at `offset` window pixels (y up) from the hot spot.
+
+```rust
+# use glyphlight::{app::{App, Cursor, CursorGlyph}, glam::{vec2, vec3}};
+# fn point(app: &mut App) {
+let colour = vec3(0.9, 0.85, 0.7);
+let mark = |x, y, ch, angle| CursorGlyph { offset: vec2(x, y), ch, size: 22.0, angle, color: colour };
+app.cursor = Some(Cursor { glyphs: vec![mark(7.0, -9.0, b'|', 0.6), mark(3.0, -3.0, b'^', 0.6)] });
+# }
+```
 
 ## Fur and hair
 
@@ -130,8 +343,8 @@ b.fur(from, &Fur { length: 0.13, lie: vec3(1.0, 0.0, -1.0), time, ..Default::def
 ```
 
 `Batch::fur` grows a coat on every shape added since `from`, in that shape's own colours. Model the animal anew each frame
-with the same shapes in the same order, and every tuft keeps its place. `lie` is the way it is combed: the longer, the
-flatter, and the quieter the picture. In the static world, grow it on moss or a pelt with `Batch::fine` set.
+with the same shapes in the same order, and every tuft keeps its place. `lie` is the way it is combed: the longer,
+the flatter, and the quieter the picture. In the static world, grow it on moss or a pelt with `Batch::fine` set.
 
 ```rust,ignore
 let roots = scalp(vec3(0.16, 0.16, 0.2), face, 90);          // or your own: (place, way it grows)
@@ -143,8 +356,8 @@ hair.draw(&mut app.layers.actors, dark_red, red, Material::Cloth);
 `Hair` hangs, swings as the head moves and blows in the wind. A mane is a row of roots, a tail a few at one place.
 `stiffness`, `curl`, `thick`, `spread` and `strands` are its fields. Over a coat, add the fur's length to the balls.
 
-Both are thin solids: a tuft is 12 triangles, a strand of straight hair 42. Hair throws shadows, fur leaves that to what it
-grows on. `cargo run --example fur` shows them.
+Both are thin solids: a tuft is 12 triangles, a strand of straight hair 42. Hair throws shadows, fur leaves that to
+what it grows on. `cargo run --example fur` shows them.
 
 ## Fonts
 
@@ -192,11 +405,78 @@ physics.draw_cloth(cape, &mut app.layers.actors, red, Material::Cloth); // each 
 
 A cloth has a `BodyId`, which `remove`, `transform` (its middle), rays and contacts know; the setters of bodies refuse
 it. `move_hold` moves a point held in the air, `release` lets one go. Cloth drapes over bodies and shoves them, lets
-`move_character` through, and passes through itself. Removing the wearer drops the cape. A capsule does not turn with a
-figure's facing, so neither does a cape held to one.
+`move_character` through, and passes through itself. Two cloths lie on one another; if a hold or a fast body drags one
+through the other they part again within some seconds, unless their holds keep them crossed. Removing the wearer drops
+the cape. A capsule does not turn with a figure's facing, so neither does a cape held to one.
 
 It comes to rest only in still air, and a steady wind gives little flutter: vary it. 16 by 16 points is a good size;
 32 by 32 lying on things can take several milliseconds a step, and stretches more when it moves fast.
+
+## Animation
+
+`glyphlight::rig` moves a skeleton and models it into a batch each frame: clips, crossfades and two bone IK, skinned on
+the CPU. A `Rig` comes from a Blender file or is built in code.
+
+```rust
+# use glyphlight::{app::App, glam::{Vec3, Vec3Swizzles}, rig::{Place, Rig}};
+# use std::f32::consts::FRAC_PI_2;
+/// `time` counts what the walk has covered, so that a planted foot stays put at any speed.
+fn walker(app: &mut App, rig: &Rig, at: Vec3, velocity: Vec3, time: &mut f32, moving: &mut f32) {
+    let (Some(idle), Some(walk)) = (rig.clip("idle"), rig.clip("walk")) else { return };
+    // The speed the walk was made for, in units a second.
+    let made_for = 1.0;
+    let speed = velocity.xy().length();
+    *time += app.dt * speed / made_for;
+    // Crossfade over a fifth of a second.
+    *moving += ((speed > 0.1) as u8 as f32 - *moving).clamp(-app.dt * 5.0, app.dt * 5.0);
+    let mut pose = rig.sample(idle, app.frame as f32 / 60.0, true);
+    pose.blend(&rig.sample(walk, *time, true), *moving, rig, None);
+    // A figure faces -y at yaw 0.
+    let yaw = velocity.y.atan2(velocity.x) + FRAC_PI_2;
+    rig.draw(&pose, &Place { pos: at, yaw, scale: 1.0 }, &mut app.layers.actors);
+}
+```
+
+Keep the yaw of the last movement while the figure stands, or it turns to face +x.
+
+- `Pose::blend` with `from: rig.bone("chest")` moves only that bone and what hangs on it: a wave or a strike over
+  walking legs.
+- `Rig::reach(&mut pose, &place, foot, target, pole)` brings a foot to a point, the knee towards `pole`, and keeps the
+  foot turned as it was. For uneven ground, take where the clip has the foot
+  (`rig.bone_at(&pose, &place, foot).translation`), raise the target by the ground's height there, and reach.
+- `Rig::bone_at` is where a bone is in the world: put a lantern at a hand's, or move a cape's held points by the
+  chest's with `Physics::move_hold`.
+- A footfall is a foot bone that was raised and is down again. Call `Renderer::ripple` there, and keep
+  `Renderer::walkers` to where figures other than the player stand.
+- A rig built in code has `add_bone` and `add_part`, the solids of a part modelled round its bone's joint; animate it
+  by writing `pose.bones`, or fill `rig.clips`.
+
+### From Blender
+
+File, Export, glTF 2.0, with:
+
+| Setting | Value |
+|---|---|
+| Format | glTF Binary (`.glb`) |
+| Transform: +Y Up | on |
+| Data, Mesh: Apply Modifiers | off |
+| Data, Skinning | on, Bone Influences 4 |
+| Data, Shape Keys | off |
+| Compression | off: Draco is refused |
+| Animation: mode | Actions |
+| Animation: Always Sample Animations | on |
+| Animation: Set all glTF Animation starting at 0 | on |
+
+- Turn **Preserve Volume** off in the armature modifier: glTF blends bones linearly, and so does the engine.
+- Each action becomes a clip of its name: push it to an NLA track so that it is exported. A clip that loops must end
+  on the pose it began with.
+- A material's name before the first `.` picks the engine's `Material` (`Flesh.skin` is `Flesh`), `Cloth` if it names
+  none. The colour is the base colour times the vertex colour; textures are not read.
+- A mesh may follow an armature or be parented to a bone. Morph targets and a second set of joints are left out.
+- A figure faces -y at `yaw` 0, as it does from Blender's front view. One unit is one Blender unit.
+
+Figures throw shadows while `layers.actors` holds no more than 200,000 triangles, all of them together.
+`tools/figure.py` makes a small figure to start from (`tests/figure.glb`, walking at 1 unit a second).
 
 ## Sound
 

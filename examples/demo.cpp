@@ -45,6 +45,7 @@ struct Demo {
         for (size_t i = 0; i < samples.size(); ++i)
             samples[i] = std::sin(i * 0.09f) * (1.0f - float(i) / samples.size());
         tap = gly_sound_new(samples.data(), samples.size());
+        rigged();
     }
     Demo(const Demo &) = delete;
     Demo &operator=(const Demo &) = delete;
@@ -52,6 +53,21 @@ struct Demo {
         gly_sound_free(tap);
         gly_batch_free(ground);
         gly_physics_free(physics);
+    }
+
+    // The calls of a rig, built by hand here (`gly_rig_load` reads a .glb), drawn into a batch that is not shown.
+    static void rigged() {
+        GlyRig *rig = gly_rig_new();
+        const GlyTransform rest = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}};
+        const int32_t bone = gly_rig_add_bone(rig, "root", -1, rest);
+        GlyBatch *batch = gly_batch_new();
+        gly_batch_block(batch, {0.0f, 0.0f, 0.0f}, {0.1f, 0.1f, 0.3f}, 0.0f, {0.6f, 0.4f, 0.2f}, GLY_MATERIAL_WOOD);
+        gly_rig_add_part(rig, bone, batch);
+        GlyPose *pose = gly_pose_new(rig);
+        gly_pose_draw(pose, rig, {{0.0f, 0.0f, 0.0f}, 0.0f, 1.0f}, batch);
+        gly_pose_free(pose);
+        gly_rig_free(rig);
+        gly_batch_free(batch);
     }
 
     // 0 to 1, the same run every time.

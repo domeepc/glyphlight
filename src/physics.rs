@@ -16,6 +16,8 @@ pub const STEP: f32 = 1.0 / 60.0;
 const BACKLOG: f32 = 0.25;
 /// Contacts kept for a caller who does not read them; the oldest go first.
 const CONTACTS: usize = 1024;
+/// The most a cloth stands off what it lies on, and half of what two keep between them.
+const THICK: f32 = 0.0625;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyId(pub u64);
@@ -184,6 +186,8 @@ impl Physics {
         let mut world = PhysicsWorld::new();
         world.gravity = there(gravity);
         world.integration_parameters.dt = STEP;
+        // Or two cloths that were once pulled into one another stay so: rapier only lets go of them there.
+        world.integration_parameters.soft_bodies.recovery.crossing_repulsion = true;
         Self { world, wind: Vec3::ZERO, backlog: 0.0, contacts: VecDeque::new() }
     }
 
@@ -284,6 +288,8 @@ impl Physics {
         let builder = SoftBodyBuilder::cloth(there(cloth.corner), there(row), there(col), rows, cols)
             .mass(cloth.weight * cloth.across.cross(cloth.down).length())
             .material(material)
+            // Rapier's own is half the way between points, which holds large cloths far apart.
+            .particle_radius((row.length().min(col.length()) * 0.5).min(THICK))
             .user_data(cols as u128 | (cloth.weight.to_bits() as u128) << 32)
             .surface_collider(surface);
         let handle = self.world.insert_soft_body(builder);
@@ -596,6 +602,69 @@ mod tests {
         assert!(touched.contains(&(cloth, ball)) || touched.contains(&(ball, cloth)), "{ground:?} {touched:?}");
         let hit = physics.ray_cast(vec3(5.0, 5.0, 3.0), Vec3::NEG_Z, 9.0).unwrap();
         assert_eq!(hit.body, cloth);
+    }
+
+    /// How often the threads of one cloth go through the weave of the other.
+    fn pierced(physics: &Physics, cloths: [BodyId; 2]) -> usize {
+        let sheets = cloths.map(|c| {
+            let mut batch = Batch::default();
+            physics.draw_cloth(c, &mut batch, Vec3::ONE, Material::Cloth);
+            let front = batch.indices.len() / 2;
+            let corner = |i: &u32| batch.vertices[*i as usize].pos;
+            let triangles: Vec<[Vec3; 3]> =
+                batch.indices[..front].as_chunks::<3>().0.iter().map(|t| t.each_ref().map(corner)).collect();
+            triangles
+        });
+        let through = |[a, b, c]: [Vec3; 3], from: Vec3, to: Vec3| {
+            let normal = (b - a).cross(c - a);
+            let (near, far) = ((from - a).dot(normal), (to - a).dot(normal));
+            let at = from + (to - from) * (near / (near - far));
+            let inside = [(a, b), (b, c), (c, a)].iter().all(|&(p, q)| (q - p).cross(at - p).dot(normal) >= 0.0);
+            near * far < 0.0 && inside
+        };
+        let one_way = |threads: &[[Vec3; 3]], weave: &[[Vec3; 3]]| {
+            let sides = threads.iter().flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)]);
+            sides.map(|(a, b)| weave.iter().filter(|&&t| through(t, a, b)).count()).sum::<usize>()
+        };
+        one_way(&sheets[0], &sheets[1]) + one_way(&sheets[1], &sheets[0])
+    }
+
+    #[test]
+    fn a_cloth_pulled_through_another_comes_free_of_it() {
+        for speed in [1.0, 2.0, 4.0] {
+            let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+            let cloths = [5.0, 5.8].map(|y| square(&mut physics, vec3(5.0, y, 3.0), Vec3::NEG_Z));
+            for cloth in cloths {
+                assert!(physics.hold(cloth, 0, 0, None) && physics.hold(cloth, 8, 0, None));
+            }
+            // There and back.
+            for i in 0..(3.2 / speed / STEP) as usize {
+                let y = 6.6 - (1.6 - i as f32 * speed * STEP).abs();
+                assert!(physics.move_hold(cloths[0], 0, 0, vec3(5.0, y, 3.0)));
+                assert!(physics.move_hold(cloths[0], 8, 0, vec3(6.0, y, 3.0)));
+                physics.step(STEP);
+            }
+            run(&mut physics, 5.0);
+            assert_eq!(pierced(&physics, cloths), 0, "{speed}");
+        }
+    }
+
+    #[test]
+    fn large_cloths_lie_close_on_one_another() {
+        let mut physics = Physics::new(vec3(0.0, 0.0, -9.81));
+        floor(&mut physics);
+        let sheet = |z: f32| Cloth {
+            corner: vec3(5.0, 5.0, z),
+            across: Vec3::X * 3.0,
+            down: Vec3::Y * 3.0,
+            cols: 12,
+            rows: 12,
+            ..Default::default()
+        };
+        let [low, high] = [0.4, 0.8].map(|z| physics.add_cloth(&sheet(z)));
+        run(&mut physics, 4.0);
+        let gap = physics.cloth_point(high, 6, 6).unwrap().z - physics.cloth_point(low, 6, 6).unwrap().z;
+        assert!(gap > 0.05 && gap < 0.15, "{gap}");
     }
 
     #[test]

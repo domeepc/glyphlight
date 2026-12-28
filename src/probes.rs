@@ -1,8 +1,11 @@
 //! The light that comes back off what the lantern hits, and how much sky reaches a place: a block of
 //! probes on a world grid round the camera. Each remembers what its rays hit, so that a frame only
-//! relights those points; new rays are cast only for the rows that walking brings in.
-use super::trace::{Bvh, bands, lantern_seen, reaching};
+//! relights those points; new rays are cast only for the rows that walking brings in. A second, coarse block
+//! (`Probes::deep`) serves halls and caves, and does a bounded part of its work each frame.
+use super::lamps::Lit;
+use super::trace::{Bvh, LANTERN_FAR, bands, map_light, reaching};
 use glam::{IVec2, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
+use std::borrow::Borrow;
 
 /// Probes along each side of the block, and layers of them.
 pub const SIDE: usize = 48;
@@ -10,9 +13,66 @@ pub const LAYERS: usize = 6;
 /// Ground units between probes, and height between layers.
 pub const STEP: f32 = 0.5;
 pub const RISE: f32 = 0.6;
+/// The coarse block: probes along each side, layers, and the ground units and height between them.
+pub const DEEP_SIDE: usize = 32;
+pub const DEEP_LAYERS: usize = 18;
+pub const DEEP_STEP: f32 = 2.0;
+pub const DEEP_RISE: f32 = 2.0;
+/// Layers side by side in its image; the rest lie below.
+pub const DEEP_ACROSS: usize = 9;
 /// Rays from each probe: the first half upward, the second the same downward.
 const RAYS: usize = 16;
-const REACH: f32 = 4.0;
+
+/// The size and pace of a block.
+struct Shape {
+    side: usize,
+    layers: usize,
+    across: usize,
+    step: f32,
+    rise: f32,
+    /// How far its rays go.
+    reach: f32,
+    /// How far from a change a column is traced anew, and how far past a lamp's light it is relit.
+    near: f32,
+    /// Columns new to the block and stale ones traced in a frame, in each row.
+    fresh: usize,
+    again: usize,
+    /// A column is relit every this many frames; and by all but the lantern, every this many.
+    turns: usize,
+    other_turns: usize,
+}
+
+const FINE: Shape = Shape {
+    side: SIDE,
+    layers: LAYERS,
+    across: LAYERS,
+    step: STEP,
+    rise: RISE,
+    reach: 4.0,
+    near: 4.0,
+    fresh: SIDE,
+    again: 6,
+    turns: 1,
+    other_turns: 4,
+};
+
+const DEEP: Shape = Shape {
+    side: DEEP_SIDE,
+    layers: DEEP_LAYERS,
+    across: DEEP_ACROSS,
+    step: DEEP_STEP,
+    rise: DEEP_RISE,
+    // To the roof of the highest hall, or the sky would be seen through it.
+    reach: 100.0,
+    near: 16.0,
+    fresh: 2,
+    again: 1,
+    turns: 8,
+    other_turns: 8,
+};
+
+/// What reaches a point that faces `normal` from all but the lantern.
+pub(super) type Others<'a> = &'a (dyn Fn(Vec3, Vec3) -> Vec3 + Sync);
 /// What the ground gives back.
 const SOIL: Vec3 = vec3(0.24, 0.19, 0.13);
 
@@ -25,6 +85,8 @@ struct Hit {
 
 #[derive(Clone, Copy, Default)]
 struct Probe {
+    /// The bounce of all but the lantern, kept between the frames that ask it.
+    other: Vec3,
     hits: [Option<Hit>; RAYS],
     open: f32,
     /// Shut in a trunk or a wall: it takes its neighbours' light instead.
@@ -33,19 +95,29 @@ struct Probe {
     light: Vec4,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Column {
     /// The world cell these probes stand in.
     cell: Option<IVec2>,
-    probes: [Probe; LAYERS],
+    /// A chunk has come or gone near it.
+    stale: bool,
+    probes: Vec<Probe>,
 }
 
-/// Columns lie by world cell modulo `SIDE`, so that one keeps its place while the block moves.
-#[derive(Default)]
+/// Columns lie by world cell modulo the side, so that one keeps its place while the block moves.
 pub struct Probes {
+    shape: &'static Shape,
     columns: Vec<Column>,
     time: f32,
+    frame: usize,
     pub(super) texels: Vec<u8>,
+}
+
+impl Default for Probes {
+    /// The fine block.
+    fn default() -> Self {
+        Self { shape: &FINE, columns: Vec::new(), time: 0.0, frame: 0, texels: Vec::new() }
+    }
 }
 
 fn ray(i: usize) -> Vec3 {
@@ -56,14 +128,14 @@ fn ray(i: usize) -> Vec3 {
     vec3(turn.cos() * level, turn.sin() * level, if i < RAYS / 2 { z } else { -z })
 }
 
-fn trace(trees: &[&Bvh], from: Vec3) -> Probe {
+fn trace(trees: &[&Bvh], from: Vec3, reach: f32) -> Probe {
     let mut probe = Probe { open: 1.0, ..Default::default() };
     let mut close = 0;
     for i in 0..RAYS {
         let dir = ray(i);
         // The ground is the plane at height 0.
         let ground = if dir.z < 0.0 { from.z / -dir.z } else { f32::INFINITY };
-        let mut far = REACH.min(ground);
+        let mut far = reach.min(ground);
         let mut met = None;
         for t in trees {
             met = t.hit(from, dir, 0.0, &mut far).or(met);
@@ -73,7 +145,7 @@ fn trace(trees: &[&Bvh], from: Vec3) -> Probe {
                 let n = t.normal();
                 Some((if n.dot(dir) > 0.0 { -n } else { n }, t.color() * 1.5))
             }
-            None => (ground < REACH).then_some((Vec3::Z, SOIL)),
+            None => (ground < reach).then_some((Vec3::Z, SOIL)),
         };
         probe.hits[i] = surface.map(|(normal, albedo)| {
             close += (met.is_some() && far < 0.6) as usize;
@@ -87,6 +159,23 @@ fn trace(trees: &[&Bvh], from: Vec3) -> Probe {
     probe
 }
 
+/// What the lamps give a point that faces `normal`.
+pub(super) fn from_lamps(lamps: &[Lit], at: Vec3, normal: Vec3) -> Vec3 {
+    let mut sum = Vec3::ZERO;
+    for lamp in lamps {
+        let to = lamp.at - at;
+        let square = normal.dot(to);
+        let d2 = to.length_squared();
+        if square <= 0.0 || d2 >= lamp.radius * lamp.radius {
+            continue;
+        }
+        let d = d2.sqrt();
+        let seen = map_light(lamp.map, -to / d, d, lamp.reach);
+        sum += lamp.color * ((1.0 - d / lamp.radius).powf(1.7) * square / d.max(0.001)) * seen;
+    }
+    sum
+}
+
 /// The mean light the lantern gets back to a probe off what its rays hit.
 fn bounce(probe: &Probe, map: &[u8], (from, radius, color): (Vec3, f32, Vec3)) -> Vec3 {
     let mut sum = Vec3::ZERO;
@@ -98,68 +187,146 @@ fn bounce(probe: &Probe, map: &[u8], (from, radius, color): (Vec3, f32, Vec3)) -
             continue;
         }
         let d = d2.sqrt();
-        let seen = lantern_seen(map, -to / d, d);
-        sum += hit.albedo * ((1.0 - d / radius).powf(1.7) * square / d * seen);
+        let seen = map_light(map, -to / d, d, LANTERN_FAR);
+        sum += hit.albedo * ((1.0 - d / radius).powf(1.7) * square / d) * seen;
     }
     sum * color / RAYS as f32
 }
 
 impl Probes {
+    /// The coarse block.
+    pub(super) fn deep() -> Self {
+        Self { shape: &DEEP, ..Default::default() }
+    }
+
     /// The next `update` keeps nothing of the light so far.
     pub fn forget(&mut self) {
         self.time = f32::NEG_INFINITY;
     }
 
-    /// Traces the columns that are new round `centre`, relights all, and gives the image of them,
-    /// `SIDE * LAYERS` wide and `SIDE` high: RGB the square root of the bounce, A the open sky.
-    pub fn update(&mut self, trees: &[Bvh], map: &[u8], centre: Vec2, lamp: (Vec3, f32, Vec3), time: f32) -> &[u8] {
+    /// Has the columns whose rays can reach a square of ground traced anew, a few each frame.
+    pub fn stale(&mut self, lo: Vec2, hi: Vec2) {
+        let Shape { step, near, .. } = *self.shape;
+        for column in &mut self.columns {
+            let Some(cell) = column.cell else { continue };
+            let at = (cell.as_vec2() + 0.5) * step;
+            column.stale |= at.cmpge(lo - near).all() && at.cmple(hi + near).all();
+        }
+    }
+
+    /// Traces the columns that are new round `centre`, relights them, and gives the image of them,
+    /// `side * across` wide: RGB the square root of the bounce, A the open sky.
+    pub fn update<T: Borrow<Bvh> + Sync>(
+        &mut self,
+        trees: &[T],
+        map: &[u8],
+        centre: Vec2,
+        lamp: (Vec3, f32, Vec3),
+        time: f32,
+    ) -> &[u8] {
+        self.update_with(trees, map, centre, lamp, None, time)
+    }
+
+    /// `update`, with what reaches the probes' hits from all but the lantern.
+    pub(super) fn update_with<T: Borrow<Bvh> + Sync>(
+        &mut self,
+        trees: &[T],
+        map: &[u8],
+        centre: Vec2,
+        lamp: (Vec3, f32, Vec3),
+        others: Option<Others>,
+        time: f32,
+    ) -> &[u8] {
+        let shape = self.shape;
+        let Shape { side, layers, across, .. } = *shape;
         // Eases a fifth of the way each sixtieth of a second, whatever the frame rate. After `forget`, all of it.
         let since = time - self.time;
-        let ease = if since.is_finite() { 1.0 - 0.8f32.powf(since.clamp(0.0, 0.25) * 60.0) } else { 1.0 };
+        let ease =
+            if since.is_finite() { 1.0 - 0.8f32.powf(since.clamp(0.0, 0.25) * 60.0 * shape.turns as f32) } else { 1.0 };
         self.time = time;
-        self.columns.resize(SIDE * SIDE, Column::default());
-        self.texels.resize(SIDE * SIDE * LAYERS * 4, 0);
-        let first = (centre / STEP).floor().as_ivec2() - SIDE as i32 / 2;
-        let all: Vec<&Bvh> = trees.iter().collect();
-        bands(&mut self.columns, SIDE, |row, columns| {
+        self.frame += 1;
+        let frame = self.frame;
+        self.columns.resize(side * side, Column::default());
+        // With nothing held yet, or after `forget`, all is done in one go.
+        let whole = !since.is_finite() || self.columns.iter().all(|c| c.cell.is_none());
+        let width = side * across;
+        self.texels.resize(width * side * layers.div_ceil(across) * 4, 0);
+        let first = (centre / shape.step).floor().as_ivec2() - side as i32 / 2;
+        let all: Vec<&Bvh> = trees.iter().map(Borrow::borrow).collect();
+        bands(&mut self.columns, side, |row, columns| {
+            let (mut new, mut again) = (0, 0);
             for (x, column) in columns.iter_mut().enumerate() {
                 let slot = ivec2(x as i32, row as i32);
-                let cell = first + (slot - first).rem_euclid(IVec2::splat(SIDE as i32));
-                let at = (cell.as_vec2() + 0.5) * STEP;
-                let fresh = column.cell != Some(cell);
-                if fresh {
-                    let near = reaching(&all, at - REACH, at + REACH);
-                    let probes = std::array::from_fn(|k| trace(&near, at.extend((k as f32 + 0.5) * RISE)));
-                    (column.cell, column.probes) = (Some(cell), probes);
+                let cell = first + (slot - first).rem_euclid(IVec2::splat(side as i32));
+                let at = (cell.as_vec2() + 0.5) * shape.step;
+                let fresh = column.cell != Some(cell) && (whole || new < shape.fresh);
+                if fresh || (column.stale && again < shape.again) {
+                    new += fresh as usize;
+                    again += !fresh as usize;
+                    let near = reaching(&all, at - shape.reach, at + shape.reach);
+                    let mut probes: Vec<Probe> = (0..layers)
+                        .map(|k| trace(&near, at.extend((k as f32 + 0.5) * shape.rise), shape.reach))
+                        .collect();
+                    // What was lit eases on to what the new rays find.
+                    if !fresh {
+                        for (new, old) in probes.iter_mut().zip(&column.probes) {
+                            (new.light, new.other) = (old.light, old.other);
+                        }
+                    }
+                    (column.cell, column.probes, column.stale) = (Some(cell), probes, false);
                 }
-                let lamp_near = lamp.1 > 0.0 && at.distance(vec2(lamp.0.x, lamp.0.y)) < lamp.1 + REACH;
+                if !fresh && !whole && !(x + row + frame).is_multiple_of(shape.turns) {
+                    continue;
+                }
+                let lamp_near = lamp.1 > 0.0 && at.distance(vec2(lamp.0.x, lamp.0.y)) < lamp.1 + shape.near;
+                let due =
+                    fresh || whole || (x + row + frame / shape.turns).is_multiple_of(shape.other_turns / shape.turns);
                 for probe in &mut column.probes {
                     let back = if lamp_near { bounce(probe, map, lamp) } else { Vec3::ZERO };
-                    let now = back.extend(probe.open);
+                    match others {
+                        None => probe.other = Vec3::ZERO,
+                        Some(others) if due => {
+                            let hits = probe.hits.iter().flatten();
+                            probe.other = hits.map(|h| h.albedo * others(h.pos, h.normal)).sum::<Vec3>() / RAYS as f32;
+                        }
+                        Some(_) => {}
+                    }
+                    let now = (back + probe.other).extend(probe.open);
                     probe.light = if fresh { now } else { probe.light.lerp(now, ease) };
                 }
             }
         });
-        for y in 0..SIDE {
-            for x in 0..SIDE {
-                for k in 0..LAYERS {
-                    let at = |x: usize, y: usize| &self.columns[y % SIDE * SIDE + x % SIDE].probes[k];
-                    let probe = at(x, y);
+        for y in 0..side {
+            for x in 0..side {
+                for k in 0..layers {
+                    let at = |x: usize, y: usize| self.columns[y % side * side + x % side].probes.get(k);
+                    // A column that has yet to be traced reads as it was.
+                    let Some(probe) = at(x, y) else { continue };
                     let mut light = probe.light;
                     if probe.buried {
-                        let by = [at(x + 1, y), at(x + SIDE - 1, y), at(x, y + 1), at(x, y + SIDE - 1)];
-                        let clear: Vec<Vec4> = by.iter().filter(|p| !p.buried).map(|p| p.light).collect();
+                        let by = [at(x + 1, y), at(x + side - 1, y), at(x, y + 1), at(x, y + side - 1)];
+                        let clear: Vec<Vec4> = by.iter().flatten().filter(|p| !p.buried).map(|p| p.light).collect();
                         if !clear.is_empty() {
                             light = clear.iter().sum::<Vec4>() / clear.len() as f32;
                         }
                     }
                     let [r, g, b] = light.truncate().to_array().map(|c| c.min(1.0).sqrt());
                     let texel = [r, g, b, light.w].map(|c| (c * 255.0 + 0.5) as u8);
-                    self.texels[(y * SIDE * LAYERS + k * SIDE + x) * 4..][..4].copy_from_slice(&texel);
+                    let place = (k / across * side + y) * width + k % across * side + x;
+                    self.texels[place * 4..][..4].copy_from_slice(&texel);
                 }
             }
         }
         &self.texels
+    }
+
+    /// The open sky over the ground at `p`, by the nearest probe of the lowest layer. All where none is.
+    pub(super) fn open_over(&self, p: Vec2) -> f32 {
+        let side = self.shape.side as i32;
+        let cell = (p / self.shape.step).floor().as_ivec2();
+        let slot = cell.rem_euclid(IVec2::splat(side));
+        let column = self.columns.get((slot.y * side + slot.x) as usize).filter(|c| c.cell == Some(cell));
+        column.and_then(|c| c.probes.first()).map_or(1.0, |p| p.light.w)
     }
 }
 
@@ -185,10 +352,10 @@ mod tests {
     fn a_probe_keeps_its_slot_as_the_block_moves() {
         let mut probes = Probes::default();
         let off = (Vec3::ZERO, 0.0, Vec3::ONE);
-        probes.update(&[], &[], Vec2::ZERO, off, 0.0);
+        probes.update::<Bvh>(&[], &[], Vec2::ZERO, off, 0.0);
         let p = vec2(3.2, -1.1);
         let cell = over(&probes, p).cell;
-        probes.update(&[], &[], vec2(2.0, 1.0), off, 0.1);
+        probes.update::<Bvh>(&[], &[], vec2(2.0, 1.0), off, 0.1);
         assert_eq!(over(&probes, p).cell, cell);
         assert_eq!(cell, Some(ivec2(6, -3)));
     }
@@ -213,11 +380,58 @@ mod tests {
     }
 
     #[test]
+    fn probes_near_a_new_roof_learn_of_it_and_the_others_keep_what_they_have() {
+        let roof = [block(vec3(0.0, 0.0, 2.0), vec3(2.0, 2.0, 0.1), Vec3::ONE)];
+        let off = (Vec3::ZERO, 0.0, Vec3::ONE);
+        let mut probes = Probes::default();
+        probes.update::<Bvh>(&[], &[], Vec2::ZERO, off, 0.0);
+        probes.update(&roof, &[], Vec2::ZERO, off, 0.1);
+        assert_eq!(over(&probes, vec2(0.2, 0.2)).probes[1].open, 1.0);
+        probes.stale(vec2(-2.0, -2.0), vec2(2.0, 2.0));
+        // A few columns of a row each frame.
+        for frame in 2..40 {
+            probes.update(&roof, &[], Vec2::ZERO, off, frame as f32 * 0.1);
+        }
+        assert!(over(&probes, vec2(0.2, 0.2)).probes[1].open <= 0.5);
+        assert!(probes.columns.iter().all(|c| !c.stale));
+    }
+
+    #[test]
     fn open_sky_is_whole_in_the_open_and_less_under_a_roof() {
         let roof = [block(vec3(0.0, 0.0, 2.0), vec3(2.0, 2.0, 0.1), Vec3::ONE)];
         let mut probes = Probes::default();
         probes.update(&roof, &[], Vec2::ZERO, (Vec3::ZERO, 0.0, Vec3::ONE), 0.0);
         assert!(over(&probes, vec2(0.2, 0.2)).probes[1].open <= 0.5);
         assert_eq!(over(&probes, vec2(8.0, 8.0)).probes[1].open, 1.0);
+    }
+
+    #[test]
+    fn coarse_probes_are_dark_in_a_closed_box_and_lit_near_an_opening() {
+        // A hall 20 wide and 20 high, then the same with a doorway in one wall and a lamp outside it.
+        let wall = |centre: Vec3, half: Vec3| block(centre, half, Vec3::splat(0.5));
+        let mut walls = vec![
+            wall(vec3(-10.0, 0.0, 10.0), vec3(0.5, 10.5, 10.0)),
+            wall(vec3(0.0, -10.0, 10.0), vec3(10.5, 0.5, 10.0)),
+            wall(vec3(0.0, 10.0, 10.0), vec3(10.5, 0.5, 10.0)),
+            wall(vec3(0.0, 0.0, 20.0), vec3(10.5, 10.5, 0.5)),
+        ];
+        let sun = |at: Vec3, _: Vec3| if at.x > 4.0 && at.y.abs() < 3.0 { Vec3::ONE } else { Vec3::ZERO };
+        let off = (Vec3::ZERO, 0.0, Vec3::ONE);
+        let lit = |walls: &[Bvh], others: Option<Others>| {
+            let mut probes = Probes::deep();
+            probes.update_with(walls, &[], Vec2::ZERO, off, others, 0.0);
+            let at = |p: Vec2| {
+                let slot = (p / DEEP_STEP).floor().as_ivec2().rem_euclid(IVec2::splat(DEEP_SIDE as i32));
+                probes.columns[slot.y as usize * DEEP_SIDE + slot.x as usize].probes[1].light
+            };
+            (at(vec2(-6.0, 0.0)), at(vec2(7.0, 0.0)))
+        };
+        walls.push(wall(vec3(10.0, 0.0, 10.0), vec3(0.5, 10.5, 10.0)));
+        let (far, near) = lit(&walls, None);
+        assert!(far.w == 0.0 && near.w == 0.0 && near.x == 0.0, "{far} {near}");
+        walls.truncate(4);
+        walls.push(wall(vec3(10.0, 0.0, 12.0), vec3(0.5, 10.5, 8.0)));
+        let (far, near) = lit(&walls, Some(&sun));
+        assert!(near.w > 0.0 && near.x > far.x + 0.02, "{far} {near}");
     }
 }

@@ -8,7 +8,8 @@ pub const AWAY: Vec2 = Vec2::new(std::f32::consts::FRAC_1_SQRT_2, std::f32::cons
 
 /// World units visible from the bottom to the top of the window.
 const VIEW_UNITS: f32 = 10.5;
-/// The tallest anything standing may be: what is off the window is culled, and mirrored, by this height.
+/// The height that what is off the window is culled, and mirrored, by. A chunk of the world that stands higher is
+/// culled by its own.
 pub const TALL: f32 = 8.0;
 
 #[derive(Clone, Copy)]
@@ -58,10 +59,15 @@ impl Camera {
 
     /// Whether anything standing on the ground within `radius` of `p` can reach the window.
     pub fn sees(&self, p: Vec2, radius: f32) -> bool {
+        self.sees_up_to(p, radius, TALL)
+    }
+
+    /// `sees`, for what stands `tall`.
+    pub(crate) fn sees_up_to(&self, p: Vec2, radius: f32, tall: f32) -> bool {
         let px = self.project(p.extend(0.0));
         let r = radius * self.pixels_per_unit();
         // Tall trees below the window still reach up into it.
-        let tall = TALL * self.pixels_per_unit();
+        let tall = tall * self.pixels_per_unit();
         px.x > -r && px.x < self.screen.x + r && px.y > -r - tall && px.y < self.screen.y + r
     }
 }

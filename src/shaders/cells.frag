@@ -6,7 +6,7 @@ uniform sampler2D tex2; // solid depth
 
 const float LEVELS = 16.0;
 // Rows of `mesh::Material`.
-const float WATER = 2.0, GLOW = 6.0;
+const float WATER = 2.0, GLOW = 6.0, BONE = 7.0, GLASS = 9.0;
 
 void main() {
     vec2 at = (gl_FragCoord.xy + u_cell.zw) / u_cell.xy;
@@ -20,7 +20,10 @@ void main() {
     float bright = pow(min(peak, 1.0), 0.6);
     // Neighbouring characters cross-fade near the step, so a small change of light does not swap them.
     float x = bright * LEVELS + (hash(id) - 0.5) * 3.0;
-    float row = TEXT_ROWS + floor(c.a * 16.0 + 0.5) - 1.0;
+    // Bone is written with Glow's row, and what comes after it takes its place: the atlas has no row to spare, and
+    // a taller one would move every letter by a hair. So glass is written with Paper's.
+    float material = floor(c.a * 16.0 + 0.5) - 1.0;
+    float row = TEXT_ROWS + material - float(material >= BONE) - float(material == GLASS);
 
     vec2 in_cell = fract(at);
     vec2 glyph = vec2(in_cell.x, 1.0 - in_cell.y);
@@ -38,7 +41,6 @@ void main() {
                     textureLod(tex0, (vec2(levels.y, row) + glyph) * to_uv, lod).r,
                     smoothstep(0.75, 1.0, fract(x)));
     ink *= inside;
-    float material = floor(c.a * 16.0 + 0.5) - 1.0;
     // The water's own letters are faint: the ones floating on it are what is read.
     if (material == WATER) ink *= 0.45;
     vec3 color = min(c.rgb, 1.0) * 0.22 + c.rgb / peak * bright * ink;
@@ -50,5 +52,5 @@ void main() {
     }
     // Alpha marks what glows, for `bloom.frag`.
     float glows = material == GLOW ? 1.0 : 0.0;
-    frag = vec4(grade(color, gl_FragDepth * 2.0 - 1.0, 0.82), glows);
+    frag = vec4(grade(color, (gl_FragDepth * 2.0 - 1.0) * u_tall.y, 0.82), glows);
 }

@@ -9,10 +9,13 @@ from C, C++ and any language that can call C.
   light that bounces off what it falls on.
 - **Bloom** round everything that gives off light.
 - **Volumetric fog**: ground mist that the lantern shines into, with shadows in it.
+- **Coloured glass**: light comes through it in its colour, with shafts behind it.
 - **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
 - **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, scenery as a mesh, a character that
   walks, rays, contacts.
-- Water with reflections, text in four faces, a sound mixer, keyboard, mouse and gamepad.
+- **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
+- **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
+- Water with reflections and rings from every step, text in four faces, a sound mixer, keyboard, mouse and gamepad.
 
 ## Try it
 
@@ -20,14 +23,15 @@ from C, C++ and any language that can call C.
 cargo run --example demo
 ```
 
-Walk with WASD or the arrows, drop a ball with Space. `--example fur` shows fur and hair. Building needs Rust, a C compiler and libclang.
+Walk with WASD or the arrows, drop a ball with Space. `--example fur` shows fur and hair. Building needs Rust, a C compiler
+and libclang.
 
 ## Use it
 
 From Rust, in `Cargo.toml`:
 
 ```toml
-glyphlight = "0.1"
+glyphlight = "0.2"
 ```
 
 Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are
@@ -36,7 +40,8 @@ examples in [C++](examples/demo.cpp) and [Python](examples/physics.py).
 ## What it does not do
 
 - There is one style, characters, and one camera angle.
-- The light is one lantern and one moon in a fixed direction. Things made of `Glow` shine and bloom but light nothing.
+- The light is a lantern, up to six lamps and one great light, sun or moon. Things made of `Glow` shine and bloom but
+  light nothing.
 - Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
 - The world must lie between 0 and 1024 in x and y.
 - Gamepads work on Linux only.

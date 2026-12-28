@@ -21,10 +21,17 @@ pub enum Material {
     Glow,
     /// Pale of itself as `Glow` is, with no halo.
     Bone,
+    /// Lets lamp light through, dimly, and glows on its far side by what is behind it.
+    Paper,
+    /// Seen through, and lets every light through in its own colour, darker where that is dark.
+    Glass,
 }
 
 /// Added to `Vertex::material` of what a batch marks `fine`.
 pub const FINE: f32 = 16.0;
+
+/// What `Batch::sprig` packs into `Glyph::ch` is counted in these, above every face's characters.
+pub const SPRIG: f32 = 1024.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -116,6 +123,16 @@ impl Batch {
 
     pub fn glyph(&mut self, pos: Vec3, ch: u8, size: f32, angle: f32, sway: f32, color: Vec3) {
         self.glyphs.push(Glyph { pos, color, ch: ch as f32, size, angle, sway });
+    }
+
+    /// `glyph` for a part of a plant that hangs together: `up` is how high `pos` is over the root, 0 to 63, so that
+    /// with `Look::plants` all of it bends as one, and a `leaf` flutters besides. It packs both into `ch`, as
+    /// `glyph.vert` unpacks them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprig(&mut self, pos: Vec3, ch: u8, size: f32, angle: f32, sway: f32, color: Vec3, up: f32, leaf: bool) {
+        self.glyph(pos, ch, size, angle, sway, color);
+        let above = 2 * (up.clamp(0.0, 63.0) * 16.0) as u32 + leaf as u32;
+        self.glyphs.last_mut().unwrap().ch += SPRIG * above as f32;
     }
 
     pub(crate) fn vertex(&mut self, pos: Vec3, normal: Vec3, color: Vec3, material: Material) {

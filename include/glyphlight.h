@@ -26,12 +26,39 @@ enum GlyMaterial
   GLY_MATERIAL_GLOW,
   // Pale of itself as `Glow` is, with no halo.
   GLY_MATERIAL_BONE,
+  // Lets lamp light through, dimly, and glows on its far side by what is behind it.
+  GLY_MATERIAL_PAPER,
+  // Seen through, and lets every light through in its own colour, darker where that is dark.
+  GLY_MATERIAL_GLASS,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
 typedef enum GlyMaterial GlyMaterial;
 #else
 typedef uint32_t GlyMaterial;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// What `Batch::plant` plants.
+enum GlyPlant
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // A round patch of grass; its size is the radius.
+  GLY_PLANT_GRASS,
+  // A round stand of reeds, some 1.5 high; its size is the radius.
+  GLY_PLANT_REEDS,
+  // A low bush; its size is the height.
+  GLY_PLANT_BUSH,
+  // Trunk and boughs of wood, twigs and leaves; its size is the height.
+  GLY_PLANT_TREE,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyPlant GlyPlant;
+#else
+typedef uint32_t GlyPlant;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -289,6 +316,13 @@ typedef struct GlyHair GlyHair;
 
 typedef struct GlyPhysics GlyPhysics;
 
+// One transform for each bone of a rig, in the rig's order.
+typedef struct GlyPose GlyPose;
+
+// A skeleton, the solids that hang on it and the clips that move it. Its figures are drawn into `Layers::actors`,
+// where all figures together throw shadows only up to 200,000 triangles.
+typedef struct GlyRig GlyRig;
+
 // What window `gly_run` opens.
 typedef struct GlyConfig {
   // NUL terminated, copied. NULL means "glyphlight".
@@ -390,6 +424,56 @@ typedef struct GlyLook {
   struct GlyVec3 lamp_tint;
   struct GlyVec3 sky_tint;
 } GlyLook;
+
+// The great light of the sky, sun or moon. `moonlight` in `GlyScene` is its strength. The usual is `toward`
+// (-0.76, 0.08, 0.64), `direct` and `open` 1, `face` 1 and `clouds` 0.
+typedef struct GlySky {
+  // The way to the light, in the world. Held well above the ground.
+  struct GlyVec3 toward;
+  // Multiplies what comes straight from it, which shadows take away.
+  struct GlyVec3 direct;
+  // Multiplies what comes from all round, which shadows keep.
+  struct GlyVec3 open;
+  // How much of its round image shows in water, 0 to 1.
+  float face;
+  // Shadows of clouds drifting over the land, 0 to 1.
+  float clouds;
+} GlySky;
+
+// All zero is a still, dry night.
+typedef struct GlyWeather {
+  // How much is falling, 0 to 1.
+  float rain;
+  float snow;
+  // How wet what lies under the sky is, 0 to 1.
+  float wet;
+  // How far snow lies on it, 0 to 1.
+  float white;
+  // The way the wind blows over the ground, its length the strength, at most 2.
+  struct GlyVec2 wind;
+} GlyWeather;
+
+// A light besides the lantern.
+typedef struct GlyLamp {
+  struct GlyVec3 at;
+  // How far it reaches, 0 to 32. 0 is out.
+  float radius;
+  // What a surface right at it gets, each part 0 to 16: the lantern's is (2.3, 1.38, 0.6).
+  struct GlyVec3 color;
+} GlyLamp;
+
+// One character of the cursor, see `gly_set_cursor`.
+typedef struct GlyCursorGlyph {
+  // Where its middle lies from the pointer, in window pixels, y up.
+  struct GlyVec2 offset;
+  // A character from 32 to 127.
+  uint32_t ch;
+  // Height in window pixels, 1 to 256.
+  float size;
+  // Radians anticlockwise.
+  float angle;
+  struct GlyVec3 color;
+} GlyCursorGlyph;
 
 // One corner of a mesh. `material` is a `GlyMaterial`.
 typedef struct GlyVertex {
@@ -507,6 +591,20 @@ typedef struct GlyContact {
   bool started;
 } GlyContact;
 
+// Where a bone is in its parent: scaled, then turned, then moved.
+typedef struct GlyTransform {
+  struct GlyVec3 position;
+  struct GlyQuat rotation;
+  struct GlyVec3 scale;
+} GlyTransform;
+
+// Where a figure stands: `yaw` radians about the vertical, `scale` 0.001 to 1000.
+typedef struct GlyPlace {
+  struct GlyVec3 position;
+  float yaw;
+  float scale;
+} GlyPlace;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -541,6 +639,19 @@ bool gly_load_world(struct GlyApp *app,
                     const struct GlyChunk *chunks,
                     size_t n);
 
+// Adds one chunk to the world while it is played, for a world too large to load at once, and writes to `key` what
+// to remove or fade it by. All is copied. x and y may run from -5000 to 5000. From the first call until the next
+// `gly_load_world` light is traced only round the camera: add chunks well before they come into view. False, and
+// nothing changed, on bad input.
+bool gly_add_chunk(struct GlyApp *app,
+                   const struct GlyChunk *chunk,
+                   size_t *key);
+
+// Takes a chunk out of the world, by its key from `gly_add_chunk` or its index in the last `gly_load_world`. A key
+// that holds nothing does nothing; a key may be given out again. False on a null app.
+bool gly_remove_chunk(struct GlyApp *app,
+                      size_t key);
+
 // One of the four batches rebuilt each frame (a `GlyLayer`), empty as the frame begins. Borrowed: good only inside
 // this callback, never to be freed. NULL on bad input.
 struct GlyBatch *gly_layer(struct GlyApp *app,
@@ -563,6 +674,14 @@ bool gly_set_grain(struct GlyApp *app,
 bool gly_set_world_grain(struct GlyApp *app,
                          float size);
 
+// Sets how figures are written and lit from now on, apart from the world: `grain` the size of their characters
+// beside `gly_set_grain`, from 0.5 to 2; `wash` the share of `gly_set_wash` behind them, 0 to 1; `shade` how deep
+// their shade is, 0 to 1. 1, 1 and 0 are usual. False, and nothing changed, on bad input.
+bool gly_set_figures(struct GlyApp *app,
+                     float grain,
+                     float wash,
+                     float shade);
+
 // Sets how much of each cell's own shaded colour lies behind its letter from now on, from 0, the usual, to 1.
 // False, and nothing changed, on bad input.
 bool gly_set_wash(struct GlyApp *app,
@@ -582,13 +701,73 @@ bool gly_set_slice(struct GlyApp *app,
                    float angle,
                    float apart);
 
+// Sets the great light from now on: where it stands and what colour it gives. Its shadows are traced anew as it
+// moves, a little each frame, or all at once after a leap. False, and nothing changed, on bad input.
+bool gly_set_sky(struct GlyApp *app,
+                 const struct GlySky *settings);
+
+// Sets the weather from now on. False, and nothing changed, on bad input.
+bool gly_set_weather(struct GlyApp *app, const struct GlyWeather *settings);
+
+// Turns on bounced light in large spaces from now on: a closed hall or cave is dark away from its lamps and
+// openings, and the great light bounces off what it falls on. Off at the start. False, and nothing changed, on bad
+// input.
+bool gly_set_deep(struct GlyApp *app,
+                  bool on);
+
+// Sets how strongly the great light is seen in the dust where it comes in, and lamps glow in the air, from now on:
+// 0 is none, as at the start, 1 usual, at most 4. False, and nothing changed, on bad input.
+bool gly_set_shafts(struct GlyApp *app,
+                    float strength);
+
+// Looks into a hall or under rock from now on: what stands above `height` over the ground within `radius` of
+// (`x`, `y`) dissolves, by `amount` from 0 (none, as at the start) to 1. It still casts its shadow and stops the
+// rain. False, and nothing changed, on bad input.
+bool gly_set_open(struct GlyApp *app,
+                  float x,
+                  float y,
+                  float radius,
+                  float height,
+                  float amount);
+
+// Replaces the lights besides the lantern with these `n`; 0 puts them all out. The six that matter most to the view
+// are obeyed. False, and nothing changed, on bad input.
+bool gly_set_lamps(struct GlyApp *app,
+                   const struct GlyLamp *lamps,
+                   size_t n);
+
+// Has plants answer the wind of `gly_set_weather` from now on: loose glyphs that bend lean the way it blows, gusts run
+// through them, they spring back, and whoever walks treads them down. Off at the start. False, and nothing changed, on
+// bad input.
+bool gly_set_plants(struct GlyApp *app,
+                    bool on);
+
+// Where the feet of the `n` figures besides the player are, until it is called again: with `gly_set_plants` on they
+// tread down what they stand on. False, and nothing changed, on bad input.
+bool gly_set_walkers(struct GlyApp *app,
+                     const struct GlyVec3 *feet,
+                     size_t n);
+
+// Rings spread from `at`, as from a step, wherever there is open water or a puddle of `wet`; on dry land nothing is
+// seen. From a `strength` of 0.3 drops jump up too, 1 is the most. Call it for each footfall. False on bad input.
+bool gly_ripple(struct GlyApp *app,
+                struct GlyVec3 at,
+                float strength);
+
+// Draws a pointer of these `n` characters, at most 64, over everything from now on, in place of the system's; 0
+// gives the system's back. False, and nothing changed, on bad input.
+bool gly_set_cursor(struct GlyApp *app,
+                    const struct GlyCursorGlyph *glyphs,
+                    size_t n);
+
 // Turns the view from now on, `radians` about the vertical; 0 is usual. The world, its moon and its traced maps
 // stay where they are. False, and nothing changed, on bad input.
 bool gly_set_turn(struct GlyApp *app,
                   float radians);
 
-// How much of chunk `chunk` of the last `gly_load_world` is drawn: 1 all of it (as loaded), 0 none. Light is still
-// traced from the whole world. An index out of range does nothing. False, and nothing changed, on bad input.
+// How much of a chunk, by its index in the last `gly_load_world` or its key from `gly_add_chunk`, is drawn: 1 all of
+// it (as loaded), 0 none. Light is still traced from the whole world. A key that holds nothing does nothing. False,
+// and nothing changed, on bad input.
 bool gly_fade(struct GlyApp *app,
               size_t chunk,
               float shown);
@@ -657,6 +836,27 @@ bool gly_batch_glyph(struct GlyBatch *batch,
                      float size,
                      float angle,
                      float sway,
+                     struct GlyVec3 color);
+
+// `gly_batch_glyph` for a part of a plant that hangs together: `up`, 0 to 63, is how high `position` is over its root,
+// so that with `gly_set_plants` all of it bends as one, and a `leaf` flutters besides. False on bad input.
+bool gly_batch_sprig(struct GlyBatch *batch,
+                     struct GlyVec3 position,
+                     uint32_t ch,
+                     float size,
+                     float angle,
+                     float sway,
+                     struct GlyVec3 color,
+                     float up,
+                     bool leaf);
+
+// Plants a `GlyPlant` at `at` on level ground, in leaves of about `color`; every `seed` gives another. `size`, 0.1 to
+// 32, is the radius of a patch of grass or reeds and the height of a bush or tree. False on bad input.
+bool gly_batch_plant(struct GlyBatch *batch,
+                     uint32_t kind,
+                     struct GlyVec3 at,
+                     float size,
+                     uint32_t seed,
                      struct GlyVec3 color);
 
 // Adds a character floating on water, which only the static world draws. `moon` is how far it lies from the moon's
@@ -882,6 +1082,94 @@ bool gly_physics_wind(struct GlyPhysics *physics,
 // Takes the oldest contact not yet read. False when there is none (silently), or on null. 1024 are kept.
 bool gly_next_contact(struct GlyPhysics *physics,
                       struct GlyContact *out);
+
+// Reads a binary glTF file (`.glb`) held in `n` bytes, which are copied. NULL on bad input.
+struct GlyRig *gly_rig_load(const uint8_t *bytes, size_t n);
+
+// An empty rig, to build with `gly_rig_add_bone` and `gly_rig_add_part`.
+struct GlyRig *gly_rig_new(void);
+
+// Frees a rig. NULL does nothing. Its poses stay yours to free.
+void gly_rig_free(struct GlyRig *rig);
+
+// Adds a bone under the bone `parent`, or under none if it is -1, and gives its index; -1 on bad input. Poses made
+// before no longer fit the rig.
+int32_t gly_rig_add_bone(struct GlyRig *rig,
+                         const char *name,
+                         int32_t parent,
+                         struct GlyTransform rest);
+
+// Hangs a copy of the solids of a batch on a bone, modelled round that bone's joint. False on bad input.
+bool gly_rig_add_part(struct GlyRig *rig,
+                      uint32_t bone,
+                      const struct GlyBatch *batch);
+
+// The index of the bone of this name, or -1: silently if there is none.
+int32_t gly_rig_bone(const struct GlyRig *rig, const char *name);
+
+// The index of the clip of this name, or -1: silently if there is none.
+int32_t gly_rig_clip(const struct GlyRig *rig, const char *name);
+
+// The length of a clip in seconds; 0 on bad input.
+float gly_rig_duration(const struct GlyRig *rig, uint32_t clip);
+
+// A new pose of a rig, at rest, yours until `gly_pose_free`. NULL on bad input.
+struct GlyPose *gly_pose_new(const struct GlyRig *rig);
+
+void gly_pose_free(struct GlyPose *pose);
+
+// Puts every bone back as the rig was built, and fits the pose to a rig that has grown.
+bool gly_pose_rest(struct GlyPose *pose, const struct GlyRig *rig);
+
+// Sets the pose to what a clip shows `time` seconds in, going round if `looped` and held at the ends if not.
+bool gly_pose_sample(struct GlyPose *pose,
+                     const struct GlyRig *rig,
+                     uint32_t clip,
+                     float time,
+                     bool looped);
+
+// Moves a pose `weight` (0 to 1) of the way to `other`, a pose of the same rig: all of it if `from` is -1, else only
+// that bone and what hangs on it.
+bool gly_pose_blend(struct GlyPose *pose,
+                    const struct GlyPose *other,
+                    float weight,
+                    const struct GlyRig *rig,
+                    int32_t from);
+
+// Writes where a bone is in its parent.
+bool gly_pose_get(const struct GlyPose *pose,
+                  const struct GlyRig *rig,
+                  uint32_t bone,
+                  struct GlyTransform *out);
+
+// Sets where a bone is in its parent. The rotation is made of unit length.
+bool gly_pose_set(struct GlyPose *pose,
+                  const struct GlyRig *rig,
+                  uint32_t bone,
+                  struct GlyTransform to);
+
+// Two bone IK: turns the parent and grandparent of the bone `end` so that it comes to `target`, the middle joint bent
+// towards `pole`, both points in the world. False on bad input, or if the bone has no such two above it.
+bool gly_pose_reach(struct GlyPose *pose,
+                    const struct GlyRig *rig,
+                    struct GlyPlace at,
+                    uint32_t end,
+                    struct GlyVec3 target,
+                    struct GlyVec3 pole);
+
+// Writes where a bone of a posed figure is in the world, and how it is turned: for what it holds or wears.
+bool gly_pose_bone_at(const struct GlyPose *pose,
+                      const struct GlyRig *rig,
+                      struct GlyPlace at,
+                      uint32_t bone,
+                      struct GlyVec3 *position,
+                      struct GlyQuat *rotation);
+
+// Models the rig as posed into a batch, standing at `at`. False, and nothing added, on bad input.
+bool gly_pose_draw(const struct GlyPose *pose,
+                   const struct GlyRig *rig,
+                   struct GlyPlace at,
+                   struct GlyBatch *batch);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -1,19 +1,25 @@
 //! Light traced with rays against triangles, in plain Rust. Rays run from the two lights and fill
 //! images that `lit()` in `shaders/common.glsl` reads: a map all round the lantern, redrawn every
-//! frame, and one of how far down the moon reaches, drawn once for the wood and patched where the
-//! figures stand.
+//! frame, and one of how far down the great light reaches, drawn when a world is loaded, anew as that light moves,
+//! and patched where the figures stand. A world too large for one map (`Renderer::add`) has a window of it round the
+//! camera instead, traced a tile at a time.
+use super::lamps::Lamps;
 use super::mesh::{Batch, Material};
-use super::probes::Probes;
-use glam::{UVec2, Vec2, Vec3, Vec3A, uvec2, vec2, vec3};
+use super::probes::{self, Probes};
+use super::renderer::Lamp;
+use glam::{IVec2, UVec2, Vec2, Vec3, Vec3A, ivec2, uvec2, vec2, vec3};
 use std::f32::consts::TAU;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
-/// Toward the moon.
+/// Toward the moon, where the great light stands unless `renderer::Sky` says otherwise.
 pub const MOON: Vec3 = vec3(-0.76, 0.08, 0.64);
 /// The lantern's map: columns round it, rows from straight down to straight up.
 pub const LANTERN_SIZE: UVec2 = uvec2(256, 64);
+/// Bytes of that map; in a world with glass as many again follow, for the panes.
+pub(super) const MAP: usize = (LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize;
 /// Distance stored as 1.0 in the lantern's map.
 pub const LANTERN_FAR: f32 = 16.0;
 /// Ground units to a texel of the moon's map.
@@ -21,6 +27,21 @@ pub const MOON_TEXEL: f32 = 0.125;
 /// Heights in the moon's map run from `MOON_LOW`, below any ground, over `MOON_SPAN`.
 pub const MOON_LOW: f32 = -2.0;
 pub const MOON_SPAN: f32 = 16.0;
+/// The span of a world with something too tall for that: heights then reach 62, a fourth as finely.
+pub const TALL_SPAN: f32 = 64.0;
+
+/// The span that holds what stands `top` high.
+fn span_for(top: f32) -> f32 {
+    if top > MOON_LOW + MOON_SPAN { TALL_SPAN } else { MOON_SPAN }
+}
+
+/// Stretches the heights of a map traced for the span `from` to the span `to`.
+fn respan(map: &mut [u8], from: f32, to: f32) {
+    for texel in map.as_chunks_mut::<4>().0 {
+        let height = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * from;
+        texel[..2].copy_from_slice(&sixteen(height / to));
+    }
+}
 
 /// Toward the viewer from anywhere (the camera is orthographic), mirrored in still water.
 const MIRRORED: Vec3 = vec3(0.612, 0.612, 0.5);
@@ -32,6 +53,18 @@ const TILE: usize = 32;
 const LEAF: usize = 4;
 /// Figures this near the lantern cast nothing: whoever carries it must not stand in its light.
 const CARRIED: f32 = 0.7;
+/// A great light that has moved this far in radians has the map traced again, a little each frame; one that has
+/// leapt has it traced all at once.
+const MOVED: f32 = 0.006;
+const LEAPT: f32 = 0.09;
+/// What a frame may spend on that.
+const SLICE: Duration = Duration::from_micros(1500);
+/// Texel rows handed to a thread at a time.
+const STRIP: usize = 4;
+/// Tiles along a side of the window of a streamed world's map. 128 units: the widest view at a zoom of 0.4, turned
+/// any way, with what stands tall below it, and room to trace what comes in before it is seen.
+const TILES: i32 = 32;
+const WINDOW: usize = TILES as usize * TILE;
 
 #[derive(Clone, Copy)]
 pub struct Tri {
@@ -92,6 +125,16 @@ fn halve(tris: &mut [Tri], room: usize) {
 /// What of a batch stops light. Ground and water only receive it; pure black is a painted shadow, and
 /// fur leaves the shadow to what it grows on.
 pub fn solids(b: &Batch) -> Vec<Tri> {
+    let passed = [Material::Ground, Material::Water, Material::Paper, Material::Glass].map(|m| m as u8 as f32);
+    triangles(b, |m| !passed.contains(&m))
+}
+
+/// What of a batch is made of one material.
+fn made_of(b: &Batch, material: Material) -> Vec<Tri> {
+    triangles(b, |m| m == material as u8 as f32)
+}
+
+fn triangles(b: &Batch, of: impl Fn(f32) -> bool) -> Vec<Tri> {
     let mut furry = b.shadowless.iter().peekable();
     b.indices
         .as_chunks::<3>()
@@ -104,15 +147,9 @@ pub fn solids(b: &Batch) -> Vec<Tri> {
         })
         .filter_map(|(_, i)| {
             let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
-            let flat =
-                [Material::Ground, Material::Water].map(|m| m as u8 as f32).contains(&(a.material % crate::mesh::FINE));
             let (ab, ac) = (p.pos - a.pos, q.pos - a.pos);
-            (!flat && a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12).then_some(Tri {
-                a: a.pos,
-                ab,
-                ac,
-                color: a.color,
-            })
+            (of(a.material % crate::mesh::FINE) && a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12)
+                .then_some(Tri { a: a.pos, ab, ac, color: a.color })
         })
         .collect()
 }
@@ -172,6 +209,10 @@ impl Bvh {
 
     pub(super) fn hi(&self) -> Vec3 {
         self.nodes[0].hi.into()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.tris.is_empty()
     }
 
     /// Pulls `far` in to the first triangle met between `near` and `far`, and gives that triangle.
@@ -285,6 +326,18 @@ fn sixteen(x: f32) -> [u8; 2] {
     ((x.clamp(0.0, 1.0) * 65535.0) as u16).to_be_bytes()
 }
 
+/// A pane's colour in two bytes: 5 bits of red, 6 of green and 5 of blue.
+fn dye(color: Vec3) -> [u8; 2] {
+    let [r, g, b] = (color.clamp(Vec3::ZERO, Vec3::ONE) * vec3(31.0, 63.0, 31.0) + 0.5).to_array().map(|c| c as u16);
+    (r << 11 | g << 5 | b).to_be_bytes()
+}
+
+/// The colour that `dye` packed. `dye()` in `common.glsl` is its twin.
+fn dyed(bytes: [u8; 2]) -> Vec3 {
+    let n = u16::from_be_bytes(bytes);
+    vec3((n >> 11) as f32 / 31.0, (n >> 5 & 63) as f32 / 63.0, (n & 31) as f32 / 31.0)
+}
+
 /// The direction a texel of the lantern's map looks in. Rows crowd toward level, where the shadows are.
 fn lantern_ray(x: usize, y: usize) -> Vec3 {
     let s = (y as f32 + 0.5) / LANTERN_SIZE.y as f32 * 2.0 - 1.0;
@@ -294,129 +347,633 @@ fn lantern_ray(x: usize, y: usize) -> Vec3 {
     vec3(cos * level, sin * level, z)
 }
 
+/// What one chunk of the world is to the rays. Made on any thread.
+pub(super) struct Part {
+    solids: Bvh,
+    crowns: Bvh,
+    paper: Bvh,
+    glass: Bvh,
+    /// The box round its share of the water.
+    water: Option<(Vec3, Vec3)>,
+    /// Where its ground lies under its water.
+    shore: Vec<Vec2>,
+    /// The box round everything it draws.
+    pub(super) lo: Vec3,
+    pub(super) hi: Vec3,
+}
+
+impl Part {
+    pub(super) fn new(b: &Batch) -> Self {
+        let of = |m: Material| b.vertices.iter().filter(move |v| v.material == m as u8 as f32);
+        let water = of(Material::Water).map(|v| (v.pos, v.pos)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let level = of(Material::Water).map(|v| v.pos.z).next();
+        let under = |level| of(Material::Ground).filter(move |v| v.pos.z < level).map(|v| v.pos.truncate());
+        let shore = level.into_iter().flat_map(under).collect();
+        let loose = b.glyphs.iter().chain(&b.water).flat_map(|g| [g.pos - g.size, g.pos + g.size]);
+        let (lo, hi) = b
+            .vertices
+            .iter()
+            .map(|v| v.pos)
+            .chain(loose)
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        let (paper, glass) = (made_of(b, Material::Paper), made_of(b, Material::Glass));
+        let [solids, crowns, paper, glass] = [solids(b), leaves(b), paper, glass].map(Bvh::sorted);
+        Self { solids, crowns, paper, glass, water, shore, lo, hi }
+    }
+
+    /// Its shore near enough to `p` to be all that tells how damp the ground there is.
+    pub(super) fn damp(&self, p: Vec2) -> f32 {
+        let at = ((p / MOON_TEXEL).floor() + 0.5) * MOON_TEXEL;
+        wetness(self.shore.iter().copied(), at) as f32 / 255.0
+    }
+}
+
+/// How near water `g` is, by the banks round it.
+fn wetness(banks: impl Iterator<Item = Vec2>, g: Vec2) -> u8 {
+    let d = banks.fold(DAMP * DAMP, |d, p| d.min(p.distance_squared(g))).sqrt() / DAMP;
+    ((1.0 - d * d * (3.0 - 2.0 * d)) * 255.0) as u8
+}
+
+/// The window of a streamed world's map: which tiles of it, by slot, are behind.
+struct Window {
+    /// Wants tracing anew.
+    dirty: Vec<bool>,
+    /// Traced already for the light that is coming.
+    done: Vec<bool>,
+}
+
+/// The world tile a slot of the window holds, when the window starts at the tile `first`.
+fn tile_in(slot: usize, first: IVec2) -> IVec2 {
+    let slot = ivec2(slot as i32 % TILES, slot as i32 / TILES);
+    first + (slot - first).rem_euclid(IVec2::splat(TILES))
+}
+
+/// Copies the `channels` of a tile's texels into its slot of the window. The panes' part of a tile, if it has one,
+/// goes into theirs whole.
+fn put_tile(map: &mut [u8], slot: usize, tile: &[u8], channels: std::ops::Range<usize>) {
+    let (x, y) = (slot % TILES as usize * TILE, slot / TILES as usize * TILE);
+    for (row, texels) in tile.as_chunks::<{ TILE * 4 }>().0.iter().enumerate() {
+        let (y, channels) = if row < TILE { (y + row, channels.clone()) } else { (y + row - TILE + WINDOW, 0..4) };
+        let into = &mut map[(y * WINDOW + x) * 4..][..TILE * 4];
+        for (to, from) in into.as_chunks_mut::<4>().0.iter_mut().zip(texels.as_chunks::<4>().0) {
+            to[channels.clone()].copy_from_slice(&from[channels.clone()]);
+        }
+    }
+}
+
 /// The wood as the rays see it, and the two images made from it, RGBA.
 #[derive(Default)]
 pub struct Light {
-    trees: Vec<Bvh>,
+    /// By chunk, empty where one has been taken away.
+    parts: Vec<Option<Part>>,
     probes: Probes,
+    /// The coarse block round the fine one, see `Look::deep`.
+    pub(super) deep: Probes,
+    pub(super) lamps: Lamps,
+    /// What the heights of `moon` run over from `MOON_LOW`.
+    pub(super) span: f32,
+    /// RG: how far the first blocker is, BA: the first paper. The panes' rows, RG: how far the first pane is, BA: its
+    /// `dye`.
     pub lantern: Vec<u8>,
-    /// Texels of the moon's map, which starts at the world's origin.
+    /// Texels of the moon's map, which starts at the world's origin unless it is a window.
     pub size: UVec2,
-    /// RG: the height the moonlight reaches down to. B: the water here mirrors a tree.
+    /// The world texel the map starts at. A texel of the world lies at its own place modulo `size`.
+    pub(super) first: IVec2,
+    /// RG: the height the moonlight reaches down to. B: the water here mirrors a tree. A: how damp.
+    /// Once there is glass, as many rows again follow. RG: the height below which the light has come through a pane,
+    /// BA: its `dye`.
     pub moon: Vec<u8>,
+    /// There is glass in the world, or has been: `moon`, `lantern` and the lamps' maps have the panes' rows.
+    pub(super) glazed: bool,
+    /// Toward the great light, as `moon` was traced for. The shaders must be told this, not a newer wish.
+    pub(super) toward: Vec3,
+    window: Option<Window>,
+    /// The next map, the light it is for, and, of a whole map, how many of its texel rows are done.
+    coming: Option<(Vec3, Vec<u8>, usize)>,
 }
 
 impl Light {
     pub fn new(chunks: &[(Vec2, Batch)]) -> Self {
-        let build = |tris: fn(&Batch) -> Vec<Tri>| {
-            let mut trees: Vec<Option<Bvh>> = chunks.iter().map(|_| None).collect();
-            bands(&mut trees, 1, |i, o| o[0] = Some(Bvh::sorted(tris(&chunks[i].1))));
-            trees.into_iter().flatten().collect::<Vec<_>>()
-        };
-        let trees = build(solids);
-        let crowns = build(leaves);
+        Self::lit_from(chunks, MOON)
+    }
 
-        // Water is told apart by the box round each batch's share of it.
-        let water: Vec<(Vec3, Vec3)> = chunks
-            .iter()
-            .filter_map(|(_, b)| {
-                let wet = b.vertices.iter().filter(|v| v.material == Material::Water as u8 as f32);
-                wet.map(|v| (v.pos, v.pos)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-            })
-            .collect();
-
-        // Where the ground lies under the water of its batch.
-        let mut shore: Vec<Vec2> = Vec::new();
-        for (_, b) in chunks {
-            let of = |m: Material| b.vertices.iter().filter(move |v| v.material == m as u8 as f32);
-            if let Some(level) = of(Material::Water).map(|v| v.pos.z).next() {
-                shore.extend(of(Material::Ground).filter(|v| v.pos.z < level).map(|v| v.pos.truncate()));
-            }
-        }
+    /// As `new`, with the great light `toward`, which must point well above the ground.
+    pub(super) fn lit_from(chunks: &[(Vec2, Batch)], toward: Vec3) -> Self {
+        let mut parts: Vec<Option<Part>> = chunks.iter().map(|_| None).collect();
+        bands(&mut parts, 1, |i, o| o[0] = Some(Part::new(&chunks[i].1)));
 
         let far = chunks.iter().flat_map(|c| &c.1.vertices).fold(Vec2::ZERO, |m, v| m.max(v.pos.truncate()));
         let size = (far / (MOON_TEXEL * TILE as f32)).ceil().max(Vec2::ONE).as_uvec2() * TILE as u32;
+        let lantern = vec![255; (LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize];
+        let mut light = Self { parts, lantern, size, toward, deep: Probes::deep(), ..Default::default() };
+        let top = light.top() - 0.1;
+        light.span = span_for(top);
+        // What stands tall throws its shadow past the last vertex, and the map must hold where it falls.
+        // shortcut: only on the far side of the world's origin; a tall world should start some way from it.
+        if light.span > MOON_SPAN {
+            let slant = toward.truncate() / toward.z * top;
+            let reach = far - slant.min(Vec2::ZERO);
+            light.size = (reach / (MOON_TEXEL * TILE as f32)).ceil().max(Vec2::ONE).as_uvec2() * TILE as u32;
+        }
+        let size = light.size;
         let width = size.x as usize;
         let mut moon = vec![0u8; width * size.y as usize * 4];
-        let all: Vec<&Bvh> = trees.iter().chain(&crowns).collect();
-        let top = all.iter().fold(1.0f32, |top, t| top.max(t.hi().z)) + 0.1;
-        let to_moon = MOON.normalize();
-        let lean = to_moon / to_moon.z;
         bands(&mut moon, width * TILE * 4, |row, texels| {
             for tile in 0..width / TILE {
-                let lo = vec2(tile as f32, row as f32) * (TILE as f32 * MOON_TEXEL);
-                let hi = lo + TILE as f32 * MOON_TEXEL;
-                // Trees in the slanted column over this square.
-                let shift = lean * top;
-                let near = reaching(&all, lo.min(lo + shift.truncate()), hi.max(hi + shift.truncate()));
-                // And those the mirrored rays off this square can run into.
-                let wet = water.iter().find(|w| w.0.truncate().cmplt(hi).all() && w.1.truncate().cmpgt(lo).all());
-                let shift = MIRRORED / MIRRORED.z * top;
-                let mirrored = wet.map(|w| (w, reaching(&all, lo, hi + shift.truncate())));
-                let banks: Vec<Vec2> =
-                    shore.iter().copied().filter(|p| p.cmpgt(lo - DAMP).all() && p.cmplt(hi + DAMP).all()).collect();
-                for y in 0..TILE {
-                    for x in 0..TILE {
-                        let g = lo + (vec2(x as f32, y as f32) + 0.5) * MOON_TEXEL;
-                        let texel = &mut texels[(y * width + tile * TILE + x) * 4..][..4];
-                        texel[..2].copy_from_slice(&sixteen((height(&near, g, top) - MOON_LOW) / MOON_SPAN));
-                        let d = banks.iter().fold(DAMP * DAMP, |d, p| d.min(p.distance_squared(g))).sqrt() / DAMP;
-                        texel[3] = ((1.0 - d * d * (3.0 - 2.0 * d)) * 255.0) as u8;
-                        let Some((w, near)) = &mirrored else { continue };
-                        if g.cmpge(w.0.truncate()).all() && g.cmple(w.1.truncate()).all() {
-                            let mut far = top / MIRRORED.z;
-                            let from = g.extend(w.0.z);
-                            let tree = near.iter().any(|t| t.hit(from, MIRRORED.normalize(), 0.0, &mut far).is_some());
-                            texel[2] = if tree { 255 } else { 0 };
-                        }
-                    }
-                }
+                let origin = ivec2(tile as i32, row as i32) * TILE as i32;
+                light.soak(origin, &mut texels[tile * TILE * 4..], width);
             }
         });
-        let lantern = vec![255; (LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize];
-        Self { trees, probes: Probes::default(), lantern, size, moon }
+        light.heights(toward, 0, &mut moon);
+        light.moon = moon;
+        if light.parts.iter().flatten().any(|p| !p.glass.is_empty()) {
+            light.glaze();
+            let mut panes = light.moon.split_off(light.moon.len() / 2);
+            light.heights(toward, size.y as usize, &mut panes);
+            light.moon.append(&mut panes);
+        }
+        light
+    }
+
+    /// Gives the maps the panes' rows, empty.
+    fn glaze(&mut self) {
+        if !std::mem::replace(&mut self.glazed, true) {
+            let maps = [Some(&mut self.moon), self.coming.as_mut().map(|c| &mut c.1)];
+            maps.into_iter().flatten().for_each(|map| map.resize(map.len() * 2, 0));
+            // Theirs come with the next trace.
+            self.lamps.stale(Vec3::NEG_INFINITY, Vec3::INFINITY);
+        }
+    }
+
+    /// Bytes of a tile's texels, with the panes' if there are any.
+    fn tile_bytes(&self) -> usize {
+        TILE * TILE * 4 * (1 + self.glazed as usize)
+    }
+
+    /// From now on the map is a window that `follow`s the camera, traced a tile at a time.
+    pub(super) fn stream(&mut self) {
+        let tiles = (TILES * TILES) as usize;
+        self.window = Some(Window { dirty: vec![true; tiles], done: vec![false; tiles] });
+        (self.size, self.first, self.coming) = (UVec2::splat(WINDOW as u32), IVec2::ZERO, None);
+        self.moon = vec![0; WINDOW * WINDOW * 4 * (1 + self.glazed as usize)];
+        self.span = MOON_SPAN;
+        self.deep = Probes::deep();
+        self.lantern.resize((LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize, 255);
+        if self.toward == Vec3::ZERO {
+            self.toward = MOON;
+        }
+    }
+
+    /// Everything but the leaves, paper and glass too.
+    fn solid_trees(&self) -> Vec<&Bvh> {
+        self.parts
+            .iter()
+            .flatten()
+            .flat_map(|p| [&p.solids, &p.paper, &p.glass])
+            .filter(|t| !t.tris.is_empty())
+            .collect()
+    }
+
+    /// What stops the great light.
+    fn all_trees(&self) -> Vec<&Bvh> {
+        let crowns = self.parts.iter().flatten().map(|p| &p.crowns);
+        self.parts.iter().flatten().flat_map(|p| [&p.solids, &p.paper]).chain(crowns).collect()
+    }
+
+    fn panes(&self) -> Vec<&Bvh> {
+        self.parts.iter().flatten().map(|p| &p.glass).filter(|t| !t.is_empty()).collect()
+    }
+
+    /// Just over the highest thing there is.
+    fn top(&self) -> f32 {
+        top_of(&self.all_trees()).max(top_of(&self.panes()))
+    }
+
+    /// The top of the highest solid standing over a square of ground, 0 over none.
+    pub(super) fn top_over(&self, lo: Vec2, hi: Vec2) -> f32 {
+        reaching(&self.solid_trees(), lo, hi).iter().fold(0.0, |top, t| top.max(t.hi().z))
+    }
+
+    /// Puts a chunk in place `key`, or takes away what is there, and marks what of the light that changes.
+    pub(super) fn put(&mut self, key: usize, part: Option<Part>) {
+        if key >= self.parts.len() {
+            self.parts.resize_with(key + 1, || None);
+        }
+        if part.as_ref().is_some_and(|p| !p.glass.is_empty()) {
+            self.glaze();
+        }
+        let old = std::mem::replace(&mut self.parts[key], part);
+        let boxes: Vec<(Vec3, Vec3)> =
+            old.iter().chain(&self.parts[key]).filter(|p| p.lo.x <= p.hi.x).map(|p| (p.lo, p.hi)).collect();
+        for (lo, hi) in boxes {
+            self.probes.stale(lo.truncate(), hi.truncate());
+            self.deep.stale(lo.truncate(), hi.truncate());
+            self.lamps.stale(lo, hi);
+            self.soil(lo, hi);
+        }
+    }
+
+    /// Marks the tiles that what stands in a box can shade, dampen or be mirrored in.
+    fn soil(&mut self, lo: Vec3, hi: Vec3) {
+        let Some(window) = &mut self.window else { return };
+        let top = hi.z.max(0.0);
+        let (mut back, mut on) = (SLANT * top, Vec2::ZERO);
+        for toward in [self.toward].into_iter().chain(self.coming.as_ref().map(|c| c.0)) {
+            let slant = toward.truncate() / toward.z * top;
+            (back, on) = (back.max(slant), on.max(-slant));
+        }
+        let tile = |p: Vec2| (p / (TILE as f32 * MOON_TEXEL)).floor().as_ivec2();
+        let first = self.first / TILE as i32;
+        let from = tile(lo.truncate() - back - DAMP).max(first);
+        let to = tile(hi.truncate() + on + DAMP).min(first + TILES - 1);
+        for y in from.y..=to.y {
+            for x in from.x..=to.x {
+                let slot = ivec2(x, y).rem_euclid(IVec2::splat(TILES));
+                let slot = (slot.y * TILES + slot.x) as usize;
+                (window.dirty[slot], window.done[slot]) = (true, false);
+            }
+        }
+    }
+
+    /// Moves the window round `centre`. What it leaves behind is cleared, to read as open and dry until traced; the
+    /// slots of those are given.
+    pub(super) fn follow(&mut self, centre: Vec2) -> Vec<usize> {
+        let mut cleared = Vec::new();
+        let blank = vec![0; self.tile_bytes()];
+        let Some(window) = &mut self.window else { return cleared };
+        let old = self.first / TILE as i32;
+        let new = (centre / (TILE as f32 * MOON_TEXEL)).floor().as_ivec2() - TILES / 2;
+        if old != new {
+            for slot in 0..window.dirty.len() {
+                if tile_in(slot, old) != tile_in(slot, new) {
+                    put_tile(&mut self.moon, slot, &blank, 0..4);
+                    if let Some((_, map, _)) = &mut self.coming {
+                        put_tile(map, slot, &blank, 0..4);
+                    }
+                    (window.dirty[slot], window.done[slot]) = (true, false);
+                    cleared.push(slot);
+                }
+            }
+            self.first = new * TILE as i32;
+        }
+        cleared
+    }
+
+    /// Traces the tiles that are behind, nearest `about` first, for as long as a frame may or, `at_once`, all of them.
+    /// Gives their slots.
+    pub(super) fn trace_tiles(&mut self, about: Vec2, at_once: bool) -> Vec<usize> {
+        let Some(window) = &self.window else { return Vec::new() };
+        let first = self.first / TILE as i32;
+        let far = |slot: &usize| {
+            let mid = (tile_in(*slot, first).as_vec2() + 0.5) * TILE as f32 * MOON_TEXEL;
+            mid.distance_squared(about)
+        };
+        let mut behind: Vec<usize> = (0..window.dirty.len()).filter(|&s| window.dirty[s]).collect();
+        behind.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        let begun = Instant::now();
+        let mut traced = 0;
+        let step = if at_once { behind.len().max(1) } else { WORKERS.len() + 1 };
+        for slots in behind.chunks(step) {
+            if !at_once && begun.elapsed() >= SLICE {
+                break;
+            }
+            let mut tiles: Vec<(usize, Vec<u8>)> = slots.iter().map(|&s| (s, vec![0; self.tile_bytes()])).collect();
+            let (all, panes) = (self.all_trees(), self.panes());
+            bands(&mut tiles, 1, |_, tile| {
+                let (slot, texels) = &mut tile[0];
+                let origin = tile_in(*slot, first) * TILE as i32;
+                self.soak(origin, texels, TILE);
+                shade_tile((&all, &panes), self.toward, self.span, origin, texels);
+            });
+            for (slot, texels) in &tiles {
+                put_tile(&mut self.moon, *slot, texels, 0..4);
+                // The coming light's map takes what does not depend on the light; its heights are traced after.
+                if let (Some((_, map, _)), Some(window)) = (&mut self.coming, &mut self.window) {
+                    put_tile(map, *slot, texels, 2..4);
+                    window.done[*slot] = false;
+                }
+            }
+            traced += slots.len();
+        }
+        behind.truncate(traced);
+        if let Some(window) = &mut self.window {
+            behind.iter().for_each(|&s| window.dirty[s] = false);
+        }
+        behind
+    }
+
+    /// The texels of a slot of the window, and where they lie in the image; and the panes' of it.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn tile(&self, slot: usize) -> impl Iterator<Item = ((UVec2, UVec2), Vec<u8>)> {
+        (0..1 + self.glazed as usize).map(move |half| {
+            let (x, y) = (slot % TILES as usize * TILE, slot / TILES as usize * TILE + half * WINDOW);
+            let mut texels = Vec::with_capacity(TILE * TILE * 4);
+            for y in y..y + TILE {
+                texels.extend_from_slice(&self.moon[(y * WINDOW + x) * 4..][..TILE * 4]);
+            }
+            ((uvec2(x as u32, y as u32), UVec2::splat(TILE as u32)), texels)
+        })
+    }
+
+    /// Writes into B and A of a tile of `texels`, `stride` to a row, from the world texel `origin`: whether the water
+    /// mirrors a tree, and how near water it is.
+    fn soak(&self, origin: IVec2, texels: &mut [u8], stride: usize) {
+        let lo = origin.as_vec2() * MOON_TEXEL;
+        let hi = lo + TILE as f32 * MOON_TEXEL;
+        // Water is told apart by the box round each chunk's share of it.
+        let over = |w: &(Vec3, Vec3)| w.0.truncate().cmplt(hi).all() && w.1.truncate().cmpgt(lo).all();
+        let mut wet: Vec<(Vec3, Vec3)> = self.parts.iter().flatten().filter_map(|p| p.water).filter(over).collect();
+        // shortcut: a whole map mirrors only the first water box of a tile, as it always has; a window mirrors all.
+        if self.window.is_none() {
+            wet.truncate(1);
+        }
+        // The trees the mirrored rays off this square can run into.
+        let mirrored = (!wet.is_empty()).then(|| {
+            let all = self.all_trees();
+            let top = top_of(&all);
+            let shift = MIRRORED / MIRRORED.z * top;
+            (top, reaching(&all, lo, hi + shift.truncate()))
+        });
+        let banks: Vec<Vec2> = self
+            .parts
+            .iter()
+            .flatten()
+            .filter(|p| p.lo.truncate().cmplt(hi + DAMP).all() && p.hi.truncate().cmpgt(lo - DAMP).all())
+            .flat_map(|p| p.shore.iter().copied())
+            .filter(|p| p.cmpgt(lo - DAMP).all() && p.cmplt(hi + DAMP).all())
+            .collect();
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let g = lo + (vec2(x as f32, y as f32) + 0.5) * MOON_TEXEL;
+                let texel = &mut texels[(y * stride + x) * 4..][..4];
+                texel[3] = wetness(banks.iter().copied(), g);
+                let Some((top, near)) = &mirrored else { continue };
+                if let Some(w) = wet.iter().find(|w| g.cmpge(w.0.truncate()).all() && g.cmple(w.1.truncate()).all()) {
+                    let mut far = top / MIRRORED.z;
+                    let from = g.extend(w.0.z);
+                    let tree = near.iter().any(|t| t.hit(from, MIRRORED.normalize(), 0.0, &mut far).is_some());
+                    texel[2] = if tree { 255 } else { 0 };
+                }
+            }
+        }
+    }
+
+    /// Writes into the RG of `texels`, whole rows of a whole map from row `first` on, how low the light reaches from
+    /// `toward`. From row `size.y` on the rows are the panes', and all four channels are written.
+    fn heights(&self, toward: Vec3, first: usize, texels: &mut [u8]) {
+        let panes = first >= self.size.y as usize;
+        let (trees, first) =
+            if panes { (self.panes(), first - self.size.y as usize) } else { (self.all_trees(), first) };
+        let top = top_of(&trees);
+        let (width, span) = (self.size.x as usize, self.span);
+        bands(texels, width * STRIP * 4, |strip, texels| {
+            shade(&trees, toward, (top, span), ivec2(0, (first + strip * STRIP) as i32), width, texels, panes);
+        });
+    }
+
+    /// `turn_to` for a window: true when `moon` is a new map. A leap is traced here and now.
+    fn turn_window(&mut self, wish: Vec3, at_once: bool) -> bool {
+        let off = self.toward.angle_between(wish);
+        if off > LEAPT || (at_once && off > MOVED) {
+            (self.toward, self.coming) = (wish, None);
+            if let Some(window) = &mut self.window {
+                window.dirty.fill(true);
+            }
+            self.trace_tiles(Vec2::ZERO, true);
+            return true;
+        }
+        if self.coming.is_none() && off <= MOVED {
+            return false;
+        }
+        let (toward, mut map, row) = self.coming.take().unwrap_or_else(|| {
+            if let Some(window) = &mut self.window {
+                window.done.fill(false);
+            }
+            (wish, self.moon.clone(), 0)
+        });
+        let Some(done) = self.window.as_ref().map(|w| &w.done) else { return false };
+        let first = self.first / TILE as i32;
+        let behind: Vec<usize> = (0..done.len()).filter(|&s| !done[s]).collect();
+        let (all, panes) = (self.all_trees(), self.panes());
+        let span = self.span;
+        let begun = Instant::now();
+        let mut traced = 0;
+        for slots in behind.chunks(WORKERS.len() + 1) {
+            if begun.elapsed() >= SLICE {
+                break;
+            }
+            let mut tiles: Vec<(usize, Vec<u8>)> = slots.iter().map(|&s| (s, vec![0; self.tile_bytes()])).collect();
+            bands(&mut tiles, 1, |_, tile| {
+                let (slot, texels) = &mut tile[0];
+                shade_tile((&all, &panes), toward, span, tile_in(*slot, first) * TILE as i32, texels);
+            });
+            tiles.iter().for_each(|(slot, texels)| put_tile(&mut map, *slot, texels, 0..2));
+            traced += slots.len();
+        }
+        if let Some(window) = &mut self.window {
+            behind[..traced].iter().for_each(|&s| window.done[s] = true);
+        }
+        if traced < behind.len() {
+            self.coming = Some((toward, map, row));
+            return false;
+        }
+        (self.toward, self.moon) = (toward, map);
+        true
+    }
+
+    /// Brings the moon's map round to the great light at `wish`, true when `moon` is a new map. A small move is
+    /// traced over several calls; `at_once` or a leap, in this one.
+    /// shortcut: one map takes the last one's place without blending; blend them if shadows are seen to step.
+    /// shortcut: the whole map is traced and uploaded anew, which for a world hundreds of units wide is slow to
+    /// follow and may hitch at the swap; a world that large is better added chunk by chunk, which keeps a window.
+    pub(super) fn turn_to(&mut self, wish: Vec3, at_once: bool) -> bool {
+        if self.window.is_some() {
+            return self.turn_window(wish, at_once);
+        }
+        // No world yet: there is nothing to trace.
+        if self.size == UVec2::ZERO {
+            self.toward = wish;
+            return false;
+        }
+        let off = self.toward.angle_between(wish);
+        let at_once = off > LEAPT || (at_once && off > MOVED);
+        if at_once {
+            self.coming = None;
+        }
+        if self.coming.is_none() && off <= MOVED {
+            return false;
+        }
+        let (toward, mut map, mut row) = self.coming.take().unwrap_or_else(|| (wish, self.moon.clone(), 0));
+        let (width, half) = (self.size.x as usize * 4, self.size.y as usize);
+        let rows = map.len() / width;
+        // A strip for each thread, again and again until the time is spent.
+        let step = STRIP * (WORKERS.len() + 1);
+        let begun = Instant::now();
+        while row < rows && (at_once || begun.elapsed() < SLICE) {
+            // The panes' rows are begun afresh.
+            let next = (if row < half { half } else { rows }).min(row + step);
+            self.heights(toward, row, &mut map[row * width..next * width]);
+            row = next;
+        }
+        if row < rows {
+            self.coming = Some((toward, map, row));
+            return false;
+        }
+        (self.toward, self.moon) = (toward, map);
+        true
+    }
+
+    /// Where something falling from `from` along `dir`, downwards, comes to rest: on what is in the way, or on
+    /// the ground or the water. True is the water.
+    pub(super) fn lands(&self, from: Vec3, dir: Vec3) -> (f32, bool) {
+        let to = |level: f32| (from.z - level) / -dir.z;
+        let ground = (from + dir * to(0.0)).truncate();
+        let over = |w: &(Vec3, Vec3)| w.0.truncate().cmple(ground).all() && w.1.truncate().cmpge(ground).all();
+        // Water lies under the dry ground too, as in `solid.frag`.
+        let water = self.parts.iter().flatten().filter_map(|p| p.water).find(over).filter(|_| self.damp(ground) > 0.9);
+        let floor = to(water.map_or(0.0, |w| w.0.z));
+        let mut far = floor;
+        for t in self.solid_trees() {
+            t.hit(from, dir, 0.0, &mut far);
+        }
+        (far, water.is_some() && far == floor)
     }
 
     /// 0..1: how near water `p` is.
     pub(super) fn damp(&self, p: Vec2) -> f32 {
         let at = (p / MOON_TEXEL).floor().as_ivec2();
-        if at.min_element() < 0 || at.cmpge(self.size.as_ivec2()).any() {
+        let from = at - self.first;
+        if from.min_element() < 0 || from.cmpge(self.size.as_ivec2()).any() {
             return 0.0;
         }
-        self.moon[(at.y as usize * self.size.x as usize + at.x as usize) * 4 + 3] as f32 / 255.0
+        self.moon[self.byte(at) + 3] as f32 / 255.0
+    }
+
+    /// Where in `moon` the world texel `at` lies.
+    fn byte(&self, at: IVec2) -> usize {
+        let at = at.rem_euclid(self.size.as_ivec2()).as_uvec2();
+        (at.y * self.size.x + at.x) as usize * 4
     }
 
     /// Redraws the distance to the first blocker all round a lantern lighting `radius` about it.
     pub fn trace_lantern(&mut self, from: Vec3, radius: f32, figures: &Bvh) {
         let radius = radius.min(LANTERN_FAR);
-        let near: Vec<(&Bvh, f32)> = self
-            .trees
+        let near = |t: &&Bvh| (from.max(t.lo()).min(t.hi()) - from).length() < radius;
+        let solid: Vec<(&Bvh, f32)> = self
+            .parts
             .iter()
+            .flatten()
+            .map(|p| &p.solids)
             // Past his hand and the glass.
             .map(|t| (t, 0.2))
             .chain([(figures, CARRIED)])
-            .filter(|(t, _)| (from.max(t.lo()).min(t.hi()) - from).length() < radius)
+            .filter(|(t, _)| near(t))
             .collect();
-        let width = LANTERN_SIZE.x as usize;
-        bands(&mut self.lantern, width * 4 * 4, |band, texels| {
-            for (i, texel) in texels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let dir = lantern_ray(i % width, band * 4 + i / width);
-                // Nothing lies under the ground.
-                let mut far = if dir.z < 0.0 { radius.min((from.z + 0.3) / -dir.z) } else { radius };
-                let met = near.iter().fold(false, |met, (t, past)| t.hit(from, dir, *past, &mut far).is_some() | met);
-                texel[..2].copy_from_slice(&sixteen(if met { far / LANTERN_FAR } else { 1.0 }));
-            }
-        });
+        let paper: Vec<(&Bvh, f32)> =
+            self.parts.iter().flatten().map(|p| &p.paper).filter(near).map(|t| (t, 0.05)).collect();
+        let glass: Vec<(&Bvh, f32)> =
+            self.parts.iter().flatten().map(|p| &p.glass).filter(near).map(|t| (t, 0.05)).collect();
+        self.lantern.resize(MAP * (1 + self.glazed as usize), 255);
+        self.lantern.fill(255);
+        let (map, panes) = self.lantern.split_at_mut(MAP);
+        cast(map, from, radius, LANTERN_FAR, &solid, 0);
+        cast(map, from, radius, LANTERN_FAR, &paper, 2);
+        cast(panes, from, radius, LANTERN_FAR, &glass, PANES);
+    }
+
+    /// Brings the lamps' maps up to `time`, see `Lamps::update`.
+    pub(super) fn trace_lamps(&mut self, lamps: &[Lamp], figures: &Bvh, centre: Vec2, time: f32) {
+        let solid: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).collect();
+        let paper: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.paper).collect();
+        let glass: Option<Vec<&Bvh>> = self.glazed.then_some(self.parts.iter().flatten().map(|p| &p.glass).collect());
+        self.lamps.update(lamps, (&solid, &paper, glass.as_deref()), figures, centre, time);
+    }
+
+    /// Takes the span that holds the tallest thing loaded, true when `moon` is rewritten for it.
+    pub(super) fn fit_span(&mut self) -> bool {
+        let span = span_for(self.top() - 0.1);
+        if span == self.span || self.span == 0.0 {
+            return false;
+        }
+        respan(&mut self.moon, self.span, span);
+        if let Some((_, map, _)) = &mut self.coming {
+            respan(map, self.span, span);
+        }
+        self.span = span;
+        true
+    }
+
+    /// 0..1: how much of the great light `p` sees, by its map.
+    pub(super) fn sunlit(&self, p: Vec3) -> f32 {
+        if self.size == UVec2::ZERO {
+            return 1.0;
+        }
+        let at = ((p.truncate() - self.toward.truncate() / self.toward.z * p.z) / MOON_TEXEL).floor().as_ivec2();
+        let from = at - self.first;
+        if from.min_element() < 0 || from.cmpge(self.size.as_ivec2()).any() {
+            return 1.0;
+        }
+        let texel = &self.moon[self.byte(at)..];
+        let low = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * self.span + MOON_LOW;
+        ((p.z - low + 0.3) / 0.24).clamp(0.0, 1.0)
+    }
+
+    /// The colour in which the great light comes to `p`, white but where it has come through a pane.
+    fn stained(&self, p: Vec3) -> Vec3 {
+        let at = ((p.truncate() - self.toward.truncate() / self.toward.z * p.z) / MOON_TEXEL).floor().as_ivec2();
+        let from = at - self.first;
+        if !self.glazed || from.min_element() < 0 || from.cmpge(self.size.as_ivec2()).any() {
+            return Vec3::ONE;
+        }
+        let texel = &self.moon[self.moon.len() / 2 + self.byte(at)..];
+        let pane = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * self.span + MOON_LOW;
+        if p.z < pane - 0.18 { dyed([texel[2], texel[3]]) } else { Vec3::ONE }
     }
 
     /// See `Probes::forget`.
     pub fn forget(&mut self) {
         self.probes.forget();
+        self.deep.forget();
+        self.lamps.forget();
     }
 
     /// This frame's probes round `centre`, lit by the lantern as last traced. RGBA, see `probes`.
     pub fn trace_probes(&mut self, centre: Vec2, lamp: (Vec3, f32, Vec3), time: f32) -> &[u8] {
-        self.probes.update(&self.trees, &self.lantern, centre, lamp, time)
+        self.trace_blocks(centre, lamp, time, None)
+    }
+
+    /// `trace_probes`, and with `sun` (the colour of what comes straight from the great light) the coarse block too
+    /// and the great light's own bounce in both.
+    pub(super) fn trace_blocks(
+        &mut self,
+        centre: Vec2,
+        lamp: (Vec3, f32, Vec3),
+        time: f32,
+        sun: Option<Vec3>,
+    ) -> &[u8] {
+        let mut probes = std::mem::take(&mut self.probes);
+        let mut deep = std::mem::replace(&mut self.deep, Probes::deep());
+        let trees = self.solid_trees();
+        let lamps = self.lamps.lit();
+        // What reaches one hit from all but the lantern.
+        let others = |at: Vec3, normal: Vec3| {
+            let mut sum = probes::from_lamps(&lamps, at, normal);
+            if let Some(sun) = sun {
+                let facing = normal.dot(self.toward.normalize()).max(0.0);
+                if facing > 0.0 {
+                    sum += sun * (facing * self.sunlit(at)) * self.stained(at);
+                }
+            }
+            sum
+        };
+        let others = (sun.is_some() || !lamps.is_empty()).then_some(&others as probes::Others);
+        probes.update_with(&trees, &self.lantern, centre, lamp, others, time);
+        if sun.is_some() {
+            deep.update_with(&trees, &self.lantern, centre, lamp, others, time);
+        }
+        drop(trees);
+        (self.probes, self.deep) = (probes, deep);
+        &self.probes.texels
     }
 
     /// The probes' image as last traced.
@@ -427,49 +984,136 @@ impl Light {
     /// Where on the moon's map figures can throw shadows, looking no further than `reach` from `about`.
     /// First texel and size.
     pub fn footprint(&self, figures: &Bvh, about: Vec2, reach: f32) -> Option<(UVec2, UVec2)> {
-        if figures.tris.is_empty() {
-            return None;
-        }
-        let (lo, hi) = (figures.lo(), figures.hi());
-        let slant = MOON.truncate() / MOON.z;
-        let (a, b) = (slant * lo.z, slant * hi.z);
-        let min = (lo.truncate() - a.max(b)).max(about - reach);
-        let max = (hi.truncate() - a.min(b)).min(about + reach);
-        let texel = |p: Vec2| p.max(Vec2::ZERO).as_uvec2().min(self.size);
-        let (first, end) = (texel(min / MOON_TEXEL), texel((max / MOON_TEXEL).ceil()));
-        (end.x > first.x && end.y > first.y).then(|| (first, end - first))
+        self.shadowed(figures, about, reach).map(|(first, size)| (first.as_uvec2(), size))
     }
 
     /// The texels of the moon's map in a rectangle, with the figures' shadows laid over the wood's.
     pub fn patch(&self, (first, size): (UVec2, UVec2), figures: Option<&Bvh>) -> Vec<u8> {
+        // Only a window wraps round, and only the renderer has one: here it is one part.
+        self.patches((first.as_ivec2(), size), figures).pop().map_or_else(Vec::new, |part| part.1)
+    }
+
+    /// `footprint` in world texels, which is what a window needs.
+    pub(super) fn shadowed(&self, figures: &Bvh, about: Vec2, reach: f32) -> Option<(IVec2, UVec2)> {
+        if figures.tris.is_empty() {
+            return None;
+        }
+        let (lo, hi) = (figures.lo(), figures.hi());
+        let slant = self.toward.truncate() / self.toward.z;
+        let (a, b) = (slant * lo.z, slant * hi.z);
+        let min = (lo.truncate() - a.max(b)).max(about - reach);
+        let max = (hi.truncate() - a.min(b)).min(about + reach);
+        let end = self.first + self.size.as_ivec2();
+        let texel = |p: Vec2| p.as_ivec2().clamp(self.first, end);
+        let (first, end) = (texel((min / MOON_TEXEL).floor()), texel((max / MOON_TEXEL).ceil()));
+        (end.x > first.x && end.y > first.y).then(|| (first, (end - first).as_uvec2()))
+    }
+
+    /// `patch` of a rectangle of world texels, as parts of the image to upload, each with where it lies: more than one
+    /// where a window wraps round.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn patches(&self, rect: (IVec2, UVec2), figures: Option<&Bvh>) -> Vec<((UVec2, UVec2), Vec<u8>)> {
         let top = figures.map_or(0.0, |f| f.hi().z + 0.1);
-        let mut out = Vec::with_capacity((size.x * size.y * 4) as usize);
-        for y in first.y..first.y + size.y {
-            let row = (y * self.size.x + first.x) as usize * 4;
-            out.extend_from_slice(&self.moon[row..row + size.x as usize * 4]);
-        }
-        if let Some(figures) = figures {
-            bands(&mut out, size.x as usize * 4, |y, row| {
-                for (x, texel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let g = ((first + uvec2(x as u32, y as u32)).as_vec2() + 0.5) * MOON_TEXEL;
-                    let cast = sixteen((height(&[figures], g, top) - MOON_LOW) / MOON_SPAN);
-                    if cast > [texel[0], texel[1]] {
-                        texel[..2].copy_from_slice(&cast);
-                    }
+        let size = self.size.as_ivec2();
+        // What the window has left behind since is no longer there to restore.
+        let from = rect.0.max(self.first);
+        let to = (rect.0 + rect.1.as_ivec2()).min(self.first + size);
+        // Cut where the image ends.
+        let cut = |a: i32, b: i32, size: i32| {
+            let edge = (a.div_euclid(size) + 1) * size;
+            [(a, b.min(edge)), (edge, b)].into_iter().filter(|(a, b)| b > a)
+        };
+        let mut parts = Vec::new();
+        for (y0, y1) in cut(from.y, to.y, size.y) {
+            for (x0, x1) in cut(from.x, to.x, size.x) {
+                let (first, wide) = (ivec2(x0, y0), (x1 - x0) as usize);
+                let mut out = Vec::with_capacity(wide * (y1 - y0) as usize * 4);
+                for y in y0..y1 {
+                    out.extend_from_slice(&self.moon[self.byte(ivec2(x0, y))..][..wide * 4]);
                 }
-            });
+                if let Some(figures) = figures {
+                    bands(&mut out, wide * 4, |y, row| {
+                        for (x, texel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let g = ((first + ivec2(x as i32, y as i32)).as_vec2() + 0.5) * MOON_TEXEL;
+                            let cast = sixteen((height(&[figures], g, top, self.toward) - MOON_LOW) / self.span);
+                            if cast > [texel[0], texel[1]] {
+                                texel[..2].copy_from_slice(&cast);
+                            }
+                        }
+                    });
+                }
+                let place = first.rem_euclid(size).as_uvec2();
+                parts.push(((place, uvec2(wide as u32, (y1 - y0) as u32)), out));
+            }
         }
-        out
+        parts
     }
 }
 
 /// Whether a lantern sees `d` away in the direction `dir`, by its map.
 pub(super) fn lantern_seen(map: &[u8], dir: Vec3, d: f32) -> f32 {
+    map_seen(map, dir, d, LANTERN_FAR)
+}
+
+/// `map_seen`, in the colour of the pane the light has come through on its way.
+pub(super) fn map_light(map: &[u8], dir: Vec3, d: f32, scale: f32) -> Vec3 {
+    let seen = map_seen(map, dir, d, scale);
+    let at = MAP + map_texel(dir);
+    let Some(texel) = map.get(at..at + 4) else { return Vec3::splat(seen) };
+    let pane = u16::from_be_bytes([texel[0], texel[1]]);
+    let through = pane < u16::MAX && d > pane as f32 / 65535.0 * scale + 0.05;
+    if through { seen * dyed([texel[2], texel[3]]) } else { Vec3::splat(seen) }
+}
+
+/// How much light paper lets through, as `PAPER_LETS` in the shaders.
+pub const PAPER_LETS: f32 = 0.4;
+
+/// The byte at which the texel for a direction starts in a lantern's map.
+fn map_texel(dir: Vec3) -> usize {
     let column = (dir.y.atan2(dir.x) / TAU).rem_euclid(1.0) * LANTERN_SIZE.x as f32;
     let row = (0.5 + 0.5 * dir.z.signum() * dir.z.abs().sqrt()) * LANTERN_SIZE.y as f32;
-    let at = ((row as u32).min(LANTERN_SIZE.y - 1) * LANTERN_SIZE.x + (column as u32).min(LANTERN_SIZE.x - 1)) as usize;
-    let blocker = u16::from_be_bytes([map[at * 4], map[at * 4 + 1]]) as f32 / 65535.0 * LANTERN_FAR;
-    1.0 - ((d - blocker - 0.05) / 0.25).clamp(0.0, 1.0)
+    ((row as u32).min(LANTERN_SIZE.y - 1) * LANTERN_SIZE.x + (column as u32).min(LANTERN_SIZE.x - 1)) as usize * 4
+}
+
+/// `lantern_seen` for a map whose distance 1.0 is `scale`.
+pub(super) fn map_seen(map: &[u8], dir: Vec3, d: f32, scale: f32) -> f32 {
+    let at = map_texel(dir);
+    let read = |c: usize| u16::from_be_bytes([map[at + c], map[at + c + 1]]);
+    let blocker = read(0) as f32 / 65535.0 * scale;
+    let paper = read(2);
+    let through = if paper < u16::MAX && d > paper as f32 / 65535.0 * scale + 0.05 { PAPER_LETS } else { 1.0 };
+    (1.0 - ((d - blocker - 0.05) / 0.25).clamp(0.0, 1.0)) * through
+}
+
+/// For `cast`, in place of a channel: distances into RG and what is hit as `dye` into BA.
+pub(super) const PANES: usize = 4;
+
+/// Pulls the distances in `channel` of a map round `from`, 1.0 being `scale`, in to whatever of `trees` lies
+/// nearer and within `radius`. Each tree goes with how near a hit may be.
+pub(super) fn cast(map: &mut [u8], from: Vec3, radius: f32, scale: f32, trees: &[(&Bvh, f32)], channel: usize) {
+    if trees.is_empty() {
+        return;
+    }
+    let width = LANTERN_SIZE.x as usize;
+    let (panes, channel) = (channel == PANES, channel % PANES);
+    bands(map, width * 4 * 4, |band, texels| {
+        for (i, texel) in texels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let dir = lantern_ray(i % width, band * 4 + i / width);
+            let held = u16::from_be_bytes([texel[channel], texel[channel + 1]]);
+            // Nothing lies under the ground.
+            let mut far = if dir.z < 0.0 { radius.min((from.z + 0.3) / -dir.z) } else { radius };
+            if held < u16::MAX {
+                far = far.min(held as f32 / 65535.0 * scale);
+            }
+            let met = trees.iter().fold(None, |met, (t, past)| t.hit(from, dir, *past, &mut far).or(met));
+            if let Some(met) = met {
+                texel[channel..channel + 2].copy_from_slice(&sixteen(far / scale));
+                if panes {
+                    texel[2..].copy_from_slice(&dye(met.color));
+                }
+            }
+        }
+    });
 }
 
 /// The trees whose boxes overlap a square of ground.
@@ -478,15 +1122,66 @@ pub(super) fn reaching<'a>(trees: &[&'a Bvh], lo: Vec2, hi: Vec2) -> Vec<&'a Bvh
     trees.iter().copied().filter(over).collect()
 }
 
-/// The height the moon's light first meets something on its way down past `top` to the ground at `g`.
-fn height(trees: &[&Bvh], g: Vec2, top: f32) -> f32 {
-    let to_moon = MOON.normalize();
+/// Just over the highest of the trees.
+fn top_of(trees: &[&Bvh]) -> f32 {
+    trees.iter().fold(1.0f32, |top, t| top.max(t.hi().z)) + 0.1
+}
+
+/// `shade` for one tile and, where it has them, its panes.
+fn shade_tile((all, panes): (&[&Bvh], &[&Bvh]), toward: Vec3, span: f32, origin: IVec2, texels: &mut [u8]) {
+    let (map, stains) = texels.split_at_mut(TILE * TILE * 4);
+    shade(all, toward, (top_of(all), span), origin, TILE, map, false);
+    shade(panes, toward, (top_of(panes), span), origin, TILE, stains, true);
+}
+
+/// Writes into the RG of `texels`, rows of `width` from the world texel `origin`, how low the light reaches from
+/// `toward`, past `trees` none of which is higher than `top`. For `panes`, their height and `dye`, or 0 where none is.
+/// shortcut: light that comes through several panes takes the colour of the first; multiply them if that is seen.
+fn shade(
+    trees: &[&Bvh],
+    toward: Vec3,
+    (top, span): (f32, f32),
+    origin: IVec2,
+    width: usize,
+    texels: &mut [u8],
+    panes: bool,
+) {
+    let to_light = toward.normalize();
+    let shift = (to_light / to_light.z * top).truncate();
+    let rows = texels.len() / (width * 4);
+    for tile in 0..width / TILE {
+        let lo = (origin + ivec2((tile * TILE) as i32, 0)).as_vec2() * MOON_TEXEL;
+        let hi = lo + vec2(TILE as f32, rows as f32) * MOON_TEXEL;
+        // Trees in the slanted column over this piece.
+        let near = reaching(trees, lo.min(lo + shift), hi.max(hi + shift));
+        for y in 0..rows {
+            for x in 0..TILE {
+                let g = lo + (vec2(x as f32, y as f32) + 0.5) * MOON_TEXEL;
+                let (height, met) = met_at(&near, g, top, toward);
+                let texel = &mut texels[(y * width + tile * TILE + x) * 4..][..4];
+                let low = sixteen((height - MOON_LOW) / span);
+                match met {
+                    Some(pane) if panes => texel.copy_from_slice(&[low, dye(pane.color)].concat()),
+                    None if panes => texel.fill(0),
+                    _ => texel[..2].copy_from_slice(&low),
+                }
+            }
+        }
+    }
+}
+
+/// The height the light from `toward` first meets something on its way down past `top` to the ground at `g`.
+fn height(trees: &[&Bvh], g: Vec2, top: f32, toward: Vec3) -> f32 {
+    met_at(trees, g, top, toward).0
+}
+
+/// `height`, and what is met there.
+fn met_at<'a>(trees: &[&'a Bvh], g: Vec2, top: f32, toward: Vec3) -> (f32, Option<&'a Tri>) {
+    let to_moon = toward.normalize();
     let from = g.extend(0.0) + to_moon / to_moon.z * top;
     let mut far = (top - MOON_LOW) / to_moon.z;
-    for t in trees {
-        t.hit(from, -to_moon, 0.0, &mut far);
-    }
-    top - far * to_moon.z
+    let met = trees.iter().fold(None, |met, t| t.hit(from, -to_moon, 0.0, &mut far).or(met));
+    (top - far * to_moon.z, met)
 }
 
 #[cfg(test)]
@@ -582,5 +1277,181 @@ mod tests {
         let there = ((vec2(3.0, 1.0) - MOON.truncate() / MOON.z) / MOON_TEXEL).as_uvec2();
         assert!(at(&patch, size.x, there - first) > 0.5);
         assert!(at(&light.moon, light.size.x, there) <= MOON_LOW + 0.01);
+    }
+
+    #[test]
+    fn a_map_brought_round_bit_by_bit_is_the_map_traced_at_once() {
+        let mut b = block(vec3(3.0, 3.0, 2.0), 0.4);
+        b.sheet(Vec2::ZERO, 40.0, 4, Material::Ground, |_| (0.0, Vec3::ONE));
+        b.glyph(vec3(9.0, 9.0, 2.0), b'*', 1.0, 0.0, 0.2, Vec3::ONE);
+        let world = [(Vec2::ZERO, b)];
+        for (degrees, at_once) in [(2.0f32, false), (2.0, true), (40.0, false)] {
+            let wish = glam::Quat::from_rotation_z(degrees.to_radians()) * MOON;
+            let mut light = Light::new(&world);
+            let usual = light.moon.clone();
+            assert!(!light.turn_to(MOON, true), "nothing has moved");
+            let mut calls = 1;
+            while !light.turn_to(wish, at_once) {
+                assert_eq!((light.toward, &light.moon), (MOON, &usual), "the old map stays until the new is whole");
+                calls += 1;
+                assert!(calls < 100_000);
+            }
+            assert!(calls == 1 || !at_once && degrees < 3.0);
+            assert_eq!(light.toward, wish);
+            assert!(light.moon == Light::lit_from(&world, wish).moon && light.moon != usual);
+        }
+    }
+
+    #[test]
+    fn a_tall_world_takes_the_wide_span_and_a_low_one_keeps_the_usual() {
+        let low = Light::new(&[(Vec2::ZERO, block(vec3(3.0, 3.0, 12.0), 1.0))]);
+        let high = Light::new(&[(Vec2::ZERO, block(vec3(3.0, 20.0, 30.0), 1.0))]);
+        assert_eq!((low.span, high.span), (MOON_SPAN, TALL_SPAN));
+        // The map of the tall one reaches where its shadow falls, and the roof of it is seen there.
+        let fall = vec2(3.0, 20.0) - MOON.truncate() / MOON.z * 30.0;
+        assert!(high.sunlit(fall.extend(0.0)) < 0.5 && high.sunlit(vec3(3.0, 20.0, 32.0)) > 0.5);
+        let mut streamed = Light::default();
+        streamed.stream();
+        streamed.put(0, Some(Part::new(&block(vec3(3.0, 3.0, 2.0), 1.0))));
+        assert!(!streamed.fit_span());
+        streamed.put(1, Some(Part::new(&block(vec3(3.0, 3.0, 30.0), 1.0))));
+        assert!(streamed.fit_span() && streamed.span == TALL_SPAN);
+        streamed.put(1, None);
+        assert!(streamed.fit_span() && streamed.span == MOON_SPAN);
+    }
+
+    #[test]
+    fn paper_lets_a_lamp_through_dimly() {
+        let mut b = Batch::default();
+        b.block(vec3(2.0, 0.0, 1.0), vec3(0.05, 1.0, 1.0), 0.0, Vec3::ONE, Material::Paper);
+        let mut light = Light::new(&[(Vec2::ZERO, b)]);
+        light.trace_lantern(vec3(0.0, 0.0, 1.0), 10.0, &Bvh::new(Vec::new()));
+        assert_eq!(lantern_seen(&light.lantern, Vec3::X, 1.5), 1.0);
+        assert_eq!(lantern_seen(&light.lantern, Vec3::X, 4.0), PAPER_LETS);
+        assert_eq!(lantern_seen(&light.lantern, Vec3::NEG_X, 4.0), 1.0);
+    }
+
+    #[test]
+    fn a_pane_lets_light_through_in_its_colour() {
+        let red = vec3(1.0, 0.0, 0.0);
+        let mut b = Batch::default();
+        b.sheet(Vec2::ZERO, 16.0, 1, Material::Ground, |_| (0.0, Vec3::ONE));
+        let clear = Light::new(&[(Vec2::ZERO, b)]);
+        assert!(!clear.glazed && clear.moon.len() == clear.size.element_product() as usize * 4);
+        let mut b = Batch::default();
+        b.sheet(Vec2::ZERO, 16.0, 1, Material::Ground, |_| (0.0, Vec3::ONE));
+        b.block(vec3(8.0, 8.0, 3.0), vec3(1.0, 1.0, 0.05), 0.0, red, Material::Glass);
+        let mut streamed = Light::default();
+        streamed.stream();
+        streamed.follow(vec2(8.0, 8.0));
+        streamed.put(0, Some(Part::new(&b)));
+        streamed.trace_tiles(vec2(8.0, 8.0), true);
+        let whole = Light::new(&[(Vec2::ZERO, b)]);
+        // Once as traced at first, and once the light has moved a little, over several calls.
+        let wish = glam::Quat::from_rotation_z(0.05) * MOON;
+        for mut light in [whole, streamed] {
+            for toward in [MOON, wish] {
+                let mut calls = 0;
+                while light.toward != toward {
+                    light.turn_to(toward, false);
+                    calls += 1;
+                    assert!(calls < 100_000);
+                }
+                let below = vec3(8.0, 8.0, 3.0) - toward / toward.z * 2.0;
+                let above = vec3(8.0, 8.0, 3.0) + toward / toward.z * 2.0;
+                assert_eq!((light.sunlit(below), light.stained(below), light.stained(above)), (1.0, red, Vec3::ONE));
+                assert_eq!(light.stained(below + Vec3::Y * 3.0), Vec3::ONE);
+            }
+            light.trace_lantern(vec3(8.0, 8.0, 1.0), 10.0, &Bvh::new(Vec::new()));
+            let seen = |dir: Vec3, d: f32| map_light(&light.lantern, dir, d, LANTERN_FAR);
+            assert_eq!((seen(Vec3::Z, 1.5), seen(Vec3::Z, 4.0), seen(Vec3::X, 4.0)), (Vec3::ONE, red, Vec3::ONE));
+        }
+    }
+
+    #[test]
+    fn what_falls_lands_on_a_roof_and_not_under_it() {
+        let mut b = block(vec3(3.0, 3.0, 2.0), 1.0);
+        b.sheet(Vec2::ZERO, 8.0, 16, Material::Ground, |p| (if p.x > 6.0 { -0.5 } else { 0.0 }, Vec3::ONE));
+        b.sheet(Vec2::ZERO, 8.0, 1, Material::Water, |_| (-0.2, Vec3::ONE));
+        let light = Light::new(&[(Vec2::ZERO, b)]);
+        let down = |x: f32, y: f32| light.lands(vec3(x, y, 8.0), Vec3::NEG_Z);
+        assert_eq!(down(3.0, 3.0), (5.0, false));
+        assert_eq!(down(1.0, 6.0), (8.0, false));
+        assert_eq!(down(7.0, 3.0), (8.2, true));
+        // Slanting in from the side, it is stopped by the wall rather than passing under the roof.
+        let (far, _) = light.lands(vec3(0.0, 3.0, 8.0), vec3(0.4, 0.0, -1.0));
+        assert!(far < 8.0, "{far}");
+    }
+
+    /// A yard of ground with a pond and a post in it, its corner at `at`.
+    fn yard(at: Vec2) -> Batch {
+        let mut b = block((at + vec2(9.0, 9.0)).extend(2.0), 0.6);
+        let pond = |p: Vec2| (p - at - vec2(4.0, 4.0)).length() < 2.0;
+        b.sheet(at, 16.0, 32, Material::Ground, |p| (if pond(p) { -0.5 } else { 0.0 }, Vec3::ONE));
+        b.sheet(at + 1.0, 6.0, 4, Material::Water, |_| (-0.2, Vec3::ONE));
+        b
+    }
+
+    /// Where the window and a whole map differ, texels of the world both hold.
+    fn differ(window: &Light, whole: &Light) -> usize {
+        let from = window.first.max(IVec2::ZERO);
+        let to = (window.first + window.size.as_ivec2()).min(whole.size.as_ivec2());
+        assert!(to.x - from.x >= 256 && to.y - from.y >= 256, "{from} {to}");
+        (from.y..to.y)
+            .flat_map(|y| (from.x..to.x).map(move |x| ivec2(x, y)))
+            .filter(|&at| window.moon[window.byte(at)..][..4] != whole.moon[whole.byte(at)..][..4])
+            .count()
+    }
+
+    #[test]
+    fn a_window_finds_a_texel_at_its_own_place_however_it_has_moved() {
+        let mut light = Light::default();
+        light.stream();
+        light.put(0, Some(Part::new(&yard(vec2(200.0, 40.0)))));
+        for about in [vec2(208.0, 48.0), vec2(150.0, 48.0), vec2(190.0, 70.0), vec2(208.0, 48.0)] {
+            light.follow(about);
+            light.trace_tiles(about, true);
+            // The pond is damp, the dry ground far from it is not, nor is what lies outside the window.
+            assert!(light.damp(vec2(204.0, 44.0)) > 0.9 && light.damp(vec2(214.0, 54.0)) == 0.0, "{about}");
+            assert_eq!(light.damp(vec2(204.0, 44.0) + 128.0), 0.0);
+            let rect = (light.first + (WINDOW as i32 / 2), uvec2(8, 8));
+            assert_eq!(light.patches(rect, None).iter().map(|p| p.1.len()).sum::<usize>(), 256);
+        }
+        light.follow(vec2(-300.0, -300.0));
+        assert_eq!(light.damp(vec2(204.0, 44.0)), 0.0);
+    }
+
+    #[test]
+    fn a_map_streamed_tile_by_tile_is_the_map_traced_at_once_and_a_chunk_taken_away_leaves_none() {
+        let world = [
+            (Vec2::ZERO, yard(vec2(16.0, 16.0))),
+            (Vec2::ZERO, yard(vec2(40.0, 24.0))),
+            (Vec2::ZERO, yard(Vec2::ZERO)),
+        ];
+        let whole = Light::new(&world);
+        let mut light = Light::default();
+        light.stream();
+        light.follow(vec2(32.0, 32.0));
+        let trace = |light: &mut Light| while !light.trace_tiles(vec2(32.0, 32.0), false).is_empty() {};
+        for (i, (_, b)) in world.iter().enumerate().take(2) {
+            light.put(i, Some(Part::new(b)));
+            trace(&mut light);
+        }
+        let two = light.moon.clone();
+        light.put(2, Some(Part::new(&world[2].1)));
+        trace(&mut light);
+        assert_eq!(differ(&light, &whole), 0);
+        assert!(light.moon != two);
+        light.put(2, None);
+        trace(&mut light);
+        assert_eq!(differ(&light, &Light::new(&world[..2])), 0);
+
+        // And a light brought round in the window is the light traced for it at once.
+        let wish = glam::Quat::from_rotation_z(0.05) * MOON;
+        let old = light.moon.clone();
+        while !light.turn_to(wish, false) {
+            assert_eq!((light.toward, &light.moon), (MOON, &old));
+        }
+        assert_eq!(differ(&light, &Light::lit_from(&world[..2], wish)), 0);
     }
 }

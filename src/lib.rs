@@ -8,17 +8,23 @@ pub mod camera;
 mod ffi;
 mod fog;
 pub mod gamepad;
+mod glb;
 pub mod hair;
+mod lamps;
 pub mod mesh;
 #[cfg(target_os = "macos")]
 mod metal;
 pub mod physics;
+pub mod plants;
 pub mod probes;
 pub mod rand;
 pub mod renderer;
+pub mod rig;
+mod ripples;
 pub mod text;
 pub mod trace;
 mod tracer;
+mod weather;
 
 /// Compiles the program in the guide, so that it cannot go stale.
 #[cfg(doctest)]
