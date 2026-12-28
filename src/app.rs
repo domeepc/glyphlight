@@ -2,9 +2,10 @@
 //! what is to be seen.
 use crate::audio::Audio;
 use crate::gamepad::{Gamepad, PadState};
-use crate::mesh::Layers;
+use crate::mesh::{Batch, Layers};
 use crate::renderer::{Renderer, Scene};
-use glam::{Vec2, vec2};
+use crate::text::BLOCK;
+use glam::{Vec2, Vec3, vec2};
 use miniquad::conf::{AppleGfxApi, Conf, Platform};
 use miniquad::{EventHandler, KeyCode, KeyMods, MouseButton, window};
 use std::collections::HashSet;
@@ -45,6 +46,51 @@ impl<T: Copy + Eq + Hash> Keys<T> {
     }
 }
 
+/// One character of a `Cursor`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CursorGlyph {
+    /// Where its middle lies from the pointer, in window pixels, y up.
+    pub offset: Vec2,
+    pub ch: u8,
+    /// Height in window pixels.
+    pub size: f32,
+    /// Radians anticlockwise.
+    pub angle: f32,
+    pub color: Vec3,
+}
+
+/// A mouse pointer drawn in characters, over everything, each with a dark copy behind it. The hot spot is at the
+/// pointer: place the glyphs round it.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Cursor {
+    /// At most `Cursor::MOST` are drawn, the later over the earlier.
+    pub glyphs: Vec<CursorGlyph>,
+}
+
+impl Cursor {
+    pub const MOST: usize = 64;
+
+    /// The glyphs as far as they are obeyed: numbers only, sizes from 1 to 256.
+    fn held(&self) -> impl Iterator<Item = CursorGlyph> {
+        self.glyphs
+            .iter()
+            .take(Self::MOST)
+            .filter(|g| g.offset.is_finite() && g.color.is_finite() && g.size.is_finite() && g.angle.is_finite())
+            .map(|&g| CursorGlyph { size: g.size.clamp(1.0, 256.0), ch: g.ch.clamp(32, BLOCK), ..g })
+    }
+
+    fn draw(&self, at: Vec2, ui: &mut Batch) {
+        let mut put = |g: CursorGlyph, shift: Vec2, color: Vec3| {
+            // A glyph turns and stands on the middle of its foot.
+            let foot = at + g.offset + shift - Vec2::from_angle(g.angle).rotate(vec2(0.0, g.size * 0.5));
+            ui.glyph(foot.extend(0.0), g.ch, g.size, g.angle, 0.0, color);
+        };
+        // All the shadows first, so that none darkens a neighbour.
+        self.held().for_each(|g| put(g, vec2(2.0, -2.0), Vec3::splat(0.01)));
+        self.held().for_each(|g| put(g, Vec2::ZERO, g.color));
+    }
+}
+
 /// What the caller's function is given each frame.
 pub struct App {
     pub renderer: Renderer,
@@ -65,6 +111,8 @@ pub struct App {
     /// How far the wheel turned since the last frame.
     pub wheel: Vec2,
     pub pad: PadState,
+    /// Drawn at the pointer in place of the system's while it is Some. It stays until changed.
+    pub cursor: Option<Cursor>,
     /// The window is closing: this is the last call and nothing more is drawn, so save now.
     pub closing: bool,
     pub(crate) keys: Keys<KeyCode>,
@@ -109,6 +157,8 @@ struct Runner {
     frame: Box<dyn FnMut(&mut App) -> Scene>,
     gamepad: Gamepad,
     last: Instant,
+    /// The system's pointer is hidden.
+    hidden: bool,
 }
 
 impl Runner {
@@ -150,6 +200,14 @@ impl EventHandler for Runner {
         app.pad = self.gamepad.poll();
         app.layers.clear();
         let scene = (self.frame)(app);
+        if let Some(cursor) = &app.cursor {
+            cursor.draw(app.mouse, &mut app.layers.ui);
+        }
+        // It hides over this window only, so outside it the pointer is the system's.
+        if self.hidden != app.cursor.is_some() {
+            self.hidden = app.cursor.is_some();
+            window::show_mouse(!self.hidden);
+        }
         // A minimised window may have no size at all.
         if app.screen.min_element() >= 1.0 {
             app.renderer.draw(&scene, &app.layers);
@@ -234,6 +292,7 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             mouse: Vec2::ZERO,
             wheel: Vec2::ZERO,
             pad: PadState::default(),
+            cursor: None,
             closing: false,
             keys: Keys::new(),
             buttons: Keys::new(),
@@ -241,7 +300,7 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             turn: 0.0,
             save_to: None,
         };
-        Box::new(Runner { app, frame: Box::new(frame), gamepad: Gamepad::new(), last: Instant::now() })
+        Box::new(Runner { app, frame: Box::new(frame), gamepad: Gamepad::new(), last: Instant::now(), hidden: false })
     });
     Ok(())
 }
@@ -249,6 +308,21 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_is_held_and_drawn_with_a_shadow_round_the_pointer() {
+        let glyph = CursorGlyph { offset: vec2(4.0, -4.0), ch: 7, size: 900.0, angle: 0.0, color: Vec3::ONE };
+        let odd = CursorGlyph { offset: vec2(f32::NAN, 0.0), ..glyph };
+        let cursor = Cursor { glyphs: vec![glyph, odd] };
+        let mut ui = Batch::default();
+        cursor.draw(vec2(100.0, 200.0), &mut ui);
+        assert_eq!(ui.glyphs.len(), 2);
+        let drawn = ui.glyphs[1];
+        assert_eq!((drawn.ch, drawn.size, drawn.color), (32.0, 256.0, Vec3::ONE));
+        assert_eq!(drawn.pos, vec2(104.0, 68.0).extend(0.0));
+        assert!(ui.glyphs[0].color.max_element() < 0.05);
+        assert_eq!(Cursor { glyphs: vec![glyph; 99] }.held().count(), Cursor::MOST);
+    }
 
     #[test]
     fn a_second_window_is_refused() {

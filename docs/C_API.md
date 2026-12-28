@@ -114,15 +114,28 @@ ids are 64 bits wide.
 | | `gly_key_pressed` | Whether a key went down this frame |
 | | `gly_save_frame` | Saves this frame as a PPM picture |
 | Drawing | `gly_load_world` | Uploads the static world |
+| | `gly_add_chunk` | Adds one chunk of a world too large to load at once, and gives its key |
+| | `gly_remove_chunk` | Takes a chunk out again |
 | | `gly_layer` | One of the four per-frame batches |
 | | `gly_look_default` | The starting look |
 | | `gly_set_look` | Bloom, fog, anti-aliasing, boughs, tints |
 | | `gly_set_grain` | Size of the characters, 0.5 to 2; smaller is finer |
 | | `gly_set_world_grain` | Size of the static world's characters beside the grain, 0.5 to 2 |
 | | `gly_batch_set_fine` | Solids added from now on are written with the small characters of figures |
+| | `gly_set_figures` | Figures' own grain, share of the wash and depth of shade |
 | | `gly_set_wash` | How much of a cell's own colour lies behind its letter, 0 to 1 |
 | | `gly_set_stroke` | Width of the strokes of wind-blown loose glyphs, 0.25 to 1 |
 | | `gly_set_slice` | Cuts the finished picture along a line and slides its sides apart; the UI stays whole |
+| | `gly_set_sky` | Where the sun or moon stands, the tints of its straight and all-round light, its face in water, cloud shadows |
+| | `gly_set_weather` | Rain, snow, wet, lying snow and wind |
+| | `gly_set_plants` | Plants lean with the wind, gusts run through them, and walkers tread them down |
+| | `gly_set_walkers` | Where figures besides the player stand, for the same |
+| | `gly_ripple` | A step in water: rings, and drops that jump up |
+| | `gly_set_lamps` | Lights besides the lantern, up to 32 units far; the six that matter most to the view are obeyed |
+| | `gly_set_deep` | Bounced light in halls and caves: dark when closed, and the sun bounces |
+| | `gly_set_shafts` | The great light seen in the dust, coloured behind `GLY_MATERIAL_GLASS`, and lamps glowing in the air, 0 to 4 |
+| | `gly_set_open` | Dissolves what stands above a height within a radius, to look into a hall |
+| | `gly_set_cursor` | A mouse pointer of characters in place of the system's |
 | | `gly_project` | World point to window pixels |
 | | `gly_set_turn` | Turns the view about the vertical, in radians |
 | | `gly_fade` | How much of a chunk of the world is drawn, 0 to 1 |
@@ -135,10 +148,30 @@ ids are 64 bits wide.
 | | `gly_batch_blob` | An ellipsoid |
 | | `gly_batch_block` | A box |
 | | `gly_batch_glyph` | One loose character |
+| | `gly_batch_sprig` | One character of a plant that bends as a whole |
+| | `gly_batch_plant` | A patch of grass or reeds, a bush or a tree (`GlyPlant`) |
 | | `gly_batch_water_tile` | A character floating on water |
 | | `gly_batch_text` | A line of text for the UI layer |
 | | `gly_set_font` | Writes a face in a font of yours, before `gly_run` |
 | | `gly_text_width` | How wide that text is |
+| Rigs | `gly_rig_load` | Reads a `.glb` file held in memory |
+| | `gly_rig_new` | An empty rig |
+| | `gly_rig_free` | Frees it |
+| | `gly_rig_add_bone` | Adds a bone under another |
+| | `gly_rig_add_part` | Hangs the solids of a batch on a bone |
+| | `gly_rig_bone` | The index of a bone by name |
+| | `gly_rig_clip` | The index of a clip by name |
+| | `gly_rig_duration` | How long a clip is |
+| Poses | `gly_pose_new` | A pose of a rig, at rest |
+| | `gly_pose_free` | Frees it |
+| | `gly_pose_rest` | Back to rest |
+| | `gly_pose_sample` | What a clip shows at a time |
+| | `gly_pose_blend` | Some of the way to another pose, whole or from a bone on |
+| | `gly_pose_get` | One bone's place in its parent |
+| | `gly_pose_set` | Sets that |
+| | `gly_pose_reach` | Two bone IK: a foot or hand to a point |
+| | `gly_pose_bone_at` | Where a bone is in the world |
+| | `gly_pose_draw` | Models the posed rig into a batch |
 | Fur and hair | `gly_batch_index_count` | Where the next solid in a batch begins |
 | | `gly_fur_default` | A coat to start from |
 | | `gly_batch_fur` | Grows fur on what was added since |
@@ -180,6 +213,11 @@ ids are 64 bits wide.
 | | `gly_cloth_draw` | Models it into a batch |
 | | `gly_physics_wind` | Sets the wind, which blows cloth only |
 
+A `GlyRig` and its `GlyPose`s are handles of their own kinds: each call checks that they are live, of the right
+kind, and that the pose has a transform for every bone of the rig. Loading takes the bytes of a `.glb` file, not a
+path; [the guide](GUIDE.md#from-blender) says how to export one. A rig built in code is animated by `gly_pose_set`;
+there is no call to make clips. Hair from `gly_hair_new` is a handle of its own kind too.
+
 ## Failure
 
 Bad input never crashes. The call does nothing, writes one line to stderr and returns `false`, `NULL`, 0 or
@@ -199,6 +237,7 @@ Refused input includes:
   a weight outside 0.01 to 1000, a stiffness outside 0 to 60
 - a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
 - wind longer than 50
+- a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
 
 A scene with bad numbers is replaced by a plain view of the origin.
@@ -215,9 +254,11 @@ lets it fall.
 
 ## Limits
 
+- A chunk given to `gly_add_chunk` must lie in x and y from -5000 to 5000, and z from -1000 to 1000. It is made
+  ready on the calling thread, a few milliseconds for a full one: add one a frame.
 - The static world must lie in x and y from 0 to 1024, and z from -1000 to 1000. A large world is slow to load and
   takes hundreds of megabytes, as the moonlight starts at the origin.
-- There is one lantern and one fixed moon.
+- There is one lantern and one great light, sun or moon.
 - Characters 32 to 127 only. Other bytes in text show as `?`.
 - Gamepads work only on Linux.
 - A ray or a character sees bodies as of the last step. Before the first step it sees none.

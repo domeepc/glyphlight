@@ -13,6 +13,8 @@ void main() {
     frag = vec4(v_color * ink, v_glow * ink);
 #else
     if (ink < 0.25) discard;
-    frag = vec4(v_color, ink);
+    // Rain and snow are seen through.
+    // Of what is mirrored, first only the depth.
+    frag = vec4(v_color, u_grid.z > 3.5 ? 0.0 : u_grid.w > 2.5 ? ink * 0.6 : ink);
 #endif
 }

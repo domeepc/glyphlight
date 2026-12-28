@@ -2,8 +2,10 @@
 //! readies the next frame. All that is traced goes over to the thread and comes back with the
 //! results, so that only one of the two ever holds it.
 use super::fog;
+use super::renderer::{Lamp, Weather};
 use super::trace::{Bvh, Light, Tri};
-use glam::{UVec2, Vec2, Vec3};
+use super::weather::Drops;
+use glam::{IVec2, UVec2, Vec2, Vec3};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Figures further from the camera's target than this throw no moon shadows: they are off screen.
@@ -12,7 +14,7 @@ const SHADOW_REACH: f32 = 16.0;
 const JUMP: f32 = 1.0;
 
 /// What a frame's light is traced for. The shaders must be told this lamp and centre, not later ones.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Frame {
     /// Lantern position and radius. Radius 0 is out.
     pub lamp: (Vec3, f32),
@@ -24,6 +26,13 @@ pub struct Frame {
     pub cut: u32,
     /// `Camera::turn`: the mist is summed along the view.
     pub turn: f32,
+    /// Where the great light is wished, as held. `Light::toward` is where the map has it.
+    pub toward: Vec3,
+    pub weather: Weather,
+    /// Half the window in world units, across the screen and up it.
+    pub view: Vec2,
+    /// `Look::deep`: the colour of what comes straight from the great light, to be bounced.
+    pub sun: Option<Vec3>,
 }
 
 impl Frame {
@@ -46,16 +55,30 @@ pub struct Work {
     /// The frame last traced, or about to be. `None` until a wood has been.
     pub frame: Option<Frame>,
     pub figures: Vec<Tri>,
+    pub lamps: Vec<Lamp>,
     /// Parts of the moon's map to upload, in this order.
     pub patches: Vec<(Rect, Vec<u8>)>,
-    /// Where on the moon's map figures were last drawn.
-    shaded: Option<Rect>,
+    /// Where on the moon's map figures were last drawn, in world texels.
+    shaded: Option<(IVec2, UVec2)>,
+    /// The moon's map is a new one and wants uploading whole, before the patches.
+    pub redrawn: bool,
+    /// Set by `forget`: the next map must not lag behind.
+    at_once: bool,
+    pub drops: Drops,
 }
 
 impl Work {
     /// Forgets the last wood.
     pub fn load(&mut self, light: Light) {
-        (self.light, self.frame, self.shaded) = (light, None, None);
+        (self.light, self.frame, self.shaded, self.redrawn) = (light, None, None, false);
+        self.patches.clear();
+        self.drops.clear();
+    }
+
+    /// Makes the map a window, and drops what was traced of the old one.
+    pub fn stream(&mut self) {
+        self.light.stream();
+        (self.frame, self.shaded, self.redrawn) = (None, None, false);
         self.patches.clear();
     }
 
@@ -63,23 +86,41 @@ impl Work {
     pub fn forget(&mut self) {
         self.light.forget();
         self.mist.forget();
+        self.drops.clear();
+        self.at_once = true;
     }
 
     /// Traces `frame`: all round the lantern, the mist, the probes and the figures' shadows from the moon.
     pub fn run(&mut self) {
-        let Some(Frame { lamp: (from, radius), colour, centre, time, turn, .. }) = self.frame else { return };
+        let Some(frame @ Frame { lamp: (from, radius), colour, centre, time, turn, toward, .. }) = self.frame else {
+            return;
+        };
+        // Before the figures, whose shadows lie on whichever map this leaves.
+        let at_once = std::mem::take(&mut self.at_once);
+        self.redrawn |= self.light.fit_span();
+        let mut touched = self.light.follow(centre);
+        self.redrawn |= self.light.turn_to(toward, at_once);
+        touched.extend(self.light.trace_tiles(centre, at_once));
+        self.patches.clear();
+        // Past this many tiles one upload of the whole map is the cheaper.
+        if touched.len() > 64 {
+            self.redrawn = true;
+        } else {
+            self.patches.extend(touched.into_iter().flat_map(|slot| self.light.tile(slot)));
+        }
+        self.drops.fall(&self.light, &frame);
         let figures = Bvh::new(std::mem::take(&mut self.figures));
         if radius > 0.0 {
             self.light.trace_lantern(from, radius, &figures);
             fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
         }
-        self.light.trace_probes(centre, (from, radius, colour), time);
+        self.light.trace_lamps(&self.lamps, &figures, centre, time);
+        self.light.trace_blocks(centre, (from, radius, colour), time, frame.sun);
         // Put back the wood where figures stood, then shade where they stand now.
-        let now = self.light.footprint(&figures, centre, SHADOW_REACH);
-        self.patches.clear();
+        let now = self.light.shadowed(&figures, centre, SHADOW_REACH);
         for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
             let Some(rect) = rect else { continue };
-            self.patches.push((rect, self.light.patch(rect, figures)));
+            self.patches.extend(self.light.patches(rect, figures));
         }
         self.shaded = now;
     }
@@ -148,8 +189,8 @@ mod tests {
                 colour: Vec3::ONE,
                 centre: vec2(4.0, 4.0),
                 time: i as f32,
-                cut: 0,
-                turn: 0.0,
+                toward: crate::trace::MOON,
+                ..Default::default()
             };
             (here.frame, here.figures) = (Some(frame), solids(&figure));
             here.run();
@@ -181,8 +222,8 @@ mod tests {
             colour: Vec3::ONE,
             centre: vec2(4.0, 4.0),
             time,
-            cut: 0,
-            turn: 0.0,
+            toward: crate::trace::MOON,
+            ..Default::default()
         };
         let lit = |frames: &[Frame], forget: bool| {
             let mut work = Work::default();

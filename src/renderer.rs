@@ -3,6 +3,10 @@
 //! depth buffer.
 use super::camera::{Camera, TALL};
 use super::fog;
+use super::lamps;
+pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
+#[cfg(any(test, not(target_os = "macos")))]
+use super::mesh::SPRIG;
 use super::mesh::{Batch, FINE, Glyph, Layers, Vertex};
 // These take the place of miniquad's.
 #[cfg(target_os = "macos")]
@@ -10,12 +14,14 @@ use super::metal::{
     Bindings, BlendState, BufferId, BufferSource, Context, Pipeline, PipelineParams, RenderPass, ShaderId, TextureId,
     UniformsSource,
 };
+use super::plants::{Bent, TREADS};
 use super::probes;
 use super::rand::Rng;
+use super::ripples::{self, Rings};
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
-use super::trace::{self, Light};
+use super::trace::{self, Light, Part};
 use super::tracer::{Frame, Tracer};
-use glam::{UVec2, Vec2, Vec3, uvec2, vec2};
+use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
 use miniquad::*;
 
 #[cfg(not(target_os = "macos"))]
@@ -29,8 +35,9 @@ const RAMPS: [&[u8; 16]; 8] = [
     b" .,`'.:,;~\"^*%&#",
     b" .-:=+/<xzXk%#W@",
     b" .':;(?JYVXAKRM@",
+    // Glow, and Bone which is written as it is.
     b"  .:-=+*oxsO0#%@",
-    b"  .:-=+*oxsO0#%@",
+    b" ..,,-::;;==++xx",
 ];
 /// Atlas layout: ASCII 32..128 once per face, then one row per ramp. `glyph.vert` mirrors this.
 const COLUMNS: usize = 16;
@@ -74,6 +81,41 @@ pub struct Scene {
     pub cut: u32,
 }
 
+/// A light of its own besides the lantern, see `Renderer::lamps`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Lamp {
+    pub at: Vec3,
+    /// How far it reaches, at most `LAMP_REACH`. 0 is out.
+    pub radius: f32,
+    /// What a surface right at it gets: the lantern's is (2.3, 1.38, 0.6). Held within 0 and 16.
+    pub color: Vec3,
+}
+
+/// A hole looked through into a hall or under rock: what stands above `height` over the ground within `radius` of
+/// `at` dissolves. It still casts its shadow and stops the rain.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Open {
+    pub at: Vec2,
+    pub radius: f32,
+    pub height: f32,
+    /// How far it is open, 0 to 1.
+    pub amount: f32,
+}
+
+impl Open {
+    fn held(self) -> Self {
+        if !self.at.is_finite() {
+            return Self::default();
+        }
+        Self {
+            at: self.at,
+            radius: held_amount(self.radius, 1000.0, 0.0),
+            height: held_amount(self.height, 1000.0, 0.0),
+            amount: held_amount(self.amount, 1.0, 0.0),
+        }
+    }
+}
+
 /// Switches over how a frame looks, kept on the `Renderer`.
 #[derive(Clone, Copy)]
 pub struct Look {
@@ -98,11 +140,134 @@ pub struct Look {
     /// How much of each cell's own shaded colour lies behind its letter, in the world and on figures, so that
     /// surfaces read as solid and letters as their texture. 0 is the usual, 1 the fullest.
     pub wash: f32,
+    /// How figures are written and lit, apart from the world.
+    pub figures: Figures,
     /// Width of the strokes of the loose glyphs that bend in the wind, as a share of the usual: thinner grass of the
     /// same height. Held within 0.25 to 1.
     pub stroke: f32,
     /// A cut through the finished picture. None is usual.
     pub slice: Slice,
+    /// The great light: where it stands and what colour it gives.
+    pub sky: Sky,
+    /// Rain, snow and wind. None is usual.
+    pub weather: Weather,
+    /// Bounced light in large spaces: a coarse block of probes out to 30 units and 35 high, so that a closed hall is
+    /// dark, and the great light bounces off what it falls on.
+    pub deep: bool,
+    /// Strength of the great light seen in the dust where it comes in, and of the lamps' glow in the air. 0 is none,
+    /// 1 usual, at most 4. With `deep` the shafts show indoors only.
+    pub shafts: f32,
+    /// See `Open`.
+    pub open: Open,
+    /// Plants that answer the wind's direction: all loose glyphs that bend lean the way it blows, gusts run through
+    /// them, they spring back, and whoever walks (see `Renderer::walkers`) treads them down. Off, they sway as ever.
+    pub plants: bool,
+}
+
+/// How what is in `Layers::actors`, `still` and `close` is shown. The default changes nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Figures {
+    /// Size of the characters of `actors` and `close` beside `Look::grain`: below 1, finer. The two together are
+    /// held as `grain` is.
+    pub grain: f32,
+    /// Share of `Look::wash` behind their letters, 0 to 1: at 0, letters stand on black.
+    pub wash: f32,
+    /// How deep their shade is: 0 the usual soft steps over their own colour, 1 mostly near black, with the light
+    /// picking out what faces it.
+    pub shade: f32,
+}
+
+impl Default for Figures {
+    fn default() -> Self {
+        Self { grain: 1.0, wash: 1.0, shade: 0.0 }
+    }
+}
+
+/// The great light of the sky, sun or moon. `Scene::moonlight` is its strength and `Look::sky_tint` its colour with
+/// that of all the sky lights; these part the two it is made of. The default is the usual night.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Sky {
+    /// The way to the light, in the world. Held well above the ground, or its shadows would run without end.
+    pub toward: Vec3,
+    /// Multiplies what comes straight from it, which shadows take away.
+    pub direct: Vec3,
+    /// Multiplies what comes from all round, which shadows keep.
+    pub open: Vec3,
+    /// How much of its round image shows in water, 0 to 1.
+    pub face: f32,
+    /// Shadows of clouds drifting over the land, 0 none to 1.
+    pub clouds: f32,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self { toward: trace::MOON, direct: Vec3::ONE, open: Vec3::ONE, face: 1.0, clouds: 0.0 }
+    }
+}
+
+/// All 0 is a still, dry night.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Weather {
+    /// How much is falling, 0 to 1.
+    pub rain: f32,
+    pub snow: f32,
+    /// How wet what lies under the sky is, 0 to 1.
+    pub wet: f32,
+    /// How far snow lies on it, 0 to 1.
+    pub white: f32,
+    /// The way the wind blows over the ground, its length the strength: 1 is a hard wind.
+    pub wind: Vec2,
+}
+
+/// The lowest the great light may stand, as the height of the unit way to it: its longest shadows.
+const LOWEST: f32 = 0.3;
+/// The most `Sky::direct` and `Sky::open` may multiply by.
+const BRIGHTEST: f32 = 16.0;
+/// Ground units a second that a wind of strength 1 carries clouds and gusts.
+const DRIFT: f32 = 2.5;
+/// How much faster than those the gusts that bend `Look::plants` run.
+#[cfg(any(test, not(target_os = "macos")))]
+const GUSTS: f32 = 1.6;
+
+/// `Sky::toward` as far as it is obeyed. One that is no direction is the moon's usual place.
+fn held_toward(toward: Vec3) -> Vec3 {
+    let long = toward.length();
+    if !long.is_finite() || long < 1e-6 {
+        return trace::MOON;
+    }
+    let unit = toward / long;
+    if unit.z >= LOWEST {
+        // Nearly of length 1 is left as it is: the usual moon is not quite, and must draw what it did.
+        return if (long - 1.0).abs() < 0.01 { toward } else { unit };
+    }
+    let level = (1.0 - LOWEST * LOWEST).sqrt();
+    unit.truncate().try_normalize().map_or(trace::MOON, |flat| (flat * level).extend(LOWEST))
+}
+
+/// `v` within 0 and `most`; not a number is `usual`.
+fn held_amount(v: f32, most: f32, usual: f32) -> f32 {
+    if v.is_nan() { usual } else { v.clamp(0.0, most) }
+}
+
+impl Sky {
+    fn held(self) -> Self {
+        let tint = |v: Vec3| Vec3::from_array(v.to_array().map(|c| held_amount(c, BRIGHTEST, 1.0)));
+        Self {
+            toward: held_toward(self.toward),
+            direct: tint(self.direct),
+            open: tint(self.open),
+            face: held_amount(self.face, 1.0, 1.0),
+            clouds: held_amount(self.clouds, 1.0, 0.0),
+        }
+    }
+}
+
+impl Weather {
+    fn held(self) -> Self {
+        let share = |v: f32| held_amount(v, 1.0, 0.0);
+        let wind = if self.wind.is_finite() { self.wind.clamp_length_max(2.0) } else { Vec2::ZERO };
+        Self { rain: share(self.rain), snow: share(self.snow), wet: share(self.wet), white: share(self.white), wind }
+    }
 }
 
 /// A cut through the finished picture: its two sides slide opposite ways along a line, so that the letters on it
@@ -146,8 +311,15 @@ impl Default for Look {
             grain: 1.0,
             world_grain: 1.0,
             wash: 0.0,
+            figures: Figures::default(),
             stroke: 1.0,
             slice,
+            sky: Sky::default(),
+            weather: Weather::default(),
+            deep: false,
+            shafts: 0.0,
+            open: Open::default(),
+            plants: false,
         }
     }
 }
@@ -181,6 +353,13 @@ fn held_look(wash: f32, stroke: f32) -> (f32, f32) {
 /// The thinnest `Look::stroke`.
 pub(crate) const STROKE: (f32, f32) = (0.25, 1.0);
 
+/// `Look::figures` as far as it is obeyed, with `grain` multiplied into its grain. Not a number is the usual.
+fn held_figures(grain: f32, figures: Figures) -> Figures {
+    let part = |v: f32, usual: f32| if v.is_nan() { usual } else { v.clamp(0.0, 1.0) };
+    let size = if figures.grain.is_nan() { 1.0 } else { figures.grain };
+    Figures { grain: held(grain * size), wash: part(figures.wash, 1.0), shade: part(figures.shade, 0.0) }
+}
+
 /// Whether anything in a batch is written finely.
 fn any_fine(batch: &Batch) -> bool {
     batch.vertices.iter().any(|v| v.material >= FINE)
@@ -191,6 +370,11 @@ fn held_shown(shown: f32) -> f32 {
     if shown.is_nan() { 1.0 } else { shown.clamp(0.0, 1.0) }
 }
 
+/// `Uniforms::turn` with this share of its wash.
+fn thinned([cos, sin, gone, wash]: [f32; 4], share: f32) -> [f32; 4] {
+    [cos, sin, gone, wash * share]
+}
+
 /// `Uniforms::turn` for a square that is `shown` this much.
 fn faded([cos, sin, _, wash]: [f32; 4], shown: f32) -> [f32; 4] {
     [cos, sin, 1.0 - shown, wash]
@@ -198,7 +382,7 @@ fn faded([cos, sin, _, wash]: [f32; 4], shown: f32) -> [f32; 4] {
 
 /// Field order is the order uniforms are declared to miniquad.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Uniforms {
     view: [f32; 4],
     light: [f32; 4],
@@ -211,11 +395,61 @@ struct Uniforms {
     sky: [f32; 4],
     /// Cosine and sine of the camera's turn, how far the square being drawn has faded out, and `Look::wash`.
     turn: [f32; 4],
+    /// The way to the great light as the moon's map was traced, and `Sky::clouds`.
+    toward: [f32; 4],
+    /// `Sky::direct` and `Sky::face`.
+    direct: [f32; 4],
+    /// `Sky::open` and `Weather::wet`.
+    open: [f32; 4],
+    /// `Weather::wind`, and how far the wind has carried things since the first frame.
+    wind: [f32; 4],
+    /// `Weather::white`, `Figures::shade`, whether the maps have rows for glass, and how many `rings` there are.
+    snow: [f32; 4],
+    /// The world texel the moon's map starts at, and where in it that lies.
+    window: [f32; 4],
+    /// The moon map's span, how far the depth range is stretched and one over that, and `Look::deep`.
+    tall: [f32; 4],
+    /// `Open::at`, `radius` and `height`.
+    hole: [f32; 4],
+    /// `Open::amount`, `Look::shafts`, how many lamp slots, and how much the far haze adds.
+    air: [f32; 4],
+    /// Two to a lamp, see `Lamps::uniforms`.
+    lamps: [[f32; 4]; 2 * lamps::MOST],
+    /// See `Rings::uniforms`.
+    rings: [[f32; 4]; ripples::MOST],
+    /// The wind as `Bent` follows it, `Look::plants`, and how many `treads` there are.
+    plants: [f32; 4],
+    /// Where plants are pressed down, and how far.
+    treads: [[f32; 4]; TREADS],
+}
+
+// The most that Metal takes without a buffer.
+const _: () = assert!(size_of::<Uniforms>() <= 4096);
+
+/// A chunk of a world too large to load at once, made ready for `Renderer::add`. Making one is most of the work of
+/// adding it, and can be done on any thread.
+pub struct Piece {
+    centre: Vec2,
+    batch: Batch,
+    part: Part,
+    reeds: Vec<Glyph>,
+}
+
+impl Piece {
+    /// A batch and its centre, as for `Renderer::load_world`.
+    pub fn new(centre: Vec2, batch: Batch) -> Self {
+        let part = Part::new(&batch);
+        // shortcut: reeds are mirrored by their own chunk's water alone; one at the far side of a border is not.
+        let reeds = batch.glyphs.iter().filter(|g| part.damp(g.pos.truncate()) > EDGE).copied().collect();
+        Self { centre, batch, part, reeds }
+    }
 }
 
 struct Chunk {
     centre: Vec2,
     radius: f32,
+    /// The height it is culled by.
+    tall: f32,
     solids: Bindings,
     indices: i32,
     glyphs: Bindings,
@@ -241,6 +475,12 @@ struct Grid {
 
 pub struct Renderer {
     pub look: Look,
+    /// Lights besides the lantern. The `LAMPS` that matter most to the view are obeyed; they may change every frame,
+    /// and one that stays put costs little.
+    pub lamps: Vec<Lamp>,
+    /// Where the feet of figures besides `Scene::player` are, for `Look::plants`: set it anew each frame. Those near
+    /// the camera's target tread down what they stand on, and it rises again behind them.
+    pub walkers: Vec<Vec3>,
     ctx: Context,
     solid: Pipeline,
     cells: Pipeline,
@@ -253,19 +493,33 @@ pub struct Renderer {
     fore: Pipeline,
     atlas: TextureId,
     tracer: Tracer,
+    /// How far the wind has carried clouds and gusts, and the `Scene::time` it has done so up to. Summed, so that
+    /// a wind that changes does not move them all at once.
+    drift: (Vec2, f32),
+    rings: Rings,
+    bent: Bent,
+    /// `Scene::cut` of the last frame.
+    cut: u32,
     lantern: TextureId,
     moon: TextureId,
     probes: TextureId,
     fog: TextureId,
     quad: BufferId,
     quad_indices: BufferId,
-    chunks: Vec<Chunk>,
+    /// By key, empty where one has been removed.
+    chunks: Vec<Option<Chunk>>,
+    /// What the light has yet to hear of chunks added and removed: the tracer has it until the next frame.
+    changes: Vec<(usize, Option<Part>)>,
+    /// The moon's map is a window round the camera, not the whole world.
+    streamed: bool,
+    /// The images of the maps have rows for glass, as `Light::glazed` had it.
+    glazed: bool,
     bright: Pipeline,
     blur: Pipeline,
     compose: Pipeline,
     /// World, actor, still, close-up, mirrored actor and mirrored world grids, and the targets, for the current
     /// window size and grains.
-    grids: Option<((Vec2, Vec2), [Grid; 6], Post)>,
+    grids: Option<((Vec2, Vec3), [Grid; 6], Post)>,
 }
 
 /// A vertex and a fragment shader, the images they read in the order they are bound, and what is defined for both.
@@ -311,20 +565,20 @@ fn programs() -> [Program; 9] {
 #[cfg(any(test, not(target_os = "macos")))]
 fn source(body: &str, define: &str) -> String {
     let [w, h] = trace::LANTERN_SIZE.to_array();
-    let moon = trace::MOON;
     format!(
-        "#version 330\nconst vec3 MOON_DIR = vec3({}, {}, {});\nconst vec3 LAMP = vec3({}, {}, {});\n\
+        "#version 330\nconst vec3 LAMP = vec3({}, {}, {});\n\
          const vec2 LANTERN_SIZE = vec2({w}.0, {h}.0);\nconst float LANTERN_FAR = {}.0;\n\
          const int PROBE_SIDE = {};\nconst int PROBE_LAYERS = {};\n\
          const float PROBE_STEP = {:?};\nconst float PROBE_RISE = {:?};\n\
          const float FOG_SIDE = {:?};\nconst float FOG_TOP = {:?};\nconst float SLANT = {:?};\n\
          const float WATER_LEVEL = {:?};\n\
-         const float MOON_TEXEL = {};\nconst float MOON_LOW = {}.0;\nconst float MOON_SPAN = {}.0;\n\
+         const float MOON_TEXEL = {};\nconst float MOON_LOW = {}.0;\nconst int LAMPS = {};\n\
+         const int RINGS = {};\nconst float RING_LIFE = {:?};\nconst int TREADS = {TREADS};\n\
+         const float DRIFT = {DRIFT:?};\nconst float GUSTS = {GUSTS:?};\nconst float SPRIG = {SPRIG:?};\n\
+         const int DEEP_SIDE = {};\nconst int DEEP_LAYERS = {};\nconst int DEEP_ACROSS = {};\n\
+         const float DEEP_STEP = {:?};\nconst float DEEP_RISE = {:?};\nconst float PAPER_LETS = {:?};\n\
          {}\n{define}\nconst vec2 GLYPH_PX = vec2({CELL_W}.0, {CELL_H}.0);\nconst float TEXT_ROWS = {}.0;\n\
          const float INK_TOP = {}.0;\nconst float INK_ROWS = {INK_ROWS}.0;\n{body}",
-        moon.x,
-        moon.y,
-        moon.z,
         LAMP.x,
         LAMP.y,
         LAMP.z,
@@ -339,7 +593,15 @@ fn source(body: &str, define: &str) -> String {
         super::mesh::WATER_LEVEL,
         trace::MOON_TEXEL,
         trace::MOON_LOW,
-        trace::MOON_SPAN,
+        lamps::MOST,
+        ripples::MOST,
+        ripples::LIFE,
+        probes::DEEP_SIDE,
+        probes::DEEP_LAYERS,
+        probes::DEEP_ACROSS,
+        probes::DEEP_STEP,
+        probes::DEEP_RISE,
+        trace::PAPER_LETS,
         include_str!("shaders/common.glsl"),
         text_rows(),
         ink_top()
@@ -366,11 +628,20 @@ fn shader(ctx: &mut Context, name: &str) -> ShaderId {
 #[cfg(not(target_os = "macos"))]
 fn shader(ctx: &mut Context, name: &str) -> ShaderId {
     let program = programs().into_iter().find(|p| p.name == name).expect("a program in `programs`");
-    let uniforms = ["u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx", "u_lamp", "u_sky", "u_turn"]
-        .map(|name| UniformDesc::new(name, UniformType::Float4));
+    let uniforms = [
+        "u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx", "u_lamp", "u_sky", "u_turn", "u_toward",
+        "u_direct", "u_open", "u_wind", "u_snow", "u_window", "u_tall", "u_hole", "u_air",
+    ]
+    .map(|name| UniformDesc::new(name, UniformType::Float4));
+    let mut uniforms = uniforms.to_vec();
+    for (name, count) in
+        [("u_lamps", 2 * lamps::MOST), ("u_rings", ripples::MOST), ("u_plants", 1), ("u_treads", TREADS)]
+    {
+        uniforms.push(UniformDesc::new(name, UniformType::Float4).array(count));
+    }
     let meta = ShaderMeta {
         images: program.images.iter().map(|s| s.to_string()).collect(),
-        uniforms: UniformBlockLayout { uniforms: uniforms.to_vec() },
+        uniforms: UniformBlockLayout { uniforms },
     };
     let (vertex, fragment) = (source(program.vert, &program.define), source(program.frag, &program.define));
     ctx.new_shader(ShaderSource::Glsl { vertex: &vertex, fragment: &fragment }, meta)
@@ -458,9 +729,20 @@ fn shapes() -> Vec<u8> {
     table
 }
 
-/// The probes' image: their layers side by side.
+/// The probes' image: the fine block's layers side by side, and below them the coarse block's.
 fn probe_size() -> UVec2 {
-    uvec2((probes::SIDE * probes::LAYERS) as u32, probes::SIDE as u32)
+    let deep = probes::DEEP_LAYERS.div_ceil(probes::DEEP_ACROSS) * probes::DEEP_SIDE;
+    uvec2((probes::SIDE * probes::LAYERS) as u32, (probes::SIDE + deep) as u32)
+}
+
+/// The lantern's map, and below it one for each lamp.
+fn lantern_size() -> UVec2 {
+    trace::LANTERN_SIZE * uvec2(1, 2 * (1 + lamps::MOST as u32))
+}
+
+/// The moon's map, with the panes' rows if there are any.
+fn moon_map(ctx: &mut Context, light: &Light) -> TextureId {
+    light_map(ctx, light.size * uvec2(1, 1 + light.glazed as u32), &light.moon)
 }
 
 /// An image of light made by `trace`, read texel by texel.
@@ -554,8 +836,7 @@ impl Renderer {
         #[cfg(not(target_os = "macos"))]
         let mut ctx = window::new_rendering_backend();
         let atlas = bake_atlas(&mut ctx);
-        let lantern =
-            light_map(&mut ctx, trace::LANTERN_SIZE, &vec![255; trace::LANTERN_SIZE.element_product() as usize * 4]);
+        let lantern = light_map(&mut ctx, lantern_size(), &vec![255; lantern_size().element_product() as usize * 4]);
         // Until a wood is loaded, open sky.
         let moon = light_map(&mut ctx, UVec2::ONE, &[0; 4]);
         let probes = light_map(&mut ctx, probe_size(), &vec![0; probe_size().element_product() as usize * 4]);
@@ -683,6 +964,8 @@ impl Renderer {
 
         Self {
             look: Look::default(),
+            lamps: Vec::new(),
+            walkers: Vec::new(),
             ctx,
             solid,
             cells,
@@ -695,6 +978,10 @@ impl Renderer {
             fore,
             atlas,
             tracer: Tracer::new(),
+            drift: (Vec2::ZERO, 0.0),
+            rings: Rings::default(),
+            bent: Bent::default(),
+            cut: 0,
             lantern,
             moon,
             probes,
@@ -702,6 +989,9 @@ impl Renderer {
             quad,
             quad_indices,
             chunks: Vec::new(),
+            changes: Vec::new(),
+            streamed: false,
+            glazed: false,
             bright,
             blur,
             compose,
@@ -732,46 +1022,121 @@ impl Renderer {
 
     /// Uploads the static world: one batch per square of ground, each with its centre.
     pub fn load_world(&mut self, chunks: &[(Vec2, Batch)]) {
-        for old in std::mem::take(&mut self.chunks) {
-            // Not the glyphs' first buffer: that quad is shared.
-            let loose = [&old.glyphs, &old.reeds, &old.water].map(|b| b.vertex_buffers[1]);
-            for buffer in [old.solids.vertex_buffers[0], old.solids.index_buffer].into_iter().chain(loose) {
-                self.ctx.delete_buffer(buffer);
-            }
+        for old in std::mem::take(&mut self.chunks).into_iter().flatten() {
+            self.delete_chunk(old);
         }
+        self.changes.clear();
+        self.rings.clear();
+        self.bent.forget();
+        self.streamed = false;
         // Waited for first: `Light::new` traces too, on the same threads.
         let work = self.tracer.work();
-        work.load(Light::new(chunks));
+        work.load(Light::lit_from(chunks, held_toward(self.look.sky.toward)));
         self.ctx.delete_texture(self.moon);
-        self.moon = light_map(&mut self.ctx, work.light.size, &work.light.moon);
+        self.moon = moon_map(&mut self.ctx, &work.light);
+        self.glazed = work.light.glazed;
         let damp = |g: &&Glyph| work.light.damp(g.pos.truncate()) > EDGE;
         let reeds: Vec<Vec<Glyph>> =
             chunks.iter().map(|(_, b)| b.glyphs.iter().filter(damp).copied().collect()).collect();
         self.chunks = chunks
             .iter()
             .zip(&reeds)
-            .map(|((centre, batch), reeds)| Chunk {
-                centre: *centre,
-                radius: batch.vertices.iter().map(|v| v.pos.truncate().distance(*centre)).fold(0.0, f32::max),
-                solids: self.bind_solids(batch, BufferUsage::Immutable),
-                indices: batch.indices.len() as i32,
-                glyphs: self.bind_glyphs(&batch.glyphs, BufferUsage::Immutable),
-                glyph_count: batch.glyphs.len() as i32,
-                reeds: self.bind_glyphs(reeds, BufferUsage::Immutable),
-                reed_count: reeds.len() as i32,
-                water: self.bind_glyphs(&batch.water, BufferUsage::Immutable),
-                water_count: batch.water.len() as i32,
-                shown: 1.0,
-                fine: any_fine(batch),
+            .map(|((centre, batch), reeds)| {
+                let top = batch.vertices.iter().map(|v| v.pos.z).chain(batch.glyphs.iter().map(|g| g.pos.z + g.size));
+                Some(self.chunk(*centre, batch, reeds, top.fold(TALL, f32::max)))
             })
             .collect();
     }
 
-    /// How much of a square of the last `load_world` is drawn: 1 all of it (as loaded), 0 none. Its solids
-    /// dissolve and its glyphs shrink, but light is still traced from the whole world. An index out of range is ignored.
+    fn chunk(&mut self, centre: Vec2, batch: &Batch, reeds: &[Glyph], tall: f32) -> Chunk {
+        Chunk {
+            centre,
+            radius: batch.vertices.iter().map(|v| v.pos.truncate().distance(centre)).fold(0.0, f32::max),
+            tall,
+            solids: self.bind_solids(batch, BufferUsage::Immutable),
+            indices: batch.indices.len() as i32,
+            glyphs: self.bind_glyphs(&batch.glyphs, BufferUsage::Immutable),
+            glyph_count: batch.glyphs.len() as i32,
+            reeds: self.bind_glyphs(reeds, BufferUsage::Immutable),
+            reed_count: reeds.len() as i32,
+            water: self.bind_glyphs(&batch.water, BufferUsage::Immutable),
+            water_count: batch.water.len() as i32,
+            shown: 1.0,
+            fine: any_fine(batch),
+        }
+    }
+
+    fn delete_chunk(&mut self, old: Chunk) {
+        // Not the glyphs' first buffer: that quad is shared.
+        let loose = [&old.glyphs, &old.reeds, &old.water].map(|b| b.vertex_buffers[1]);
+        for buffer in [old.solids.vertex_buffers[0], old.solids.index_buffer].into_iter().chain(loose) {
+            self.ctx.delete_buffer(buffer);
+        }
+    }
+
+    /// Adds one chunk to the world while it is played, and gives the key to `remove` or `fade` it by. From the first
+    /// call until the next `load_world` the great light is traced only round the camera, so the world may be of any
+    /// size. Add chunks well before they come into view: their light is traced over the frames that follow.
+    pub fn add(&mut self, piece: Piece) -> usize {
+        if !self.streamed {
+            self.stream();
+        }
+        let Piece { centre, batch, part, reeds } = piece;
+        let chunk = self.chunk(centre, &batch, &reeds, part.hi.z.max(TALL));
+        let key = self.chunks.iter().position(Option::is_none).unwrap_or_else(|| {
+            self.chunks.push(None);
+            self.chunks.len() - 1
+        });
+        self.chunks[key] = Some(chunk);
+        self.changes.push((key, Some(part)));
+        key
+    }
+
+    /// Takes a chunk out of the world, by the key `add` gave or its index in the last `load_world`. A key that holds
+    /// nothing is ignored. The key may be given out again.
+    pub fn remove(&mut self, key: usize) {
+        let Some(old) = self.chunks.get_mut(key).and_then(Option::take) else { return };
+        if !self.streamed {
+            self.stream();
+        }
+        self.delete_chunk(old);
+        self.changes.push((key, None));
+    }
+
+    /// Makes the moon's map a window, once, and binds what there is to it. Waits for the tracer.
+    fn stream(&mut self) {
+        self.streamed = true;
+        self.tracer.work().stream();
+        self.rebind_moon();
+    }
+
+    /// Makes the image of the moon's map anew, for one of another size.
+    fn rebind_moon(&mut self) {
+        let light = &self.tracer.work().light;
+        self.ctx.delete_texture(self.moon);
+        self.moon = moon_map(&mut self.ctx, light);
+        self.glazed = light.glazed;
+        for chunk in self.chunks.iter_mut().flatten() {
+            chunk.solids.images[1] = self.moon;
+            for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
+                loose.images[2] = self.moon;
+            }
+        }
+    }
+
+    /// How much of a chunk, by its key or its index in the last `load_world`, is drawn: 1 all of it (as loaded), 0
+    /// none. Its solids dissolve and its glyphs shrink, but light is still traced from the whole world. A key that
+    /// holds nothing is ignored.
     pub fn fade(&mut self, chunk: usize, shown: f32) {
-        let Some(chunk) = self.chunks.get_mut(chunk) else { return };
+        let Some(Some(chunk)) = self.chunks.get_mut(chunk) else { return };
         chunk.shown = held_shown(shown);
+    }
+
+    /// Rings spread from `at`, as from a step or a stone, wherever there is water: open water, if `at` is no higher
+    /// over it than a wader's foot, and the puddles of `Weather::wet`. On dry land nothing is seen. `strength` goes up to 1;
+    /// from 0.3 drops jump up too. Call it for each footfall, and for a wader's wake weakly every fifth of a unit.
+    pub fn ripple(&mut self, at: Vec3, strength: f32) {
+        self.rings.start(at, strength, self.drift.1);
     }
 
     fn grid(&mut self, screen: Vec2, cell: Vec2, texels: Vec2, filter: FilterMode) -> Grid {
@@ -834,11 +1199,31 @@ impl Renderer {
     fn upload(&mut self) {
         let work = self.tracer.work();
         let Some(frame) = work.frame else { return };
+        if std::mem::take(&mut work.redrawn) {
+            self.ctx.texture_update(self.moon, &work.light.moon);
+        }
+        let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32);
+        // A lantern's map, and under all of them its panes.
+        let image = self.lantern;
+        let put = |ctx: &mut Context, slot: i32, maps: &[u8]| {
+            for (map, below) in maps.chunks(trace::MAP).zip([0, 1 + lamps::MOST as i32]) {
+                ctx.texture_update_part(image, 0, h * (slot + below), w, h, map);
+            }
+        };
         if frame.lamp.1 > 0.0 {
-            self.ctx.texture_update(self.lantern, &work.light.lantern);
+            put(&mut self.ctx, 0, &work.light.lantern);
             self.ctx.texture_update(self.fog, &work.mist.texels);
         }
-        self.ctx.texture_update(self.probes, work.light.probe_texels());
+        for (slot, map) in work.light.lamps.changed() {
+            put(&mut self.ctx, 1 + slot as i32, map);
+        }
+        let fine = probes::SIDE as i32;
+        let across = probe_size().x as i32;
+        self.ctx.texture_update_part(self.probes, 0, 0, across, fine, work.light.probe_texels());
+        if frame.sun.is_some() {
+            let deep = probe_size().y as i32 - fine;
+            self.ctx.texture_update_part(self.probes, 0, fine, across, deep, &work.light.deep.texels);
+        }
         for ((first, size), texels) in &work.patches {
             let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
             self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
@@ -851,6 +1236,7 @@ impl Renderer {
         let few = (actors.indices.len() - furry) / 3 <= FIGURE_TRIANGLES;
         let work = self.tracer.work();
         work.frame = Some(frame);
+        work.lamps.clone_from(&self.lamps);
         work.figures = if few { trace::solids(actors) } else { Vec::new() };
     }
 
@@ -866,7 +1252,8 @@ impl Renderer {
         let grain = held(look.grain);
         let (wash, stroke) = held_look(look.wash, look.stroke);
         let broad = held_world(grain, look.world_grain);
-        let sized = (screen, vec2(grain, broad));
+        let figures = held_figures(grain, look.figures);
+        let sized = (screen, vec3(grain, broad, figures.grain));
         if self.grids.as_ref().is_none_or(|(size, ..)| *size != sized) {
             if let Some((_, old, post)) = self.grids.take() {
                 for pass in old.map(|g| g.pass).into_iter().chain(post.glow).chain([post.scene]) {
@@ -876,8 +1263,10 @@ impl Renderer {
             let world_cell = cell_size(WORLD_CELL, screen.y, scale, broad);
             let letter_cell = cell_size(LETTER_CELL, screen.y, scale, grain);
             let world = self.grid(screen, world_cell, Vec2::ONE, FilterMode::Nearest);
-            let [actor, still, near, mirror, upside] = [(); 5].map(|()| {
-                let mut grid = self.grid(screen, letter_cell, LETTER_TEXELS, FilterMode::Linear);
+            let figure_cell = cell_size(LETTER_CELL, screen.y, scale, figures.grain);
+            let cells = [figure_cell, letter_cell, figure_cell, figure_cell, letter_cell];
+            let [actor, still, near, mirror, upside] = cells.map(|cell| {
+                let mut grid = self.grid(screen, cell, LETTER_TEXELS, FilterMode::Linear);
                 grid.bindings.images.insert(2, self.shapes);
                 grid.bindings.images.push(world.bindings.images[1]);
                 grid
@@ -885,6 +1274,21 @@ impl Renderer {
             let post = self.post(screen);
             self.grids = Some((sized, [world, actor, still, near, mirror, upside], post));
         }
+
+        let (sky, weather) = (look.sky.held(), look.weather.held());
+        let since = (scene.time - self.drift.1).clamp(0.0, 0.25);
+        self.drift = (self.drift.0 + weather.wind * since * DRIFT, scene.time);
+        if std::mem::replace(&mut self.cut, scene.cut) != scene.cut {
+            self.rings.clear();
+            self.bent.forget();
+        }
+        let (bent, treads, trodden) = if look.plants {
+            let walkers = self.walkers.iter().copied().chain([scene.player]);
+            self.bent.follow(weather.wind, walkers, scene.camera.target.truncate(), scene.time)
+        } else {
+            self.bent.forget();
+            (Vec2::ZERO, [[0.0; 4]; TREADS], 0)
+        };
 
         // The light on screen is what was traced since the last frame, unless that no longer fits.
         let now = Frame {
@@ -894,8 +1298,22 @@ impl Renderer {
             time: scene.time,
             cut: scene.cut,
             turn: scene.camera.turn,
+            toward: sky.toward,
+            weather,
+            view: (window * 0.5 / scene.camera.pixels_per_unit()).min(Vec2::splat(40.0)),
+            // What `lit()` gives for what comes straight from it.
+            sun: look.deep.then(|| Vec3::new(0.30, 0.42, 0.72) * scene.moonlight * 0.6 * sky.direct * look.sky_tint),
         };
         self.upload();
+        // The tracer is at home now.
+        for (key, part) in self.changes.drain(..) {
+            self.tracer.work().light.put(key, part);
+        }
+        // The first glass in a streamed world. What figures shade lies only in the patches, so they go up again.
+        if self.tracer.work().light.glazed != self.glazed {
+            self.rebind_moon();
+            self.upload();
+        }
         if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
             self.aim(now, actors);
             self.tracer.work().forget();
@@ -905,6 +1323,18 @@ impl Renderer {
         // Shade by the lamp and centre the maps were traced for, so that they always agree.
         let traced = self.tracer.work().frame.unwrap_or(now);
         let (lantern, radius) = traced.lamp;
+        let toward = self.tracer.work().light.toward;
+        let light = &self.tracer.work().light;
+        let (lamps, lamps_used) = light.lamps.uniforms();
+        let (rings, ringing) = self.rings.uniforms(scene.time, |p| light.damp(p) > 0.98);
+        let span = if light.span > 0.0 { light.span } else { trace::MOON_SPAN };
+        // A world taller than the usual map holds is also deeper than the usual depth range.
+        let stretch = if span > trace::MOON_SPAN { 3.0 } else { 1.0 };
+        // Indoors the far haze has no night sky to take its colour from.
+        let haze = if traced.sun.is_some() { light.deep.open_over(traced.centre) } else { 1.0 };
+        let open = look.open.held();
+        let (first, wrap) = (light.first, light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE)));
+        let falling = std::mem::take(&mut self.tracer.work().drops.glyphs);
 
         // Scaled after snapping, so that characters keep their place whether anti-aliased or not.
         let origin = scene.camera.origin() * scale;
@@ -924,8 +1354,22 @@ impl Renderer {
             turn: [scene.camera.turn.cos(), scene.camera.turn.sin(), 0.0, wash],
             // Read by the loose glyphs; 0 is the usual width.
             cell: [if stroke < 1.0 { stroke } else { 0.0 }, 0.0, 0.0, 0.0],
-            ..Default::default()
+            toward: toward.extend(sky.clouds).to_array(),
+            direct: sky.direct.extend(sky.face).to_array(),
+            open: sky.open.extend(weather.wet).to_array(),
+            wind: [weather.wind.x, weather.wind.y, self.drift.0.x, self.drift.0.y],
+            snow: [weather.white, figures.shade, self.glazed as u8 as f32, ringing as f32],
+            window: first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
+            tall: [span, stretch, 1.0 / stretch, traced.sun.is_some() as u8 as f32],
+            hole: [open.at.x, open.at.y, open.radius, open.height],
+            air: [open.amount, held_amount(look.shafts, 4.0, 0.0), lamps_used as f32, haze],
+            lamps,
+            rings,
+            plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
+            treads,
+            grid: [0.0; 4],
         };
+        let splashes = self.rings.drops(scene.time);
         let actor_solids = self.bind_solids(actors, BufferUsage::Stream);
         let actor_glyphs = self.bind_glyphs(&actors.glyphs, BufferUsage::Stream);
         let still_solids = self.bind_solids(still, BufferUsage::Stream);
@@ -935,13 +1379,17 @@ impl Renderer {
         let over = if framed { foreground(&camera, scene.time) } else { Vec::new() };
         let over_glyphs = self.bind_glyphs(&over, BufferUsage::Stream);
         let ui_glyphs = self.bind_glyphs(&ui.glyphs, BufferUsage::Stream);
+        let rain_glyphs = self.bind_glyphs(&falling, BufferUsage::Stream);
+        let splash_glyphs = self.bind_glyphs(&splashes, BufferUsage::Stream);
 
         let ctx = &mut self.ctx;
         let (_, grids, post) = self.grids.as_ref().unwrap();
-        let visible: Vec<&Chunk> = self.chunks.iter().filter(|c| scene.camera.sees(c.centre, c.radius)).collect();
+        let chunks = || self.chunks.iter().flatten();
+        let sees = |c: &Chunk, at: Vec2| scene.camera.sees_up_to(at, c.radius, c.tall);
+        let visible: Vec<&Chunk> = chunks().filter(|c| sees(c, c.centre)).collect();
         // What stands up mirrors downwards, so its image reaches the window from above it.
-        let up = scene.camera.away() * 2.0 * TALL;
-        let mirrored: Vec<&Chunk> = self.chunks.iter().filter(|c| scene.camera.sees(c.centre - up, c.radius)).collect();
+        let up = scene.camera.away() * 2.0;
+        let mirrored: Vec<&Chunk> = chunks().filter(|c| sees(c, c.centre - up * c.tall)).collect();
         // Snapping the grid to whole cells pins characters to the world instead of the window. The actor
         // grid is pinned to the player instead, so he is sampled the same way wherever he walks.
         let exact = camera.exact_origin();
@@ -963,33 +1411,37 @@ impl Renderer {
 
         // In the order they are laid down. Things are mirrored only while there is water in view.
         let wet = visible.iter().any(|c| c.water_count > 0);
-        let used = [0, 5, 4, 1, 2, 3].into_iter().filter(|i| match i {
+        let used = |i: &usize| match i {
             3 => !close.indices.is_empty(),
             4 | 5 => wet,
             _ => true,
-        });
+        };
         let layer = |i: usize| [0.0, 1.0, 1.0, 1.0, 2.0, 3.0][i];
-        for i in used.clone() {
+        for i in (0..6).filter(used) {
             let (grid, (corner, first, _)) = (&grids[i], snapped[i]);
             ctx.begin_pass(Some(grid.pass), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
             ctx.apply_pipeline(&self.solid);
             let texels = if i > 0 { LETTER_TEXELS } else { Vec2::ONE };
             // `kind` 2 marks the world's finely lettered solids.
-            let mut draw = |bindings: &Bindings, count: i32, shown: f32, kind: f32| {
+            let mut draw_as = |layer: f32, bindings: &Bindings, count: i32, shown: f32, kind: f32| {
                 ctx.apply_bindings(bindings);
                 ctx.apply_uniforms(UniformsSource::table(&Uniforms {
                     view: [corner.x, corner.y, grid.pixels.x, grid.pixels.y],
                     // Thinned contact shadows are pinned texel by texel.
-                    grid: [first.x * texels.x, first.y * texels.y, layer(i), kind],
+                    grid: [first.x * texels.x, first.y * texels.y, layer, kind],
                     turn: faded(frame.turn, shown),
                     ..frame
                 }));
                 ctx.draw(0, count, 1);
             };
+            let mut draw = |bindings: &Bindings, count, shown, kind| draw_as(layer(i), bindings, count, shown, kind);
             match i {
                 0 => visible.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0)),
                 1 | 4 => draw(&actor_solids, actors.indices.len() as i32, 1.0, 0.0),
-                5 => mirrored.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0)),
+                5 => {
+                    mirrored.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0));
+                    draw_as(layer(4), &still_solids, still.indices.len() as i32, 1.0, 0.0);
+                }
                 2 => {
                     draw(&still_solids, still.indices.len() as i32, 1.0, 0.0);
                     // What the world asks to have written finely goes onto the same small grid.
@@ -1002,15 +1454,18 @@ impl Renderer {
 
         ctx.begin_pass(Some(post.scene), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
         ctx.apply_pipeline(&self.cells);
-        for i in used {
+        // What is mirrored goes twice, first only its depth: it is seen through, and would show what lies behind it.
+        let depths = [(5, 4.0), (4, 4.0)];
+        let laid = [0, 5, 4, 1, 2, 3].map(|i| (i, layer(i)));
+        for (i, layer) in laid[..1].iter().chain(&depths).chain(&laid[1..]).copied().filter(|(i, _)| used(i)) {
             let (grid, (_, first, scroll)) = (&grids[i], snapped[i]);
             if i == 4 {
                 ctx.apply_pipeline(&self.glyph);
-                for c in &visible {
+                for c in &mirrored {
                     ctx.apply_bindings(&c.reeds);
                     let turn = faded(frame.turn, c.shown);
                     ctx.apply_uniforms(UniformsSource::table(&Uniforms {
-                        grid: [0.0, 0.0, layer(5), 0.0],
+                        grid: [0.0, 0.0, layer.max(3.0), 0.0],
                         turn,
                         ..frame
                     }));
@@ -1047,17 +1502,24 @@ impl Renderer {
                 // which the world's grain stretches as `cell_size` does.
                 view: [origin.x, origin.y, scale, window.y * broad],
                 cell: [grid.cell.x, grid.cell.y, scroll.x, scroll.y],
-                grid: [first.x, first.y, layer(i), (i == 3) as u8 as f32],
+                grid: [first.x, first.y, layer, (i == 3) as u8 as f32],
+                // Actors, close-ups and their mirror image.
+                turn: if matches!(i, 1 | 3 | 4) { thinned(frame.turn, figures.wash) } else { frame.turn },
                 ..frame
             }));
             ctx.draw(0, 6, 1);
         }
         ctx.apply_pipeline(&self.glyph);
-        let moving = [(&actor_glyphs, actors.glyphs.len() as i32), (&still_glyphs, still.glyphs.len() as i32)];
-        let moving = moving.map(|(bindings, count)| (bindings, count, 1.0));
-        for (bindings, count, shown) in visible.iter().map(|c| (&c.glyphs, c.glyph_count, c.shown)).chain(moving) {
+        // The last number is `u_grid.w` to `glyph.vert`: 0 the world's, 1 what moves, 3 rain and snow, 4 drops off water.
+        let moving = [(&actor_glyphs, actors.glyphs.len()), (&still_glyphs, still.glyphs.len())];
+        let moving = moving.map(|(bindings, count)| (bindings, count as i32, 1.0, 1.0));
+        let world = visible.iter().map(|c| (&c.glyphs, c.glyph_count, c.shown, 0.0));
+        let weathered =
+            [(&rain_glyphs, falling.len() as i32, 1.0, 3.0), (&splash_glyphs, splashes.len() as i32, 1.0, 4.0)];
+        for (bindings, count, shown, kind) in world.chain(moving).chain(weathered) {
             ctx.apply_bindings(bindings);
-            ctx.apply_uniforms(UniformsSource::table(&Uniforms { turn: faded(frame.turn, shown), ..frame }));
+            let turn = faded(frame.turn, shown);
+            ctx.apply_uniforms(UniformsSource::table(&Uniforms { grid: [0.0, 0.0, 0.0, kind], turn, ..frame }));
             ctx.draw(0, 6, count);
         }
         ctx.apply_pipeline(&self.fore);
@@ -1111,6 +1573,8 @@ impl Renderer {
             close_solids.index_buffer,
             over_glyphs.vertex_buffers[1],
             ui_glyphs.vertex_buffers[1],
+            rain_glyphs.vertex_buffers[1],
+            splash_glyphs.vertex_buffers[1],
         ] {
             ctx.delete_buffer(buffer);
         }
@@ -1143,6 +1607,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::vec3;
 
     /// Each stage as the translator takes it, with its name: the images numbered as they are bound.
     fn for_metal() -> Vec<(String, String)> {
@@ -1163,9 +1628,23 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_can_be_made_on_another_thread() {
+        fn send<T: Send>() {}
+        send::<Piece>();
+    }
+
+    #[test]
     fn what_is_faded_is_held_between_none_and_all() {
         assert_eq!([-1.0, 0.25, 7.0, f32::NAN].map(held_shown), [0.0, 0.25, 1.0, 1.0]);
         assert_eq!(faded([1.0, 0.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.75, 0.0]);
+    }
+
+    #[test]
+    fn figures_are_held_and_the_default_changes_nothing() {
+        let usual = held_figures(0.7, Figures::default());
+        assert_eq!(usual, Figures { grain: 0.7, wash: 1.0, shade: 0.0 });
+        let odd = held_figures(0.7, Figures { grain: 0.1, wash: f32::NAN, shade: 7.0 });
+        assert_eq!(odd, Figures { grain: GRAIN.0, wash: 1.0, shade: 1.0 });
     }
 
     #[test]
@@ -1183,6 +1662,39 @@ mod tests {
         assert_eq!(held_world(1.0, 1.0), 1.0);
         assert_eq!(held_world(0.6, f32::NAN), 0.6);
         assert_eq!(held_world(0.6, 9.0), GRAIN.1);
+    }
+
+    #[test]
+    fn the_sky_and_weather_are_held_and_none_changes_the_usual() {
+        assert_eq!((Sky::default().held(), Weather::default().held()), (Sky::default(), Weather::default()));
+        for none in [Vec3::ZERO, Vec3::splat(f32::NAN), Vec3::splat(f32::INFINITY), Vec3::NEG_Z] {
+            assert_eq!(held_toward(none), trace::MOON, "{none}");
+        }
+        // Too low, or under the ground: raised, the same way round.
+        for low in [vec3(3.0, 4.0, 0.0), vec3(3.0, 4.0, -9.0)] {
+            let held = held_toward(low);
+            assert!((held.z - LOWEST).abs() < 1e-6 && (held.length() - 1.0).abs() < 1e-6, "{held}");
+            assert!((held.y / held.x - 4.0 / 3.0).abs() < 1e-5);
+        }
+        assert_eq!(held_toward(vec3(0.0, 0.0, 5.0)), Vec3::Z);
+        let wild = Sky { direct: vec3(-1.0, f32::NAN, 99.0), face: 9.0, clouds: f32::NAN, ..Default::default() };
+        let held = wild.held();
+        assert_eq!((held.direct, held.face, held.clouds), (vec3(0.0, 1.0, BRIGHTEST), 1.0, 0.0));
+        let storm = Weather { rain: 7.0, snow: -1.0, wet: f32::NAN, white: 0.5, wind: vec2(30.0, 40.0) }.held();
+        assert_eq!((storm.rain, storm.snow, storm.wet, storm.white), (1.0, 0.0, 0.0, 0.5));
+        assert!((storm.wind.length() - 2.0).abs() < 1e-5);
+        assert_eq!(Weather { wind: vec2(f32::NAN, 0.0), ..storm }.held().wind, Vec2::ZERO);
+    }
+
+    #[test]
+    fn the_opening_is_held_and_none_changes_the_usual() {
+        assert_eq!(
+            (Look::default().open.held(), Look::default().shafts, Look::default().deep),
+            (Open::default(), 0.0, false)
+        );
+        let wild = Open { at: vec2(3.0, 4.0), radius: -2.0, height: f32::NAN, amount: 7.0 }.held();
+        assert_eq!(wild, Open { at: vec2(3.0, 4.0), radius: 0.0, height: 0.0, amount: 1.0 });
+        assert_eq!(Open { at: vec2(f32::NAN, 0.0), ..wild }.held(), Open::default());
     }
 
     #[test]

@@ -53,7 +53,7 @@ const float UNIT = 0.0108;
 // long way if the figure is not there.
 float beyond(vec2 cell, vec2 step_, float depth) {
     ivec2 p = ivec2((cell + step_ + 0.5) * TEXELS);
-    return solid_at(p) ? (texelFetch(tex3, p, 0).r - depth) / UNIT : 9.0;
+    return solid_at(p) ? (texelFetch(tex3, p, 0).r - depth) / (UNIT * u_tall.z) : 9.0;
 }
 
 // The form of a figure, read from depth: x is how much this cell lies in the shadow of something
@@ -90,7 +90,8 @@ vec3 relief(vec2 cell, float depth) {
 void put(vec3 c, float depth, float glows) {
     gl_FragDepth = u_grid.w > 0.5 ? 0.0 : depth;
     // A close-up is paint and never glows.
-    frag = vec4(grade(c, gl_FragDepth * 2.0 - 1.0, u_grid.w > 0.5 ? 0.41 : 0.55), u_grid.w > 0.5 ? 0.0 : glows);
+    float far = (gl_FragDepth * 2.0 - 1.0) * u_tall.y;
+    frag = vec4(grade(c, far, u_grid.w > 0.5 ? 0.41 : 0.55), u_grid.w > 0.5 ? 0.0 : glows);
 }
 
 // Whether the world's character at this pixel is water.
@@ -104,17 +105,18 @@ bool on_water() {
 void main() {
     vec2 at = (gl_FragCoord.xy + u_cell.zw) / u_cell.xy;
     vec2 cell = floor(at), from = cell;
-    bool mirror = u_grid.z > 1.5;
+    // First only the depths of all that is mirrored are laid down, so that nothing shows through what stands before it.
+    bool mirror = u_grid.z > 1.5, first = u_grid.z > 3.5;
     float sheet = 0.0, facing = 1.0;
     if (mirror) {
         if (!on_water()) discard;
         // Where on the water this cell lies, and how the ripple there moves what is mirrored.
-        vec2 slope = unturned(waves(afloat((cell + 0.5) * u_cell.xy - u_cell.zw).xy, u_mood.x));
+        vec2 at = afloat((cell + 0.5) * u_cell.xy - u_cell.zw).xy;
+        vec2 slope = unturned(waves(at, u_mood.x) + rings(at).xy);
         vec2 swerve = vec2(slope.x - slope.y, slope.x + slope.y);
         from += swerve * vec2(0.55, 0.35) * u_player.w / u_cell.xy;
         facing = smoothstep(-0.16, 0.02, swerve.y);
-        // Just over the sheet, under the characters floating on it.
-        sheet = iso(afloat(gl_FragCoord.xy)).z * 0.5 + 0.5 - 0.002;
+        sheet = iso(afloat(gl_FragCoord.xy)).z * 0.5 + 0.5;
     }
     vec4 sum = vec4(0.0);
     vec4 best = vec4(0.0);
@@ -132,11 +134,17 @@ void main() {
         low = min(low, v[i]);
         mean += v[i] / 6.0;
     }
-    if (sum.a == 0.0) discard;
+    if (sum.a == 0.0 && !first) discard;
     // Pure black is a contact shadow: the ground shows between its texels.
     float cover;
     float depth = nearest(from, cover);
     if (cover == 0.0) {
+        // Ground is not mirrored, but hides what lies behind it.
+        if (first && depth < 1.0) {
+            gl_FragDepth = in_mirror(sheet, depth);
+            frag = vec4(0.0);
+            return;
+        }
         if (mirror || texelFetch(tex1, ivec2(at * TEXELS), 0).a == 0.0) discard;
         // The dark at his feet needs something to lie on.
         if (on_water()) discard;
@@ -202,9 +210,9 @@ void main() {
     c *= 1.0 + 0.2 * form.z + 0.3 * form.y;
     c += vec3(0.02, 0.032, 0.06) * u_sky.rgb * form.y * (0.4 + ink);
     if (mirror) {
-        gl_FragDepth = sheet;
+        gl_FragDepth = in_mirror(sheet, depth);
         c = min(c, 0.8) * vec3(0.66, 0.76, 1.0);
-        frag = vec4(grade(c, sheet * 2.0 - 1.0, 0.55), best.a * mix(0.45, 1.0, facing));
+        frag = vec4(grade(c, (sheet * 2.0 - 1.0) * u_tall.y, 0.55), first ? 0.0 : best.a * mix(0.45, 1.0, facing));
         return;
     }
     // The material row in alpha is `Glow`'s: 7 of 16, between cloth or flesh and bone.

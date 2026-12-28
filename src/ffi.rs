@@ -7,14 +7,16 @@
 // What a caller must hold to is the same everywhere, and said once in `docs/C_API.md`.
 #![allow(clippy::missing_safety_doc)]
 
-use crate::app::{self, App, Config};
+use crate::app::{self, App, Config, Cursor, CursorGlyph};
 use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::gamepad::PadState;
 use crate::hair::{self, Fur, Hair};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
-use crate::renderer::{GRAIN, Look, STROKE, Scene, Slice};
+use crate::plants::Plant;
+use crate::renderer::{Figures, GRAIN, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather};
+use crate::rig::{Place, Pose, Rig, Transform};
 use crate::text::{self, Face};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use miniquad::MouseButton;
@@ -78,6 +80,8 @@ const LIMIT: f32 = 1e6;
 const MOST: usize = 1 << 26;
 /// How far along x and y a world may reach. The moon's map starts at the origin, and grows with the world.
 const WORLD: f32 = 1024.0;
+/// How far from the origin a chunk that is added may lie: a window of light follows the camera there.
+const FAR_WORLD: f32 = 5000.0;
 const WORLD_HEIGHT: f32 = 1000.0;
 /// Smallest length that still makes a shape with finite normals.
 const THIN: f32 = 1e-4;
@@ -107,6 +111,24 @@ pub struct GlyQuat {
     pub y: f32,
     pub z: f32,
     pub w: f32,
+}
+
+/// Where a bone is in its parent: scaled, then turned, then moved.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlyTransform {
+    pub position: GlyVec3,
+    pub rotation: GlyQuat,
+    pub scale: GlyVec3,
+}
+
+/// Where a figure stands: `yaw` radians about the vertical, `scale` 0.001 to 1000.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlyPlace {
+    pub position: GlyVec3,
+    pub yaw: f32,
+    pub scale: f32,
 }
 
 /// What window `gly_run` opens.
@@ -156,6 +178,64 @@ pub struct GlyLook {
     pub boughs: bool,
     pub lamp_tint: GlyVec3,
     pub sky_tint: GlyVec3,
+}
+
+/// The great light of the sky, sun or moon. `moonlight` in `GlyScene` is its strength. The usual is `toward`
+/// (-0.76, 0.08, 0.64), `direct` and `open` 1, `face` 1 and `clouds` 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlySky {
+    /// The way to the light, in the world. Held well above the ground.
+    pub toward: GlyVec3,
+    /// Multiplies what comes straight from it, which shadows take away.
+    pub direct: GlyVec3,
+    /// Multiplies what comes from all round, which shadows keep.
+    pub open: GlyVec3,
+    /// How much of its round image shows in water, 0 to 1.
+    pub face: f32,
+    /// Shadows of clouds drifting over the land, 0 to 1.
+    pub clouds: f32,
+}
+
+/// All zero is a still, dry night.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyWeather {
+    /// How much is falling, 0 to 1.
+    pub rain: f32,
+    pub snow: f32,
+    /// How wet what lies under the sky is, 0 to 1.
+    pub wet: f32,
+    /// How far snow lies on it, 0 to 1.
+    pub white: f32,
+    /// The way the wind blows over the ground, its length the strength, at most 2.
+    pub wind: GlyVec2,
+}
+
+/// A light besides the lantern.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyLamp {
+    pub at: GlyVec3,
+    /// How far it reaches, 0 to 32. 0 is out.
+    pub radius: f32,
+    /// What a surface right at it gets, each part 0 to 16: the lantern's is (2.3, 1.38, 0.6).
+    pub color: GlyVec3,
+}
+
+/// One character of the cursor, see `gly_set_cursor`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyCursorGlyph {
+    /// Where its middle lies from the pointer, in window pixels, y up.
+    pub offset: GlyVec2,
+    /// A character from 32 to 127.
+    pub ch: u32,
+    /// Height in window pixels, 1 to 256.
+    pub size: f32,
+    /// Radians anticlockwise.
+    pub angle: f32,
+    pub color: GlyVec3,
 }
 
 /// The gamepad. All zero without one, and always outside Linux.
@@ -415,7 +495,7 @@ fn pick<T: Copy>(all: &[T], n: u32, why: &'static str) -> Checked<T> {
 
 fn material(m: u32) -> Checked<Material> {
     use Material::*;
-    pick(&[Stone, Wood, Water, Ground, Cloth, Flesh, Glow, Bone], m, "no such material")
+    pick(&[Stone, Wood, Water, Ground, Cloth, Flesh, Glow, Bone, Paper, Glass], m, "no such material")
 }
 
 fn face(f: u32) -> Checked<Face> {
@@ -583,10 +663,30 @@ pub unsafe extern "C" fn gly_save_frame(app: *mut App, path: *const c_char) -> b
 
 // --- Drawing ---
 
-fn loadable(batch: &Batch) -> Checked {
-    let inside = |p: Vec3| (0.0..=WORLD).contains(&p.x) && (0.0..=WORLD).contains(&p.y) && p.z.abs() <= WORLD_HEIGHT;
+fn within_x_y(batch: &Batch, x_y: std::ops::RangeInclusive<f32>) -> bool {
+    let inside = |p: Vec3| x_y.contains(&p.x) && x_y.contains(&p.y) && p.z.abs() <= WORLD_HEIGHT;
     let all = batch.vertices.iter().map(|v| v.pos).chain(batch.glyphs.iter().chain(&batch.water).map(|g| g.pos));
-    if all.into_iter().all(inside) { Ok(()) } else { Err("a world must lie in x and y 0 to 1024, z -1000 to 1000") }
+    all.into_iter().all(inside)
+}
+
+fn loadable(batch: &Batch) -> Checked {
+    let ok = within_x_y(batch, 0.0..=WORLD);
+    if ok { Ok(()) } else { Err("a world must lie in x and y 0 to 1024, z -1000 to 1000") }
+}
+
+fn addable(batch: &Batch) -> Checked {
+    let ok = within_x_y(batch, -FAR_WORLD..=FAR_WORLD);
+    if ok { Ok(()) } else { Err("an added chunk must lie in x and y -5000 to 5000, z -1000 to 1000") }
+}
+
+/// A chunk as given, checked by `fits`, and copied.
+unsafe fn copied(chunk: &GlyChunk, fits: fn(&Batch) -> Checked) -> Checked<(Vec2, Batch)> {
+    let batch = unsafe { get(chunk.batch) }?;
+    fits(batch)?;
+    let centre = two(chunk.centre)?;
+    let mut copy = Batch::default();
+    copy.append(batch);
+    Ok((centre, copy))
 }
 
 /// Uploads the static world in place of the last: `n` chunks, each a batch and its centre. All is copied. Slow, as
@@ -596,18 +696,34 @@ pub unsafe extern "C" fn gly_load_world(app: *mut App, chunks: *const GlyChunk, 
     done("gly_load_world", || {
         let app = some(app)?;
         let chunks = unsafe { slice(chunks, n) }?;
-        let copies = chunks
-            .iter()
-            .map(|chunk| {
-                let batch = unsafe { get(chunk.batch) }?;
-                loadable(batch)?;
-                let centre = two(chunk.centre)?;
-                let mut copy = Batch::default();
-                copy.append(batch);
-                Ok((centre, copy))
-            })
-            .collect::<Checked<Vec<_>>>()?;
+        let copies = chunks.iter().map(|c| unsafe { copied(c, loadable) }).collect::<Checked<Vec<_>>>()?;
         unsafe { (*app).renderer.load_world(&copies) };
+        Ok(())
+    })
+}
+
+/// Adds one chunk to the world while it is played, for a world too large to load at once, and writes to `key` what
+/// to remove or fade it by. All is copied. x and y may run from -5000 to 5000. From the first call until the next
+/// `gly_load_world` light is traced only round the camera: add chunks well before they come into view. False, and
+/// nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_add_chunk(app: *mut App, chunk: *const GlyChunk, key: *mut usize) -> bool {
+    done("gly_add_chunk", || {
+        let app = some(app)?;
+        let key = unsafe { get_mut(key) }?;
+        let (centre, batch) = unsafe { copied(get(chunk)?, addable) }?;
+        *key = unsafe { (*app).renderer.add(Piece::new(centre, batch)) };
+        Ok(())
+    })
+}
+
+/// Takes a chunk out of the world, by its key from `gly_add_chunk` or its index in the last `gly_load_world`. A key
+/// that holds nothing does nothing; a key may be given out again. False on a null app.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_remove_chunk(app: *mut App, key: usize) -> bool {
+    done("gly_remove_chunk", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.remove(key) };
         Ok(())
     })
 }
@@ -659,13 +775,22 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
         let app = some(app)?;
         let new = look(unsafe { get(settings) }?)?;
         let old = unsafe { (*app).renderer.look };
-        // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke` and `gly_set_slice`.
+        // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
+        // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
+        // `gly_set_open` and `gly_set_plants`.
         let kept = Look {
+            sky: old.sky,
+            weather: old.weather,
             grain: old.grain,
             world_grain: old.world_grain,
             wash: old.wash,
+            figures: old.figures,
             stroke: old.stroke,
             slice: old.slice,
+            deep: old.deep,
+            shafts: old.shafts,
+            open: old.open,
+            plants: old.plants,
             ..new
         };
         unsafe { (*app).renderer.look = kept };
@@ -704,6 +829,24 @@ pub unsafe extern "C" fn gly_set_world_grain(app: *mut App, size: f32) -> bool {
 
 fn wash(amount: f32) -> Checked<f32> {
     within(amount, 0.0, 1.0, "the wash must be from 0 to 1")
+}
+
+fn figures(grain_beside: f32, wash_share: f32, shade: f32) -> Checked<Figures> {
+    let shade = within(shade, 0.0, 1.0, "the shade must be from 0 to 1")?;
+    Ok(Figures { grain: grain(grain_beside)?, wash: wash(wash_share)?, shade })
+}
+
+/// Sets how figures are written and lit from now on, apart from the world: `grain` the size of their characters
+/// beside `gly_set_grain`, from 0.5 to 2; `wash` the share of `gly_set_wash` behind them, 0 to 1; `shade` how deep
+/// their shade is, 0 to 1. 1, 1 and 0 are usual. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_figures(app: *mut App, grain: f32, wash: f32, shade: f32) -> bool {
+    done("gly_set_figures", || {
+        let app = some(app)?;
+        let figures = figures(grain, wash, shade)?;
+        unsafe { (*app).renderer.look.figures = figures };
+        Ok(())
+    })
 }
 
 fn stroke(width: f32) -> Checked<f32> {
@@ -753,6 +896,196 @@ pub unsafe extern "C" fn gly_set_slice(app: *mut App, x: f32, y: f32, angle: f32
     })
 }
 
+fn sky(s: &GlySky) -> Checked<Sky> {
+    let toward = |v: f32| within(v, -LIMIT, LIMIT, "the way to the light must be given in numbers");
+    let tint = |v: GlyVec3| {
+        let part = |c: f32| within(c, 0.0, 16.0, "the light's tints must be from 0 to 16");
+        Ok::<_, &str>(vec3(part(v.x)?, part(v.y)?, part(v.z)?))
+    };
+    let share = |v: f32| within(v, 0.0, 1.0, "the face and the clouds must be from 0 to 1");
+    Ok(Sky {
+        toward: vec3(toward(s.toward.x)?, toward(s.toward.y)?, toward(s.toward.z)?),
+        direct: tint(s.direct)?,
+        open: tint(s.open)?,
+        face: share(s.face)?,
+        clouds: share(s.clouds)?,
+    })
+}
+
+/// Sets the great light from now on: where it stands and what colour it gives. Its shadows are traced anew as it
+/// moves, a little each frame, or all at once after a leap. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_sky(app: *mut App, settings: *const GlySky) -> bool {
+    done("gly_set_sky", || {
+        let app = some(app)?;
+        let new = sky(unsafe { get(settings) }?)?;
+        unsafe { (*app).renderer.look.sky = new };
+        Ok(())
+    })
+}
+
+fn weather(w: &GlyWeather) -> Checked<Weather> {
+    let share = |v: f32| within(v, 0.0, 1.0, "rain, snow, wet and white must be from 0 to 1");
+    let blows = |v: f32| within(v, -2.0, 2.0, "the wind must be from -2 to 2 each way");
+    Ok(Weather {
+        rain: share(w.rain)?,
+        snow: share(w.snow)?,
+        wet: share(w.wet)?,
+        white: share(w.white)?,
+        wind: vec2(blows(w.wind.x)?, blows(w.wind.y)?),
+    })
+}
+
+/// Sets the weather from now on. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_weather(app: *mut App, settings: *const GlyWeather) -> bool {
+    done("gly_set_weather", || {
+        let app = some(app)?;
+        let new = weather(unsafe { get(settings) }?)?;
+        unsafe { (*app).renderer.look.weather = new };
+        Ok(())
+    })
+}
+
+/// Turns on bounced light in large spaces from now on: a closed hall or cave is dark away from its lamps and
+/// openings, and the great light bounces off what it falls on. Off at the start. False, and nothing changed, on bad
+/// input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_deep(app: *mut App, on: bool) -> bool {
+    done("gly_set_deep", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.look.deep = on };
+        Ok(())
+    })
+}
+
+fn shafts(strength: f32) -> Checked<f32> {
+    within(strength, 0.0, 4.0, "the shafts must be from 0 to 4")
+}
+
+/// Sets how strongly the great light is seen in the dust where it comes in, and lamps glow in the air, from now on:
+/// 0 is none, as at the start, 1 usual, at most 4. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_shafts(app: *mut App, strength: f32) -> bool {
+    done("gly_set_shafts", || {
+        let app = some(app)?;
+        let strength = shafts(strength)?;
+        unsafe { (*app).renderer.look.shafts = strength };
+        Ok(())
+    })
+}
+
+fn opening(x: f32, y: f32, radius: f32, height: f32, amount: f32) -> Checked<Open> {
+    let place = |v: f32| within(v, -LIMIT, LIMIT, "the opening must be given in numbers");
+    let size = |v: f32| within(v, 0.0, 1000.0, "the radius and the height must be from 0 to 1000");
+    Ok(Open {
+        at: vec2(place(x)?, place(y)?),
+        radius: size(radius)?,
+        height: size(height)?,
+        amount: within(amount, 0.0, 1.0, "the amount must be from 0 to 1")?,
+    })
+}
+
+/// Looks into a hall or under rock from now on: what stands above `height` over the ground within `radius` of
+/// (`x`, `y`) dissolves, by `amount` from 0 (none, as at the start) to 1. It still casts its shadow and stops the
+/// rain. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_open(app: *mut App, x: f32, y: f32, radius: f32, height: f32, amount: f32) -> bool {
+    done("gly_set_open", || {
+        let app = some(app)?;
+        let open = opening(x, y, radius, height, amount)?;
+        unsafe { (*app).renderer.look.open = open };
+        Ok(())
+    })
+}
+
+fn lamp(l: &GlyLamp) -> Checked<Lamp> {
+    let part = |c: f32| within(c, 0.0, 16.0, "a lamp's colour must be from 0 to 16");
+    Ok(Lamp {
+        at: three(l.at)?,
+        radius: within(l.radius, 0.0, LAMP_REACH, "a lamp's radius must be from 0 to 32")?,
+        color: vec3(part(l.color.x)?, part(l.color.y)?, part(l.color.z)?),
+    })
+}
+
+/// Replaces the lights besides the lantern with these `n`; 0 puts them all out. The six that matter most to the view
+/// are obeyed. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_lamps(app: *mut App, lamps: *const GlyLamp, n: usize) -> bool {
+    done("gly_set_lamps", || {
+        let app = some(app)?;
+        let new = unsafe { slice(lamps, n) }?.iter().map(lamp).collect::<Checked<Vec<_>>>()?;
+        unsafe { (*app).renderer.lamps = new };
+        Ok(())
+    })
+}
+
+/// Has plants answer the wind of `gly_set_weather` from now on: loose glyphs that bend lean the way it blows, gusts run
+/// through them, they spring back, and whoever walks treads them down. Off at the start. False, and nothing changed, on
+/// bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_plants(app: *mut App, on: bool) -> bool {
+    done("gly_set_plants", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.look.plants = on };
+        Ok(())
+    })
+}
+
+/// Where the feet of the `n` figures besides the player are, until it is called again: with `gly_set_plants` on they
+/// tread down what they stand on. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_walkers(app: *mut App, feet: *const GlyVec3, n: usize) -> bool {
+    done("gly_set_walkers", || {
+        let app = some(app)?;
+        let new = unsafe { slice(feet, n) }?.iter().map(|&v| three(v)).collect::<Checked<Vec<_>>>()?;
+        unsafe { (*app).renderer.walkers = new };
+        Ok(())
+    })
+}
+
+fn force(strength: f32) -> Checked<f32> {
+    within(strength, 0.0, 1.0, "a step's strength must be from 0 to 1")
+}
+
+/// Rings spread from `at`, as from a step, wherever there is open water or a puddle of `wet`; on dry land nothing is
+/// seen. From a `strength` of 0.3 drops jump up too, 1 is the most. Call it for each footfall. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ripple(app: *mut App, at: GlyVec3, strength: f32) -> bool {
+    done("gly_ripple", || {
+        let app = some(app)?;
+        let (at, strength) = (three(at)?, force(strength)?);
+        unsafe { (*app).renderer.ripple(at, strength) };
+        Ok(())
+    })
+}
+
+fn cursor_glyph(g: &GlyCursorGlyph) -> Checked<CursorGlyph> {
+    let near = |v: f32| within(v, -LIMIT, LIMIT, "the cursor must be given in numbers");
+    Ok(CursorGlyph {
+        offset: vec2(near(g.offset.x)?, near(g.offset.y)?),
+        ch: character(g.ch)?,
+        size: within(g.size, 1.0, 256.0, "a cursor glyph's size must be from 1 to 256")?,
+        angle: near(g.angle)?,
+        color: three(g.color)?,
+    })
+}
+
+/// Draws a pointer of these `n` characters, at most 64, over everything from now on, in place of the system's; 0
+/// gives the system's back. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_cursor(app: *mut App, glyphs: *const GlyCursorGlyph, n: usize) -> bool {
+    done("gly_set_cursor", || {
+        let app = some(app)?;
+        if n > Cursor::MOST {
+            return Err("a cursor has at most 64 glyphs");
+        }
+        let new = unsafe { slice(glyphs, n) }?.iter().map(cursor_glyph).collect::<Checked<Vec<_>>>()?;
+        unsafe { (*app).cursor = (!new.is_empty()).then_some(Cursor { glyphs: new }) };
+        Ok(())
+    })
+}
+
 fn angle(radians: f32) -> Checked<f32> {
     within(radians, -LIMIT, LIMIT, "the turn must be a number")
 }
@@ -773,8 +1106,9 @@ fn shown_share(shown: f32) -> Checked<f32> {
     within(shown, 0.0, 1.0, "what is shown must be from 0 to 1")
 }
 
-/// How much of chunk `chunk` of the last `gly_load_world` is drawn: 1 all of it (as loaded), 0 none. Light is still
-/// traced from the whole world. An index out of range does nothing. False, and nothing changed, on bad input.
+/// How much of a chunk, by its index in the last `gly_load_world` or its key from `gly_add_chunk`, is drawn: 1 all of
+/// it (as loaded), 0 none. Light is still traced from the whole world. A key that holds nothing does nothing. False,
+/// and nothing changed, on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_fade(app: *mut App, chunk: usize, shown: f32) -> bool {
     done("gly_fade", || {
@@ -900,13 +1234,14 @@ pub unsafe extern "C" fn gly_batch_mesh(
 
 /// Lets `make` add a solid, and takes it back if any of it is not finite.
 fn solid(batch: &mut Batch, make: impl FnOnce(&mut Batch)) -> Checked {
-    let (vertices, indices) = (batch.vertices.len(), batch.indices.len());
+    let (vertices, indices, glyphs) = (batch.vertices.len(), batch.indices.len(), batch.glyphs.len());
     make(batch);
     if batch.vertices[vertices..].iter().all(|v| v.pos.is_finite() && v.normal.is_finite()) {
         return Ok(());
     }
     batch.vertices.truncate(vertices);
     batch.indices.truncate(indices);
+    batch.glyphs.truncate(glyphs);
     batch.shadowless.retain(|r| r.end <= indices);
     Err("these numbers make no finite shape")
 }
@@ -995,6 +1330,50 @@ pub unsafe extern "C" fn gly_batch_glyph(
         let size = within(size, 0.0, LIMIT, "a size below 0")?;
         batch.glyph(three(position)?, character(ch)?, size, angle, sway, three(color)?);
         Ok(())
+    })
+}
+
+/// `gly_batch_glyph` for a part of a plant that hangs together: `up`, 0 to 63, is how high `position` is over its root,
+/// so that with `gly_set_plants` all of it bends as one, and a `leaf` flutters besides. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_sprig(
+    batch: *mut Batch,
+    position: GlyVec3,
+    ch: u32,
+    size: f32,
+    angle: f32,
+    sway: f32,
+    color: GlyVec3,
+    up: f32,
+    leaf: bool,
+) -> bool {
+    done("gly_batch_sprig", || {
+        let batch = unsafe { get_mut(batch) }?;
+        sane(&[angle, sway])?;
+        let size = within(size, 0.0, LIMIT, "a size below 0")?;
+        let up = within(up, 0.0, 63.0, "a part of a plant must be 0 to 63 over its root")?;
+        batch.sprig(three(position)?, character(ch)?, size, angle, sway, three(color)?, up, leaf);
+        Ok(())
+    })
+}
+
+/// Plants a `GlyPlant` at `at` on level ground, in leaves of about `color`; every `seed` gives another. `size`, 0.1 to
+/// 32, is the radius of a patch of grass or reeds and the height of a bush or tree. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_plant(
+    batch: *mut Batch,
+    kind: u32,
+    at: GlyVec3,
+    size: f32,
+    seed: u32,
+    color: GlyVec3,
+) -> bool {
+    done("gly_batch_plant", || {
+        let batch = unsafe { get_mut(batch) }?;
+        let kind = pick(&[Plant::Grass, Plant::Reeds, Plant::Bush, Plant::Tree], kind, "no such plant")?;
+        let size = within(size, 0.1, 32.0, "a plant's size must be from 0.1 to 32")?;
+        let (at, color) = (three(at)?, three(color)?);
+        solid(batch, |b| b.plant(kind, at, size, seed, color))
     })
 }
 
@@ -1147,16 +1526,14 @@ pub unsafe extern "C" fn gly_hair_new(roots: *const GlyRoot, n: usize, length: f
                 root => Ok(root),
             })
             .collect::<Checked<Vec<_>>>()?;
-        Ok(Box::into_raw(Box::new(Hair::new(&roots, length))))
+        Ok(given(&HAIRS, Hair::new(&roots, length)))
     })
 }
 
 /// Frees hair. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_hair_free(hair: *mut Hair) {
-    if !hair.is_null() {
-        drop(unsafe { Box::from_raw(hair) });
-    }
+    unsafe { freed("gly_hair_free", &HAIRS, hair) }
 }
 
 /// What new hair has: straight and rather limp.
@@ -1176,7 +1553,7 @@ pub extern "C" fn gly_hair_style_default() -> GlyHairStyle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_hair_set_style(hair: *mut Hair, style: *const GlyHairStyle) -> bool {
     done("gly_hair_set_style", || {
-        let (hair, style) = (unsafe { get_mut(hair) }?, unsafe { get(style) }?);
+        let (hair, style) = (unsafe { live(&HAIRS, hair) }?, unsafe { get(style) }?);
         let share = |v| within(v, 0.0, 1.0, "stiffness and curl must be 0 to 1");
         let size = |v| within(v, 0.0, 100.0, "thick and spread must be 0 to 100");
         if !(1..=64).contains(&style.strands) {
@@ -1204,7 +1581,7 @@ pub unsafe extern "C" fn gly_hair_step(
     n: usize,
 ) -> bool {
     done("gly_hair_step", || {
-        let hair = unsafe { get_mut(hair) }?;
+        let hair = unsafe { live(&HAIRS, hair) }?;
         let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
         let (position, rotation, wind) = (three(position)?, turn(rotation)?, three(wind)?);
         within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
@@ -1228,7 +1605,7 @@ pub unsafe extern "C" fn gly_hair_draw(
     material_id: u32,
 ) -> bool {
     done("gly_hair_draw", || {
-        let (hair, batch) = (unsafe { get(hair) }?, unsafe { get_mut(batch) }?);
+        let (hair, batch) = (unsafe { live(&HAIRS, hair.cast_mut()) }?, unsafe { get_mut(batch) }?);
         let (root, tip, material) = (three(root)?, three(tip)?, material(material_id)?);
         solid(batch, |b| hair.draw(b, root, tip, material))
     })
@@ -1691,6 +2068,294 @@ pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyCo
     })
 }
 
+// --- Rigs ---
+
+/// The most bones of a rig built by hand: as many as a file may bring.
+const BONES: usize = 4096;
+
+type Handles = Mutex<BTreeSet<usize>>;
+
+/// The live hair, rigs and poses, a set each, so that no handle passes for another kind.
+static HAIRS: Handles = Mutex::new(BTreeSet::new());
+static RIGS: Handles = Mutex::new(BTreeSet::new());
+static POSES: Handles = Mutex::new(BTreeSet::new());
+
+fn locked(set: &Handles) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
+    set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn given<T>(set: &Handles, value: T) -> *mut T {
+    let p = Box::into_raw(Box::new(value));
+    locked(set).insert(p as usize);
+    p
+}
+
+unsafe fn freed<T>(name: &str, set: &Handles, p: *mut T) {
+    if p.is_null() {
+        return;
+    }
+    done(name, || {
+        if !locked(set).remove(&(p as usize)) {
+            return Err("not a handle of this kind, or freed already");
+        }
+        drop(unsafe { Box::from_raw(p) });
+        Ok(())
+    });
+}
+
+unsafe fn live<'a, T>(set: &Handles, p: *mut T) -> Checked<&'a mut T> {
+    if !locked(set).contains(&(p as usize)) {
+        return Err("null, freed or not a handle of this kind");
+    }
+    unsafe { get_mut(p) }
+}
+
+unsafe fn rigged<'a>(rig: *const Rig) -> Checked<&'a Rig> {
+    unsafe { live(&RIGS, rig.cast_mut()) }.map(|r| &*r)
+}
+
+/// A pose and its rig, which must have a transform for every bone.
+unsafe fn posed<'a>(pose: *const Pose, rig: *const Rig) -> Checked<(&'a mut Pose, &'a Rig)> {
+    let rig = unsafe { rigged(rig) }?;
+    let pose = unsafe { live(&POSES, pose.cast_mut()) }?;
+    if pose.bones.len() != rig.bone_count() {
+        return Err("the pose is not of this rig as it now is");
+    }
+    Ok((pose, rig))
+}
+
+fn bone_of(rig: &Rig, bone: u32) -> Checked<usize> {
+    let bone = bone as usize;
+    if bone < rig.bone_count() { Ok(bone) } else { Err("no such bone") }
+}
+
+fn clip_of(rig: &Rig, clip: u32) -> Checked<usize> {
+    let clip = clip as usize;
+    if clip < rig.clips.len() { Ok(clip) } else { Err("no such clip") }
+}
+
+fn transform(t: GlyTransform) -> Checked<Transform> {
+    Ok(Transform { pos: three(t.position)?, turn: turn(t.rotation)?, scale: three(t.scale)? })
+}
+
+fn place(p: GlyPlace) -> Checked<Place> {
+    let scale = within(p.scale, 0.001, 1000.0, "a figure's scale must be 0.001 to 1000")?;
+    Ok(Place { pos: three(p.position)?, yaw: angle(p.yaw)?, scale })
+}
+
+fn out_quat(q: Quat) -> GlyQuat {
+    GlyQuat { x: q.x, y: q.y, z: q.z, w: q.w }
+}
+
+/// Reads a binary glTF file (`.glb`) held in `n` bytes, which are copied. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_load(bytes: *const u8, n: usize) -> *mut Rig {
+    tried("gly_rig_load", null_mut(), || Ok(given(&RIGS, Rig::load(unsafe { slice(bytes, n) }?)?)))
+}
+
+/// An empty rig, to build with `gly_rig_add_bone` and `gly_rig_add_part`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_rig_new() -> *mut Rig {
+    given(&RIGS, Rig::default())
+}
+
+/// Frees a rig. NULL does nothing. Its poses stay yours to free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_free(rig: *mut Rig) {
+    unsafe { freed("gly_rig_free", &RIGS, rig) }
+}
+
+/// Adds a bone under the bone `parent`, or under none if it is -1, and gives its index; -1 on bad input. Poses made
+/// before no longer fit the rig.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_add_bone(rig: *mut Rig, name: *const c_char, parent: i32, rest: GlyTransform) -> i32 {
+    tried("gly_rig_add_bone", -1, || {
+        let rig = unsafe { live(&RIGS, rig) }?;
+        if name.is_null() {
+            return Err("null text");
+        }
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        let parent = if parent == -1 { None } else { Some(bone_of(rig, parent as u32)?) };
+        if rig.bone_count() >= BONES {
+            return Err("too many bones");
+        }
+        Ok(rig.add_bone(&name, parent, transform(rest)?) as i32)
+    })
+}
+
+/// Hangs a copy of the solids of a batch on a bone, modelled round that bone's joint. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_add_part(rig: *mut Rig, bone: u32, batch: *const Batch) -> bool {
+    done("gly_rig_add_part", || {
+        let rig = unsafe { live(&RIGS, rig) }?;
+        let bone = bone_of(rig, bone)?;
+        rig.add_part(bone, unsafe { get(batch) }?);
+        Ok(())
+    })
+}
+
+/// The index of the bone of this name, or -1: silently if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_bone(rig: *const Rig, name: *const c_char) -> i32 {
+    tried("gly_rig_bone", -1, || {
+        let rig = unsafe { rigged(rig) }?;
+        if name.is_null() {
+            return Err("null text");
+        }
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        Ok(rig.bone(&name).map_or(-1, |b| b as i32))
+    })
+}
+
+/// The index of the clip of this name, or -1: silently if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_clip(rig: *const Rig, name: *const c_char) -> i32 {
+    tried("gly_rig_clip", -1, || {
+        let rig = unsafe { rigged(rig) }?;
+        if name.is_null() {
+            return Err("null text");
+        }
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        Ok(rig.clip(&name).map_or(-1, |c| c as i32))
+    })
+}
+
+/// The length of a clip in seconds; 0 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_duration(rig: *const Rig, clip: u32) -> f32 {
+    tried("gly_rig_duration", 0.0, || {
+        let rig = unsafe { rigged(rig) }?;
+        Ok(rig.duration(clip_of(rig, clip)?))
+    })
+}
+
+/// A new pose of a rig, at rest, yours until `gly_pose_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_new(rig: *const Rig) -> *mut Pose {
+    tried("gly_pose_new", null_mut(), || Ok(given(&POSES, unsafe { rigged(rig) }?.rest())))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_free(pose: *mut Pose) {
+    unsafe { freed("gly_pose_free", &POSES, pose) }
+}
+
+/// Puts every bone back as the rig was built, and fits the pose to a rig that has grown.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_rest(pose: *mut Pose, rig: *const Rig) -> bool {
+    done("gly_pose_rest", || {
+        let rig = unsafe { rigged(rig) }?;
+        *unsafe { live(&POSES, pose) }? = rig.rest();
+        Ok(())
+    })
+}
+
+/// Sets the pose to what a clip shows `time` seconds in, going round if `looped` and held at the ends if not.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_sample(pose: *mut Pose, rig: *const Rig, clip: u32, time: f32, looped: bool) -> bool {
+    done("gly_pose_sample", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        sane(&[time])?;
+        *pose = rig.sample(clip_of(rig, clip)?, time, looped);
+        Ok(())
+    })
+}
+
+/// Moves a pose `weight` (0 to 1) of the way to `other`, a pose of the same rig: all of it if `from` is -1, else only
+/// that bone and what hangs on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_blend(
+    pose: *mut Pose,
+    other: *const Pose,
+    weight: f32,
+    rig: *const Rig,
+    from: i32,
+) -> bool {
+    done("gly_pose_blend", || {
+        // Copied first: the two may be one.
+        let other = unsafe { posed(other, rig) }?.0.clone();
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let weight = within(weight, 0.0, 1.0, "a weight must be 0 to 1")?;
+        let from = if from == -1 { None } else { Some(bone_of(rig, from as u32)?) };
+        pose.blend(&other, weight, rig, from);
+        Ok(())
+    })
+}
+
+/// Writes where a bone is in its parent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_get(pose: *const Pose, rig: *const Rig, bone: u32, out: *mut GlyTransform) -> bool {
+    done("gly_pose_get", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let t = pose.bones[bone_of(rig, bone)?];
+        let out = unsafe { get_mut(out) }?;
+        *out = GlyTransform { position: out3(t.pos), rotation: out_quat(t.turn), scale: out3(t.scale) };
+        Ok(())
+    })
+}
+
+/// Sets where a bone is in its parent. The rotation is made of unit length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_set(pose: *mut Pose, rig: *const Rig, bone: u32, to: GlyTransform) -> bool {
+    done("gly_pose_set", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let bone = bone_of(rig, bone)?;
+        pose.bones[bone] = transform(to)?;
+        Ok(())
+    })
+}
+
+/// Two bone IK: turns the parent and grandparent of the bone `end` so that it comes to `target`, the middle joint bent
+/// towards `pole`, both points in the world. False on bad input, or if the bone has no such two above it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_reach(
+    pose: *mut Pose,
+    rig: *const Rig,
+    at: GlyPlace,
+    end: u32,
+    target: GlyVec3,
+    pole: GlyVec3,
+) -> bool {
+    done("gly_pose_reach", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let end = bone_of(rig, end)?;
+        let reached = rig.reach(pose, &place(at)?, end, three(target)?, three(pole)?);
+        if reached { Ok(()) } else { Err("the bone has no limb of two above it to reach with") }
+    })
+}
+
+/// Writes where a bone of a posed figure is in the world, and how it is turned: for what it holds or wears.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_bone_at(
+    pose: *const Pose,
+    rig: *const Rig,
+    at: GlyPlace,
+    bone: u32,
+    position: *mut GlyVec3,
+    rotation: *mut GlyQuat,
+) -> bool {
+    done("gly_pose_bone_at", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let world = rig.bone_at(pose, &place(at)?, bone_of(rig, bone)?);
+        let (_, turn, pos) = world.to_scale_rotation_translation();
+        let (position, rotation) = (unsafe { get_mut(position) }?, unsafe { get_mut(rotation) }?);
+        *position = out3(pos);
+        // A bone scaled to nothing has no rotation to give.
+        *rotation = out_quat(if turn.is_finite() { turn } else { Quat::IDENTITY });
+        Ok(())
+    })
+}
+
+/// Models the rig as posed into a batch, standing at `at`. False, and nothing added, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_draw(pose: *const Pose, rig: *const Rig, at: GlyPlace, batch: *mut Batch) -> bool {
+    done("gly_pose_draw", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let at = place(at)?;
+        solid(unsafe { get_mut(batch) }?, |b| rig.draw(pose, &at, b))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,8 +2414,19 @@ mod tests {
             );
             assert!(!gly_hair_step(hair, 0.1, UP, level, GlyVec3 { x: 51.0, ..NONE }, null(), 0));
             assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) > 0);
-            assert!(!gly_hair_draw(hair, b, ONE, ONE, 8) && !gly_hair_draw(null(), b, ONE, ONE, 4));
+            assert!(!gly_hair_draw(hair, b, ONE, ONE, 10) && !gly_hair_draw(null(), b, ONE, ONE, 4));
+            // Hair, batches and rigs do not pass for one another.
+            let rig = gly_rig_new();
+            gly_batch_free(hair.cast());
+            gly_rig_free(hair.cast());
+            gly_hair_free(b.cast());
+            gly_hair_free(rig.cast());
+            assert!(!gly_hair_set_style(rig.cast(), &style) && !gly_hair_draw(b.cast(), b, ONE, ONE, 4));
+            assert!(gly_hair_draw(hair, b, ONE, ONE, 4), "a refused free took something");
+            gly_rig_free(rig);
             gly_hair_free(hair);
+            gly_hair_free(hair);
+            assert!(!gly_hair_step(hair, 0.02, UP, level, ONE, null(), 0));
             gly_hair_free(null_mut());
             gly_batch_free(b);
         }
@@ -1767,7 +2443,7 @@ mod tests {
             assert!(!gly_batch_mesh(b, v.as_ptr(), usize::MAX, null(), 0));
             let flat = [GlyVertex { normal: NONE, ..v[0] }];
             assert!(!gly_batch_mesh(b, flat.as_ptr(), 1, null(), 0));
-            let odd = [GlyVertex { material: 8, ..v[0] }];
+            let odd = [GlyVertex { material: 10, ..v[0] }];
             assert!(!gly_batch_mesh(b, odd.as_ptr(), 1, null(), 0));
             for path in
                 [vec![ring(0.0, 0.0)], vec![ring(0.0, 0.0); 2], vec![ring(0.0, 0.0), ring(0.0, 1.0), ring(0.0, 0.0)]]
@@ -1778,6 +2454,11 @@ mod tests {
             assert!(!gly_batch_blob(b, NAN, ONE, 0.0, ONE, 0));
             assert!(!gly_batch_block(b, NONE, ONE, f32::INFINITY, ONE, 0));
             assert!(!gly_batch_glyph(b, NONE, 300, 1.0, 0.0, 0.0, ONE));
+            assert!(!gly_batch_sprig(b, NONE, 65, 1.0, 0.0, 0.1, ONE, -1.0, true));
+            assert!(!gly_batch_plant(b, 4, NONE, 1.0, 1, ONE) && !gly_batch_plant(b, 3, NONE, 33.0, 1, ONE));
+            // Where a unit is less than a number can tell, a trunk has no shape.
+            let far = GlyVec3 { x: LIMIT, y: LIMIT, z: LIMIT };
+            assert!(!gly_batch_plant(b, 3, far, 0.1, 1, ONE));
             assert!(!gly_batch_text(b, GlyVec2::default(), 4, 10.0, ONE, c"x".as_ptr()));
             assert!(!gly_batch_text(b, GlyVec2::default(), 0, 10.0, ONE, null()));
             assert!(!gly_batch_append(b, b));
@@ -1794,7 +2475,10 @@ mod tests {
             assert!((*b).vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_finite()));
             assert!(loadable(&*b).is_ok());
             assert!(gly_batch_glyph(b, GlyVec3 { x: -1.0, ..NONE }, 65, 1.0, 0.0, 0.0, ONE));
-            assert!(loadable(&*b).is_err());
+            // Too far from the origin for a whole world, not for a chunk of a streamed one.
+            assert!(loadable(&*b).is_err() && addable(&*b).is_ok());
+            assert!(gly_batch_glyph(b, GlyVec3 { x: 6000.0, ..NONE }, 65, 1.0, 0.0, 0.0, ONE));
+            assert!(addable(&*b).is_err());
             gly_batch_free(b);
             // Twice, and a batch that is not ours to free.
             gly_batch_free(b);
@@ -1894,7 +2578,7 @@ mod tests {
                 assert!(!gly_cloth_move_hold(p, id, col, 0, ONE) && !gly_cloth_point(p, id, col, 0, &mut at));
             }
             assert!(!gly_cloth_hold(p, cloth, 0, 0, 12345) && !gly_cloth_hold(p, cloth, 0, 0, cloth));
-            assert!(!gly_cloth_draw(p, ball, batch, ONE, 4) && !gly_cloth_draw(p, cloth, batch, ONE, 8));
+            assert!(!gly_cloth_draw(p, ball, batch, ONE, 4) && !gly_cloth_draw(p, cloth, batch, ONE, 10));
             assert!(!gly_cloth_draw(p, cloth, batch, NAN, 4) && !gly_cloth_draw(p, cloth, null_mut(), ONE, 4));
             assert!((*batch).vertices.is_empty() && !gly_cloth_point(p, cloth, 0, 0, null_mut()));
             assert!(gly_cloth_hold(p, cloth, 0, 0, ball) && !gly_cloth_move_hold(p, cloth, 0, 0, ONE));
@@ -1966,6 +2650,8 @@ mod tests {
             assert!(!gly_quit(null_mut()) && !gly_key_down(null_mut(), 32) && gly_layer(null_mut(), 0).is_null());
             assert!(!gly_play(null_mut(), null(), 1.0, 0.0) && !gly_volume(null_mut(), 1.0));
             assert!(!gly_load_world(null_mut(), null(), 1));
+            let mut key = 0;
+            assert!(!gly_add_chunk(null_mut(), null(), &mut key) && !gly_remove_chunk(null_mut(), 0));
             assert!(gly_sound_new(null(), 4).is_null() && gly_sound_new([f32::NAN].as_ptr(), 1).is_null());
             gly_sound_free(null_mut());
         }
@@ -1976,10 +2662,112 @@ mod tests {
         assert!(look(&good).is_ok() && look(&GlyLook { fog: -1.0, ..good }).is_err());
         assert!(grain(0.7).is_ok() && grain(0.1).is_err() && grain(f32::NAN).is_err());
         assert!(wash(1.0).is_ok() && wash(1.1).is_err() && wash(f32::NAN).is_err());
+        assert!(figures(1.0, 1.0, 0.0).is_ok() && figures(1.0, 1.0, 2.0).is_err() && figures(0.1, 1.0, 0.0).is_err());
         assert!(stroke(0.5).is_ok() && stroke(0.1).is_err() && stroke(f32::NAN).is_err());
         assert!(parted(5.0, -3.0, 4.0, 0.0).is_ok() && parted(0.0, 0.0, 0.0, -1.0).is_err());
         assert!(parted(f32::NAN, 0.0, 0.0, 1.0).is_err() && parted(0.0, 0.0, f32::INFINITY, 1.0).is_err());
         assert!(angle(-3.9).is_ok() && angle(f32::INFINITY).is_err());
+        let one = GlyVec3 { x: 1.0, y: 1.0, z: 1.0 };
+        let good = GlySky { toward: one, direct: one, open: one, face: 0.0, clouds: 1.0 };
+        assert!(sky(&good).is_ok() && sky(&GlySky { face: 2.0, ..good }).is_err());
+        assert!(sky(&GlySky { toward: GlyVec3 { x: f32::NAN, ..one }, ..good }).is_err());
+        let calm = GlyWeather { rain: 0.0, snow: 0.0, wet: 0.0, white: 1.0, wind: GlyVec2 { x: -2.0, y: 0.0 } };
+        assert!(weather(&calm).is_ok() && weather(&GlyWeather { rain: -0.1, ..calm }).is_err());
+        assert!(weather(&GlyWeather { wind: GlyVec2 { x: 0.0, y: f32::INFINITY }, ..calm }).is_err());
         assert!(shown_share(0.0).is_ok() && shown_share(1.1).is_err() && shown_share(f32::NAN).is_err());
+        assert!(shafts(4.0).is_ok() && shafts(-0.1).is_err() && shafts(f32::NAN).is_err());
+        assert!(opening(1.0, 2.0, 9.0, 4.0, 1.0).is_ok() && opening(1.0, 2.0, -1.0, 4.0, 1.0).is_err());
+        assert!(opening(f32::NAN, 0.0, 1.0, 1.0, 0.0).is_err() && opening(0.0, 0.0, 1.0, 1.0, 1.5).is_err());
+        assert!(force(1.0).is_ok() && force(1.1).is_err() && force(f32::NAN).is_err());
+        let torch = GlyLamp { at: one, radius: 32.0, color: one };
+        assert!(lamp(&torch).is_ok() && lamp(&GlyLamp { radius: 33.0, ..torch }).is_err());
+        assert!(lamp(&GlyLamp { at: GlyVec3 { x: f32::NAN, ..one }, ..torch }).is_err());
+        let tip = GlyCursorGlyph { offset: GlyVec2 { x: 0.0, y: 0.0 }, ch: 65, size: 20.0, angle: 0.0, color: one };
+        assert!(cursor_glyph(&tip).is_ok() && cursor_glyph(&GlyCursorGlyph { ch: 7, ..tip }).is_err());
+        assert!(cursor_glyph(&GlyCursorGlyph { size: 0.0, ..tip }).is_err());
+        unsafe {
+            assert!(!gly_set_lamps(null_mut(), null(), 0) && !gly_set_cursor(null_mut(), null(), 0));
+            assert!(!gly_set_deep(null_mut(), true) && !gly_set_shafts(null_mut(), 1.0));
+            assert!(!gly_set_open(null_mut(), 0.0, 0.0, 1.0, 1.0, 1.0));
+            assert!(!gly_set_plants(null_mut(), true) && !gly_set_walkers(null_mut(), null(), 0));
+            assert!(!gly_ripple(null_mut(), one, 1.0));
+        }
+    }
+
+    #[test]
+    fn bad_rigs_and_poses_are_refused() {
+        unsafe {
+            let at = GlyPlace { position: NONE, yaw: 0.0, scale: 1.0 };
+            let rest = GlyTransform { position: UP, rotation: GlyQuat { w: 1.0, ..Default::default() }, scale: ONE };
+            assert!(gly_rig_load(null(), 4).is_null() && gly_rig_load(b"glTF".as_ptr(), 4).is_null());
+            let figure = include_bytes!("../tests/figure.glb");
+            let loaded = gly_rig_load(figure.as_ptr(), figure.len());
+            let (walk, foot) = (gly_rig_clip(loaded, c"walk".as_ptr()), gly_rig_bone(loaded, c"foot.L".as_ptr()));
+            assert!(walk >= 0 && foot >= 0 && gly_rig_duration(loaded, walk as u32) > 0.9);
+            assert_eq!((gly_rig_bone(loaded, c"tail".as_ptr()), gly_rig_clip(loaded, null())), (-1, -1));
+            assert_eq!(gly_rig_duration(loaded, 99), 0.0);
+
+            let rig = gly_rig_new();
+            assert_eq!(gly_rig_add_bone(rig, c"a".as_ptr(), -1, rest), 0);
+            assert_eq!(gly_rig_add_bone(rig, c"b".as_ptr(), 0, rest), 1);
+            for (name, parent, rest) in [
+                (null(), 0, rest),
+                (c"c".as_ptr(), 2, rest),
+                (c"c".as_ptr(), -2, rest),
+                (c"c".as_ptr(), 0, GlyTransform { position: NAN, ..rest }),
+                (c"c".as_ptr(), 0, GlyTransform { rotation: GlyQuat::default(), ..rest }),
+            ] {
+                assert_eq!(gly_rig_add_bone(rig, name, parent, rest), -1);
+            }
+            let batch = gly_batch_new();
+            assert!(gly_batch_block(batch, NONE, ONE, 0.0, ONE, 1));
+            assert!(gly_rig_add_part(rig, 1, batch));
+            assert!(!gly_rig_add_part(rig, 2, batch) && !gly_rig_add_part(rig, 0, null()));
+
+            let pose = gly_pose_new(rig);
+            let other = gly_pose_new(loaded);
+            let out = gly_batch_new();
+            assert!(gly_pose_draw(pose, rig, at, out) && !(*out).vertices.is_empty());
+            assert!(gly_pose_blend(pose, pose, 0.5, rig, 1) && gly_pose_set(pose, rig, 1, rest));
+            let mut got = GlyTransform::default();
+            let (mut position, mut rotation) = (NONE, GlyQuat::default());
+            assert!(gly_pose_get(pose, rig, 1, &mut got) && got.position.z == 1.0);
+            assert!(gly_pose_bone_at(pose, rig, at, 1, &mut position, &mut rotation) && position.z == 2.0);
+            // The wrong rig's pose, a pose as a rig and the other way about, foreign and null pointers.
+            assert!(!gly_pose_draw(other, rig, at, out) && !gly_pose_blend(pose, other, 0.5, rig, -1));
+            assert!(!gly_pose_sample(pose, loaded, 0, 0.0, true));
+            assert!(gly_pose_new(pose.cast()).is_null() && !gly_pose_rest(rig.cast(), rig));
+            let mut borrowed = Pose { bones: Vec::new() };
+            assert!(!gly_pose_rest(&mut borrowed, rig) && !gly_pose_draw(null(), rig, at, out));
+            gly_pose_free(&mut borrowed);
+            gly_rig_free(pose.cast());
+            gly_batch_free(rig.cast());
+            assert!(gly_pose_set(pose, rig, 0, rest), "a refused free took something");
+            // Bad numbers and indices.
+            let far = GlyPlace { scale: 0.0, ..at };
+            assert!(!gly_pose_draw(pose, rig, far, out) && !gly_pose_draw(pose, rig, at, null_mut()));
+            assert!(!gly_pose_draw(pose, rig, GlyPlace { yaw: f32::NAN, ..at }, out));
+            assert!(!gly_pose_set(pose, rig, 2, rest) && !gly_pose_get(pose, rig, 0, null_mut()));
+            assert!(!gly_pose_blend(pose, pose, f32::NAN, rig, -1) && !gly_pose_blend(pose, pose, 1.0, rig, 7));
+            assert!(!gly_pose_sample(other, loaded, 99, 0.0, true));
+            assert!(!gly_pose_sample(other, loaded, 0, f32::NAN, true));
+            assert!(gly_pose_sample(other, loaded, walk as u32, 0.5, true));
+            assert!(!gly_pose_reach(other, loaded, at, foot as u32, NAN, UP));
+            assert!(!gly_pose_reach(other, loaded, at, 999, UP, UP) && !gly_pose_reach(pose, rig, at, 0, UP, UP));
+            assert!(gly_pose_reach(other, loaded, at, foot as u32, UP, NONE));
+            // A rig that grew no longer fits its old poses until they are put at rest.
+            assert_eq!(gly_rig_add_bone(rig, c"c".as_ptr(), 1, rest), 2);
+            assert!(!gly_pose_draw(pose, rig, at, out));
+            assert!(gly_pose_rest(pose, rig) && gly_pose_draw(pose, rig, at, out));
+            gly_rig_free(rig);
+            assert!(!gly_pose_draw(pose, rig, at, out) && gly_pose_new(rig).is_null());
+            gly_rig_free(rig);
+            gly_pose_free(pose);
+            gly_pose_free(pose);
+            gly_pose_free(other);
+            gly_rig_free(loaded);
+            gly_batch_free(batch);
+            gly_batch_free(out);
+        }
     }
 }

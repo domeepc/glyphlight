@@ -1,0 +1,113 @@
+---
+name: glyphlight-game
+description: >
+  Makes a game with the Glyphlight engine: opening the window with app::run, the frame loop, keyboard,
+  mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, saving frames
+  and the C interface. Start here; it says which other Glyphlight skill to load. Use for "make a game
+  with glyphlight", "move the player", "follow camera", "add sound", "call it from C or Python". Not for
+  lighting and the look (glyphlight-visuals), bodies and cloth (glyphlight-physics) or changing the
+  engine itself (glyphlight-engine).
+---
+
+# Making a game with Glyphlight
+
+Glyphlight draws an isometric world of characters. The game owns its state and gives the engine one function a
+frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bodies and cloth,
+`glyphlight-animation` for skeletons and clips, and
+`glyphlight-engine` only when the engine must change.
+
+## When to use
+
+- Starting a game, or adding input, camera, world loading, text, sound or saving.
+- Calling the engine from C, C++ or another language.
+
+**Not this skill:** light and materials, simulation, engine internals.
+
+## Workflow
+
+1. **Inspect.** Read the engine version in `Cargo.lock`, the game's frame function and `examples/demo.rs`.
+2. **Place the work.** One-time setup goes under `app.frame == 0`, saving under `app.closing`, the rest runs
+   each frame: input, simulation, fill `app.layers`, return a `Scene`.
+3. **Choose the world path.** `load_world` for a world that fits, `Renderer::add` / `remove` for one that does
+   not. Guide: "What to draw where" and "A world too large to load at once".
+4. **Check.** `cargo clippy --all-targets`, then save a frame with `app.save_frame(path)`, convert it with
+   `magick a.ppm a.png` and look, once wide and once narrow (such as 560x900). A pass shows the player, the
+   ground and the words on screen. Ask the user to play and report how input and sound feel.
+
+Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Sound".
+
+A game's own fonts go in with `text::set_font(Face::Mono, &bytes)` before `app::run` (guide: "Fonts"; C: `gly_set_font`).
+
+## Patterns
+
+### Input, a follow camera and positioned sound
+
+```rust
+use glyphlight::app::App;
+use glyphlight::camera::Camera;
+use glyphlight::gamepad::PadState;
+use glyphlight::glam::{Vec2, Vec3};
+use glyphlight::miniquad::KeyCode;
+use std::sync::Arc;
+
+/// Movement on screen (x right, y away) and whether jump went down, from either device.
+fn read(app: &App, last: &mut PadState) -> (Vec2, bool) {
+    let held = |k| app.key_down(k) as i32 as f32;
+    let keys = Vec2::new(held(KeyCode::D) - held(KeyCode::A), held(KeyCode::W) - held(KeyCode::S));
+    // The pad has held states only: keep the last one to find a press.
+    let jump = app.key_pressed(KeyCode::Space) || (app.pad.south && !last.south);
+    *last = app.pad;
+    ((keys + app.pad.stick).clamp_length_max(1.0), jump)
+}
+
+fn follow(target: &mut Vec3, player: Vec3, app: &App) -> Camera {
+    // The same speed at any frame rate.
+    *target += (player - *target) * (1.0 - (-6.0 * app.dt).exp());
+    Camera { target: *target, screen: app.screen, zoom: 1.0, turn: 0.0 }
+}
+
+fn hear(app: &App, camera: &Camera, sound: &Arc<[f32]>, at: Vec3) {
+    let Some(audio) = &app.audio else { return };
+    let off = (at - camera.target).truncate();
+    let gain = (1.0 - off.length() / 20.0).max(0.0);
+    audio.play(sound.clone(), gain, (off.dot(camera.right()) / 8.0).clamp(-1.0, 1.0));
+}
+```
+
+Walk along `camera.right()` and `camera.away()` (times the steer), so that a turned view still steers as the
+screen shows. `camera.project(point)` gives window pixels with y up, the same as `app.mouse`.
+
+### The C route
+
+`cargo build --release` makes the library; `include/glyphlight.h` is the whole interface. The frame is a
+callback that fills a `GlyScene`, starting with `gly_run`. See `docs/C_API.md`: "Build and link", "A small
+program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows more.
+
+## Gotchas
+
+- **A second `app::run` returns an error** → one window per program → make menus and levels states inside the
+  one frame function.
+- **Figures vanish after one frame** → `app.layers` are empty each frame → push everything that moves anew.
+- **Characters on the player flicker as he walks** → `Scene::player` is not his position → set it each frame.
+- **Ball or walker does nothing on the first frame** → physics queries see the last step → call `step` first
+  or accept one idle frame.
+- **A cut or teleport shows old light for a frame** → light is one frame behind → change `Scene::cut`.
+- **A static world is slow to load or takes hundreds of MB** → the great light is traced from the origin →
+  keep it near the origin, or stream it with `Renderer::add`. Static worlds lie in x and y from 0 to 1024.
+- **A `dt`-based timer runs slow after a stall** → `app.dt` is held to 0.05 s → use it for play, not for
+  wall-clock time.
+- **No sound and no error to handle** → no audio device; the engine prints a line and runs silent. One-shots
+  past 32 at once are dropped, and loops are silent until `set_loop` raises them.
+- **Progress lost on close** → nothing saved in the last call → save when `app.closing` is set.
+- **No gamepad on macOS or Windows** → pads are read on Linux only → keep a keyboard path.
+
+## Related skills
+
+- `glyphlight-visuals`, `glyphlight-physics`, `glyphlight-animation`, `glyphlight-engine`.
+- Optional, if installed: `game-loop`, `input-systems`, `camera-systems`, `audio-design`.
+
+## Version notes
+
+Last verified 2026-12-28, glyphlight 0.2.0.
+
+- The C binary interface is not promised between versions: use header and library from the same build.
