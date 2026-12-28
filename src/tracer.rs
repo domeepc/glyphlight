@@ -7,12 +7,16 @@ use super::shade::Puff;
 use super::trace::{Bvh, Light, Tri};
 use super::weather::Drops;
 use glam::{IVec2, UVec2, Vec2, Vec3};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 /// Figures further from the camera's target than this throw no moon shadows: they are off screen.
 const SHADOW_REACH: f32 = 16.0;
 /// A lantern or camera that moved further than this in a frame has jumped.
 const JUMP: f32 = 1.0;
+/// How long after a frame, in seconds, the next ones do without the light traced for it before they wait. Just under a
+/// sixtieth, so that at 60 frames a second and below each has its own, and a run of evenly timed ones comes out the same
+/// every time.
+pub const LATE: f32 = 0.016;
 
 /// What a frame's light is traced for. The shaders must be told this lamp and centre, not later ones.
 #[derive(Clone, Copy, Default)]
@@ -164,6 +168,19 @@ impl Tracer {
         self.work.get_or_insert_with(|| self.back.recv().expect("the tracing thread panicked"))
     }
 
+    /// Whether the work is here, or can be had without waiting.
+    pub fn done(&mut self) -> bool {
+        if self.work.is_none() {
+            match self.back.try_recv() {
+                Ok(work) => self.work = Some(work),
+                Err(TryRecvError::Empty) => return false,
+                // `work` panics.
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        true
+    }
+
     /// Runs the work on the thread.
     pub fn start(&mut self) {
         self.work();
@@ -219,6 +236,17 @@ mod tests {
         assert!(!old.fits(&Frame { centre: old.centre + 2.0, ..old }));
         assert!(!old.fits(&Frame { time: old.time - 0.1, ..old }));
         assert!(!old.fits(&Frame { cut: 1, ..old }));
+    }
+
+    #[test]
+    fn work_can_be_asked_for_without_waiting() {
+        let mut tracer = Tracer::new();
+        assert!(tracer.done(), "at home before it is sent");
+        tracer.start();
+        while !tracer.done() {
+            std::thread::yield_now();
+        }
+        assert!(tracer.work.is_some());
     }
 
     #[test]

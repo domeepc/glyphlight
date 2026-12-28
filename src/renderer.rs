@@ -22,7 +22,7 @@ use super::ripples::{self, Rings};
 use super::shade;
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
 use super::trace::{self, Light, Part};
-use super::tracer::{Frame, Tracer};
+use super::tracer::{Frame, LATE, Tracer};
 use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
 use miniquad::*;
 
@@ -482,6 +482,29 @@ struct Grid {
     bindings: Bindings,
 }
 
+/// What a frame needs to know of the light that is on the GPU. Shaded by the lamp and centre the maps were traced for,
+/// they always agree.
+struct Lit {
+    traced: Frame,
+    /// When it came on screen, and the next was begun.
+    since: f32,
+    /// `Light::toward`.
+    toward: Vec3,
+    /// `Lamps::uniforms` and `Ripples::uniforms`.
+    lamps: ([[f32; 4]; 2 * lamps::MOST], usize),
+    rings: ([[f32; 4]; ripples::MOST], usize),
+    /// Heights the moon's map holds.
+    span: f32,
+    haze: f32,
+    /// `Shade::floor`.
+    floor: f32,
+    /// The map's first texel, in the world and in the image.
+    first: IVec2,
+    wrap: IVec2,
+    /// Rain and snow in the air.
+    falling: Vec<Glyph>,
+}
+
 pub struct Renderer {
     pub look: Look,
     /// Lights besides the lantern. The `LAMPS` that matter most to the view are obeyed; they may change every frame,
@@ -521,6 +544,8 @@ pub struct Renderer {
     chunks: Vec<Option<Chunk>>,
     /// What the light has yet to hear of chunks added and removed: the tracer has it until the next frame.
     changes: Vec<(usize, Option<Part>)>,
+    /// The light on screen. `None` until a world has been drawn.
+    lit: Option<Lit>,
     /// The moon's map is a window round the camera, not the whole world.
     streamed: bool,
     /// The images of the maps have rows for glass, as `Light::glazed` had it.
@@ -1065,6 +1090,7 @@ impl Renderer {
             quad_indices,
             chunks: Vec::new(),
             changes: Vec::new(),
+            lit: None,
             streamed: false,
             glazed: false,
             bright,
@@ -1101,6 +1127,7 @@ impl Renderer {
             self.delete_chunk(old);
         }
         self.changes.clear();
+        self.lit = None;
         self.rings.clear();
         self.bent.forget();
         self.streamed = false;
@@ -1321,6 +1348,43 @@ impl Renderer {
         }
     }
 
+    /// Puts the light traced since the last frame on the GPU, if it still fits `now`, or traces it at once. Waits for the
+    /// tracer.
+    fn relight(&mut self, now: Frame, actors: &Batch, still: &Batch) -> Lit {
+        self.upload();
+        // The tracer is at home now.
+        for (key, part) in self.changes.drain(..) {
+            self.tracer.work().light.put(key, part);
+        }
+        // The first glass in a streamed world. What figures shade lies only in the patches, so they go up again.
+        if self.tracer.work().light.glazed != self.glazed {
+            self.rebind_moon();
+            self.upload();
+        }
+        if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
+            self.aim(now, actors, still);
+            self.tracer.work().forget();
+            self.tracer.work().run();
+            self.upload();
+        }
+        let work = self.tracer.work();
+        let (traced, light) = (work.frame.unwrap_or(now), &work.light);
+        Lit {
+            toward: light.toward,
+            lamps: light.lamps.uniforms(),
+            rings: self.rings.uniforms(now.time, |p| light.damp(p) > 0.98),
+            span: if light.span > 0.0 { light.span } else { trace::MOON_SPAN },
+            // Indoors the far haze has no night sky to take its colour from.
+            haze: if traced.sun.is_some() { light.deep.open_over(traced.centre) } else { 1.0 },
+            floor: light.shade.floor(),
+            first: light.first,
+            wrap: light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE)),
+            falling: std::mem::take(&mut work.drops.glyphs),
+            traced,
+            since: now.time,
+        }
+    }
+
     /// Hands a frame and the figures in it to the tracer, with `Look::shadows` what lies still and the smoke too.
     fn aim(&mut self, frame: Frame, actors: &Batch, still: &Batch) {
         let count = |b: &Batch| (b.indices.len() - b.shadowless.iter().map(|r| r.len()).sum::<usize>()) / 3;
@@ -1411,38 +1475,32 @@ impl Renderer {
             // What `lit()` gives for what comes straight from it.
             sun: look.deep.then(|| Vec3::new(0.30, 0.42, 0.72) * scene.moonlight * 0.6 * sky.direct * look.sky_tint),
         };
-        self.upload();
-        // The tracer is at home now.
-        for (key, part) in self.changes.drain(..) {
-            self.tracer.work().light.put(key, part);
-        }
-        // The first glass in a streamed world. What figures shade lies only in the patches, so they go up again.
-        if self.tracer.work().light.glazed != self.glazed {
-            self.rebind_moon();
-            self.upload();
-        }
-        if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
-            self.aim(now, actors, still);
-            self.tracer.work().forget();
-            self.tracer.work().run();
-            self.upload();
-        }
-        // Shade by the lamp and centre the maps were traced for, so that they always agree.
-        let traced = self.tracer.work().frame.unwrap_or(now);
+        // Between two traces, while the light is fresh, frames do not wait: they show the last one again.
+        let still_good = |lit: &Lit| {
+            let soon = now.time - lit.since < LATE && lit.traced.shadows == now.shadows;
+            soon && lit.traced.fits(&now) && self.changes.is_empty() && !self.tracer.done()
+        };
+        let held = self.lit.take().filter(still_good);
+        let kept = held.is_some();
+        let lit = held.unwrap_or_else(|| self.relight(now, actors, still));
+        let Lit {
+            traced,
+            toward,
+            lamps: (lamps, lamps_used),
+            rings: (rings, ringing),
+            span,
+            haze,
+            floor,
+            first,
+            wrap,
+            falling,
+            ..
+        } = &lit;
         let (lantern, radius) = traced.lamp;
-        let toward = self.tracer.work().light.toward;
-        let light = &self.tracer.work().light;
-        let (lamps, lamps_used) = light.lamps.uniforms();
-        let (rings, ringing) = self.rings.uniforms(scene.time, |p| light.damp(p) > 0.98);
-        let span = if light.span > 0.0 { light.span } else { trace::MOON_SPAN };
         // A world taller than the usual map holds is also deeper than the usual depth range.
-        let stretch = if span > trace::MOON_SPAN { 3.0 } else { 1.0 };
-        // Indoors the far haze has no night sky to take its colour from.
-        let haze = if traced.sun.is_some() { light.deep.open_over(traced.centre) } else { 1.0 };
+        let stretch = if *span > trace::MOON_SPAN { 3.0 } else { 1.0 };
         let open = look.open.held();
-        let (first, wrap) = (light.first, light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE)));
-        let shade = [traced.shadows as u8 as f32, light.shade.floor(), 0.0, 0.0];
-        let falling = std::mem::take(&mut self.tracer.work().drops.glyphs);
+        let shade = [traced.shadows as u8 as f32, *floor, 0.0, 0.0];
 
         // Scaled after snapping, so that characters keep their place whether anti-aliased or not.
         let origin = scene.camera.origin() * scale;
@@ -1466,13 +1524,13 @@ impl Renderer {
             direct: sky.direct.extend(sky.face).to_array(),
             open: sky.open.extend(weather.wet).to_array(),
             wind: [weather.wind.x, weather.wind.y, self.drift.0.x, self.drift.0.y],
-            snow: [weather.white, figures.shade, self.glazed as u8 as f32, ringing as f32],
+            snow: [weather.white, figures.shade, self.glazed as u8 as f32, *ringing as f32],
             window: first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
-            tall: [span, stretch, 1.0 / stretch, traced.sun.is_some() as u8 as f32],
+            tall: [*span, stretch, 1.0 / stretch, traced.sun.is_some() as u8 as f32],
             hole: [open.at.x, open.at.y, open.radius, open.height],
-            air: [open.amount, held_amount(look.shafts, 4.0, 0.0), lamps_used as f32, haze],
-            lamps,
-            rings,
+            air: [open.amount, held_amount(look.shafts, 4.0, 0.0), *lamps_used as f32, *haze],
+            lamps: *lamps,
+            rings: *rings,
             plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
             treads,
             shade,
@@ -1488,7 +1546,7 @@ impl Renderer {
         let over = if framed { foreground(&camera, scene.time) } else { Vec::new() };
         let over_glyphs = self.bind_glyphs(&over, BufferUsage::Stream);
         let ui_glyphs = self.bind_glyphs(&ui.glyphs, BufferUsage::Stream);
-        let rain_glyphs = self.bind_glyphs(&falling, BufferUsage::Stream);
+        let rain_glyphs = self.bind_glyphs(falling, BufferUsage::Stream);
         let splash_glyphs = self.bind_glyphs(&splashes, BufferUsage::Stream);
         // Farthest first, and what shines over all that is lit.
         let (into, soft) = (scene.camera.away(), actors.soft.iter().chain(&still.soft));
@@ -1694,9 +1752,12 @@ impl Renderer {
         ] {
             ctx.delete_buffer(buffer);
         }
-        // Traced while this frame waits for the screen, and used in the next.
-        self.aim(now, actors, still);
-        self.tracer.start();
+        self.lit = Some(lit);
+        // Traced while this frame waits for the screen, and used in the next, or the first after that to find it done.
+        if !kept {
+            self.aim(now, actors, still);
+            self.tracer.start();
+        }
     }
 
     /// Reads back the frame just drawn as top-down RGB rows.

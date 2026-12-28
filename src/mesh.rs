@@ -3,6 +3,7 @@ use super::rand::noise;
 use glam::{Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// Height of all open water.
 pub const WATER_LEVEL: f32 = -0.2;
@@ -107,6 +108,11 @@ impl Glyph {
     }
 }
 
+/// The sine and cosine of each corner of a round of `sides`, first and last the same place.
+fn round<const N: usize>(sides: usize) -> [(f32, f32); N] {
+    std::array::from_fn(|s| (s as f32 / sides as f32 * TAU).sin_cos())
+}
+
 impl Batch {
     pub fn clear(&mut self) {
         self.vertices.clear();
@@ -187,6 +193,8 @@ impl Batch {
     /// A closed tube through `path` points of (centre, radius): trunks, limbs, coats, posts.
     pub fn tube(&mut self, path: &[(Vec3, f32)], color: Vec3, material: Material) {
         const SIDES: usize = 9;
+        static ROUND: LazyLock<[(f32, f32); SIDES + 1]> = LazyLock::new(|| round(SIDES));
+        let turns = &*ROUND;
         let base = self.vertices.len();
         let last = path.len() - 1;
         let first_dir = (path[1].0 - path[0].0).normalize();
@@ -195,8 +203,7 @@ impl Batch {
             // A path may bend to lie along `u`, which then has to be picked afresh.
             u = (u - dir * u.dot(dir)).try_normalize().unwrap_or_else(|| dir.any_orthonormal_vector());
             let v = dir.cross(u);
-            for s in 0..=SIDES {
-                let (sin, cos) = (s as f32 / SIDES as f32 * TAU).sin_cos();
+            for (sin, cos) in turns {
                 let out = u * cos + v * sin;
                 self.vertex(centre + out * radius, cap.unwrap_or(out), color, material);
             }
@@ -215,13 +222,20 @@ impl Batch {
     pub fn blob(&mut self, centre: Vec3, radii: Vec3, rough: f32, color: Vec3, material: Material) {
         const RINGS: usize = 9;
         const SIDES: usize = 14;
+        static ROUND: LazyLock<[(f32, f32); SIDES + 1]> = LazyLock::new(|| round(SIDES));
+        let turns = &*ROUND;
         let base = self.vertices.len();
         for r in 0..=RINGS {
             let (ring, z) = (r as f32 / RINGS as f32 * PI).sin_cos();
             for s in 0..=SIDES {
-                let (sin, cos) = ((s % SIDES) as f32 / SIDES as f32 * TAU).sin_cos();
+                let (sin, cos) = turns[s % SIDES];
                 let dir = vec3(ring * cos, ring * sin, z);
-                let bump = noise(vec2(dir.x + centre.x, dir.y + centre.y) * 1.7 + dir.z * 1.3) - 0.5;
+                // Most are smooth, and noise is what costs.
+                let bump = if rough == 0.0 {
+                    0.0
+                } else {
+                    noise(vec2(dir.x + centre.x, dir.y + centre.y) * 1.7 + dir.z * 1.3) - 0.5
+                };
                 let pos = centre + dir * radii * (1.0 + bump * rough);
                 self.vertex(pos, (dir / radii + dir * bump * rough).normalize(), color, material);
             }
