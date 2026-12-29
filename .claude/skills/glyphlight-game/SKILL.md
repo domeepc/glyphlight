@@ -101,6 +101,8 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
 - **A cut or teleport shows old light for a frame** → light is one frame behind → change `Scene::cut`.
 - **A static world is slow to load or takes hundreds of MB** → the great light is traced from the origin →
   keep it near the origin, or stream it with `Renderer::add`. Static worlds lie in x and y from 0 to 1024.
+- **Hills, valleys or towers** → set `look.heights` to the map's lowest and highest point before loading; without it the
+  ground is the plane at height 0 and nothing may stand above 61.
 - **A `dt`-based timer runs slow after a stall** → `app.dt` is held to 0.05 s → use it for play, not for
   wall-clock time.
 - **No sound and no error to handle** → no audio device; the engine prints a line and runs silent. One-shots
