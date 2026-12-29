@@ -37,6 +37,7 @@ every other language. It came out of The Counting Wood and must serve any game: 
   `tracer.rs`: the thread that traces each frame's light; the next frame uploads it, so light is one frame behind.
   Faster than 60 frames a second, frames do not wait for it (`tracer::LATE`): they keep the light on screen
   (`renderer::Lit`) until the next is done.
+- `film.rs`: `Flight`, the camera's way through a cutscene, and the editor the engine lays over the game to make one.
 - `rig.rs`: skeletons, clips, poses, two bone IK and CPU skinning into a `Batch`. `glb.rs`: the JSON reader and loader
   behind `Rig::load`, which trust nothing in a file. `tools/figure.py` makes `tests/figure.glb` with Blender.
 - `particles.rs`: `Emitter`, stepped and drawn by the game as `Physics` and `Hair` are, so it needs no window.
