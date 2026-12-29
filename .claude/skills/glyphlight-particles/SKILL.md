@@ -104,7 +104,7 @@ makes is spread along the way it has moved since the last step, as a trail.
 - **Smoke throws no shadow** → `look.shadows` is off, `thick` is 0, or it `glows`.
 - **Dust is not seen** → it is lit, and hangs in the dark → that is right; move the light, or raise `rate` and `size`.
 - **Sparks fall through a crate** → `Renderer::meets` knows only the static world → pass a ray of your physics.
-- **Leaves lie in the air over low ground** → the ground is taken at height 0 → the same.
+- **Leaves lie in the air over low ground** → the ground is taken at height 0 → set `look.heights`, or the same.
 - **A slow frame** → `Renderer::meets` waits for the tracer → step emitters last in the frame, or `|_, _| None`.
 - **It hides the player** → fewer, thinner, or beside him; lower `opacity` before `rate`.
 - **It is too much** → offer fewer flashes: lower the `light` and the bursts, and keep a sound or a pose as the cue.
