@@ -179,8 +179,8 @@ The lantern is `Scene::lantern`: a place and how far it reaches; 0 is out. Rays 
 one frame later. When the whole picture changes, as in a cut between scenes, change `Scene::cut`, and the light is
 traced at once.
 
-The graphics card traces the lantern's and the lamps' shadows, the mist and the bounced light; the rest is traced on the
-processor. On macOS, on software OpenGL, and where the card cannot, the processor traces all of it, saying why on
+The graphics card traces the shadows of the lantern, the lamps, the great light and the figures, the mist and the bounced
+light; the rest is traced on the processor. On macOS, on software OpenGL, and where the card cannot, the processor traces all of it, saying why on
 stderr in the last case. The environment variable `GLYPHLIGHT_TRACE` set to `cpu` or `gpu` overrides the choice. Both
 give the same picture but for a letter here and there; only `cpu` gives the same bytes on every machine.
 
