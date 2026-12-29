@@ -524,6 +524,38 @@ mod tests {
     }
 
     #[test]
+    fn a_coat_follows_the_limb_it_grows_on_as_that_bends() {
+        use crate::hair::{Coat, Kind};
+        let mut rig = leg();
+        let mut limb = Batch::default();
+        limb.block(vec3(0.0, 0.0, -0.5), vec3(0.1, 0.2, 0.3), 0.0, Vec3::ONE, Material::Cloth);
+        let shin = rig.bone("shin").unwrap();
+        rig.add_part(shin, &limb);
+        let posed = |pose: &Pose| {
+            let mut b = Batch::default();
+            rig.draw(pose, &Place::default(), &mut b);
+            b
+        };
+        let straight = posed(&rig.rest());
+        let mut coat = Coat::new(&straight, 0, Default::default(), Kind::Hair);
+        // The roots of its strands, three threads of four points each.
+        let mut roots = |mut b: Batch| {
+            let bare = b.vertices.len();
+            assert!(coat.grow(&mut b, 0, 0.0, Vec3::ZERO));
+            b.vertices[bare..].chunks(12).map(|v| (v[0].pos + v[1].pos + v[2].pos) / 3.0).collect::<Vec<_>>()
+        };
+        let before = roots(straight);
+        let mut pose = rig.rest();
+        let turn = Quat::from_rotation_x(1.2);
+        pose.bones[shin].turn = turn;
+        let after = roots(posed(&pose));
+        // The knee, a unit under the hip.
+        let knee = vec3(0.0, 0.0, 1.0);
+        assert!(before.len() > 100 && before.len() == after.len());
+        assert!(before.iter().zip(&after).all(|(&a, &b)| (turn * (a - knee) + knee).distance(b) < 1e-4));
+    }
+
+    #[test]
     fn parts_follow_their_bones_and_mirroring_keeps_them_right_side_out() {
         let mut rig = leg();
         let mut batch = Batch::default();
