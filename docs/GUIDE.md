@@ -282,6 +282,19 @@ seconds; from a strength of 0.3 drops jump up. Call it for every footfall: on dr
 leaves a wake if it is called weakly, about 0.25, every fifth of a unit he moves. `at` is the foot, in a pond the point
 on its bed. The newest 32 rings are kept. They go by `Scene::time`, so they stop when it does.
 
+## What a frame costs
+
+`app.renderer.profile.on = true` (`gly_set_profile`) writes over the picture where each frame's time goes, in smoothed
+milliseconds: the main thread's work a frame, the tracing thread's a trace (above 60 frames a second not every frame has
+one) and the graphics card's a frame, which is measured only while `on` and never on macOS. `profile.get(Stage::Draw)`
+gives one of them; `game` is your own function.
+
+`profile.compare()` (`gly_compare`) finds what each switch of `look` now on costs, by switching it off and on again, 90
+frames at a time: with four on, about 800 frames. `profile.costs()` (`gly_costs`), also in the table, then has for each
+the main thread's work, the tracing and the graphics card's time. Your `look` is not touched. Keep the scene steady
+meanwhile: what you change in it counts against whichever switch is off. A few hundredths of a millisecond, either
+sign, is noise. Passes run also at strength 0, so `bloom` and `fog` honestly show about nothing.
+
 ## Halls and caves
 
 Things may stand up to 61 units high. Above 14 the heights of the great light's map are kept a fourth as finely, and the
