@@ -230,6 +230,12 @@ ids are 64 bits wide.
 | | `gly_character_move` | Walks a kinematic body, sliding along walls |
 | | `gly_ray_cast` | First body along a ray |
 | | `gly_next_contact` | Bodies that began or stopped touching |
+| Joints | `gly_joint_default` | A joint to start from |
+| | `gly_joint_add` | Joins two bodies, or one to the world |
+| | `gly_joint_motor_speed` | Drives a hinge or slider at a speed |
+| | `gly_joint_motor_position` | Drives it to an angle or distance, and holds it |
+| | `gly_joint_motor_off` | Lets it swing free |
+| | `gly_joint_remove` | Takes a joint out |
 | Cloth | `gly_cloth_def_default` | A cloth to start from |
 | | `gly_cloth_add` | Adds a sheet of cloth |
 | | `gly_cloth_hold` | Holds a point to a body, or in the air (`GLY_NO_BODY`) |
@@ -247,8 +253,8 @@ there is no call to make clips. Hair from `gly_hair_new` and an emitter from
 
 ## Failure
 
-Bad input never crashes. The call does nothing, writes one line to stderr and returns `false`, `NULL`, 0 or
-`GLY_NO_BODY`. `gly_ray_cast` and `gly_next_contact` also return `false`, silently, when there is nothing to report.
+Bad input never crashes. The call does nothing, writes one line to stderr and returns `false`, `NULL`, 0,
+`GLY_NO_BODY` or `GLY_NO_JOINT`. `gly_ray_cast` and `gly_next_contact` also return `false`, silently, when there is nothing to report.
 
 Refused input includes:
 
@@ -260,6 +266,8 @@ Refused input includes:
 - body sizes outside 0.001 to 10000
 - `gly_body_move` and `gly_character_move` on a body that is not kinematic
 - `gly_body_set_transform`, `gly_body_set_velocity` and `gly_body_impulse` on a cloth
+- a joint of an unknown body or a cloth, of a body to itself, with an axis of no length, limits out of order, outside
+  -pi to pi on a hinge or on a fixed or ball joint; a motor on those two, or with a force below 0
 - cloth of fewer than 2 or more than 32 points a way, points closer than 0.02, edges longer than 100 or parallel,
   a weight outside 0.01 to 1000, a stiffness outside 0 to 60
 - a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
@@ -275,6 +283,21 @@ Refused input includes:
 A scene with bad numbers is replaced by a plain view of the origin.
 
 A bad pointer that is not null cannot be detected. Neither can a `bool` that is not 0 or 1.
+
+## Joints
+
+A joint is made between bodies as they stand: `at` and `axis` are in the world, and the pose they are in is where
+angles and distances count from, as seen from `to`. `GLY_NO_BODY` in `to` hangs `body` on the fixed world. Joined
+bodies do not collide with each other, and removing one removes its joints. A motor's `force` is the most it may use, a
+torque for a hinge.
+
+```c
+GlyJoint hinge = gly_joint_default();           /* about z */
+hinge.body = door;
+hinge.at = (GlyVec3){8.0f, 8.0f, 1.0f};         /* the edge it turns about */
+uint64_t id = gly_joint_add(physics, &hinge);
+gly_joint_motor_position(physics, id, 1.5f, 100.0f); /* swing open */
+```
 
 ## Cloth
 

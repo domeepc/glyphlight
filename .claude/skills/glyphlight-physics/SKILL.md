@@ -1,7 +1,7 @@
 ---
 name: glyphlight-physics
 description: >
-  Physics in a Glyphlight game: Physics bodies, move_character, ray casts, contacts, cloth for capes and
+  Physics in a Glyphlight game: Physics bodies, joints and motors, move_character, ray casts, contacts, cloth for capes and
   banners, wind, the fixed step, and making movement and hits feel good. Use for "walls I can walk
   through", "character does not fall", "ray hits myself", "cape tangles", "cloth stretches", "motion
   judders", jumping, knockback or screen shake. Not for input, camera or sound setup (glyphlight-game),
@@ -15,7 +15,7 @@ steps of 1/60 s.
 
 ## When to use
 
-- Bodies, a walking character, picking with rays, triggers from contacts, cloth.
+- Bodies, doors and lifts on joints, a walking character, picking with rays, triggers from contacts, cloth.
 - Movement or hits that feel floaty, sticky or weak.
 
 **Not this skill:** reading the devices (`glyphlight-game`).
@@ -65,6 +65,27 @@ impl Walker {
 }
 ```
 
+### A door
+
+```rust
+use glyphlight::glam::{Vec3, vec3};
+use glyphlight::physics::{Body, Goal, Joint, JointId, JointKind, Motor, Physics, Shape};
+
+fn door(physics: &mut Physics, edge: Vec3) -> Option<JointId> {
+    let shape = Shape::Block(vec3(0.5, 0.05, 1.0));
+    let body = physics.add(&Body { shape, position: edge + Vec3::X * 0.5, ..Default::default() });
+    // Hung on the fixed world. Limits are radians from where it stands now.
+    let kind = JointKind::Hinge(Vec3::Z);
+    physics.join(&Joint { body, to: None, kind, at: edge, limits: Some([0.0, 1.6]) })
+}
+
+fn open(physics: &mut Physics, hinge: JointId) {
+    physics.set_motor(hinge, Some(Motor { goal: Goal::Position(1.5), force: 100.0 }));
+}
+```
+
+`Slider(axis)` makes lifts and drawers, `Ball` chains, `Fixed` glues. Joined bodies do not collide.
+
 ### A cape
 
 ```rust
@@ -101,6 +122,7 @@ few frames. Add one, look, then the next.
 ## Gotchas
 
 - **Rays and moves find nothing at the start** → queries see the last `step` → step once first.
+- **Motor does nothing** → `force` too small for the weight, or a fixed or ball joint (`set_motor` says false).
 - **Walker hangs in the air** → no downward part in `by` → add the fall, as above.
 - **Stuck on a low step** → it climbs none → make ramps.
 - **Walls you walk through** → water and pure black are left out of `add_mesh`, or the move was a
@@ -117,7 +139,7 @@ few frames. Add one, look, then the next.
 - **A cape does not turn with the figure** → a capsule has no facing → hold in the air and `move_hold` each
   frame.
 
-For joints and sensors use `Physics::world`, Rapier's own; vectors cross its older glam as arrays.
+For sensors and other joints (ropes, springs) use `Physics::world`, Rapier's own; vectors cross its older glam as arrays.
 
 ## Related skills
 
@@ -126,4 +148,4 @@ For joints and sensors use `Physics::world`, Rapier's own; vectors cross its old
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.3.0 (rapier3d 0.36).
+Last verified 2026-12-29, glyphlight 0.4.0 (rapier3d 0.36).

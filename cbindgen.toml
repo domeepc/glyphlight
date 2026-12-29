@@ -11,12 +11,13 @@ sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
 after_includes = """
 
 #define GLY_NO_BODY UINT64_MAX
+#define GLY_NO_JOINT UINT64_MAX
 #define GLY_SAMPLE_RATE 44100"""
 header = "/* The C interface of glyphlight. Generated from src/ffi.rs: do not edit. See docs/C_API.md. */"
 
 [export]
 include = [
-    "Material", "Plant", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape", "GlyEmitterKind",
+    "Material", "Plant", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape", "GlyJointKind", "GlyEmitterKind",
     "GlyEmitterShape", "GlyMeets",
 ]
 # No constants: the Rust crate's own, and miniquad's, are no part of this.

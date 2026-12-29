@@ -88,6 +88,74 @@ pub struct Hit {
     pub normal: Vec3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JointId(pub u64);
+
+impl JointId {
+    fn of(handle: ImpulseJointHandle) -> Self {
+        let (index, generation) = handle.into_raw_parts();
+        Self((generation as u64) << 32 | index as u64)
+    }
+
+    fn handle(self) -> ImpulseJointHandle {
+        ImpulseJointHandle::from_raw_parts(self.0 as u32, (self.0 >> 32) as u32)
+    }
+}
+
+/// How a joint lets its bodies move about one another. An axis is a direction in the world, of any length but 0.
+#[derive(Clone, Copy, Debug)]
+pub enum JointKind {
+    /// Not at all.
+    Fixed,
+    /// Turn any way about the point.
+    Ball,
+    /// Turn about the axis through the point: doors, wheels.
+    Hinge(Vec3),
+    /// Slide along the axis without turning: lifts, drawers.
+    Slider(Vec3),
+}
+
+/// Two bodies to be joined as they now stand, or one to the world. They no longer collide with each other.
+#[derive(Clone, Copy, Debug)]
+pub struct Joint {
+    pub body: BodyId,
+    /// `None` is the fixed world.
+    pub to: Option<BodyId>,
+    pub kind: JointKind,
+    /// Where they are joined, in the world.
+    pub at: Vec3,
+    /// How far a hinge (radians, within -PI to PI) or a slider (units) may go from where it is now; `None` is any
+    /// way, and the only choice for the others. Positive is `body` going along the axis, or turning right-handed
+    /// about it, as seen from `to`.
+    pub limits: Option<[f32; 2]>,
+}
+
+/// What a motor is after, counted as `Joint::limits` are.
+#[derive(Clone, Copy, Debug)]
+pub enum Goal {
+    /// Radians or units a second.
+    Speed(f32),
+    /// A hinge goes to an angle the short way round, whatever its limits bar.
+    Position(f32),
+}
+
+/// What drives a hinge or a slider.
+#[derive(Clone, Copy, Debug)]
+pub struct Motor {
+    pub goal: Goal,
+    /// The most it may use, 0 or more: a force for a slider, a torque for a hinge.
+    pub force: f32,
+}
+
+/// The one way a hinge or a slider goes.
+fn free_axis(joint: &GenericJoint) -> Option<JointAxis> {
+    match joint.locked_axes {
+        JointAxesMask::LOCKED_REVOLUTE_AXES => Some(JointAxis::AngX),
+        JointAxesMask::LOCKED_PRISMATIC_AXES => Some(JointAxis::LinX),
+        _ => None,
+    }
+}
+
 /// Two bodies began or stopped touching.
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
@@ -178,6 +246,8 @@ pub struct Physics {
     /// vary it for that.
     pub wind: Vec3,
     backlog: f32,
+    /// The body, of no shape, that joints to the world hang on; made when first wanted.
+    anchor: Option<RigidBodyHandle>,
     contacts: VecDeque<Contact>,
 }
 
@@ -188,7 +258,7 @@ impl Physics {
         world.integration_parameters.dt = STEP;
         // Or two cloths that were once pulled into one another stay so: rapier only lets go of them there.
         world.integration_parameters.soft_bodies.recovery.crossing_repulsion = true;
-        Self { world, wind: Vec3::ZERO, backlog: 0.0, contacts: VecDeque::new() }
+        Self { world, wind: Vec3::ZERO, backlog: 0.0, anchor: None, contacts: VecDeque::new() }
     }
 
     /// Lets `dt` seconds pass, in whole steps of `STEP`; what is left over is kept for next time.
@@ -223,8 +293,20 @@ impl Physics {
         }
     }
 
+    /// Rapier lets a slow body sleep, motor or no motor, where it would stop for good.
+    fn drive(&mut self) {
+        let PhysicsWorld { impulse_joints, islands, bodies, .. } = &mut self.world;
+        for (_, joint) in impulse_joints.iter() {
+            if !joint.data.motor_axes.is_empty() {
+                islands.wake_up(bodies, joint.body1(), true);
+                islands.wake_up(bodies, joint.body2(), true);
+            }
+        }
+    }
+
     fn advance(&mut self) {
         self.blow();
+        self.drive();
         let (collisions, inbox): (_, Receiver<CollisionEvent>) = channel();
         let events = ChannelEventCollector::new(collisions, channel().0, channel().0);
         self.world.step_with_events(&(), &events);
@@ -366,6 +448,88 @@ impl Physics {
             out.stitch(base, normals.len() / cols, cols);
         }
         true
+    }
+
+    /// Joins two bodies, or one to the world. `None` for an unknown body or a cloth, a body joined to itself, an
+    /// axis of no length, numbers that are not finite, or limits out of order, out of range or for a joint that
+    /// takes none. Removing a body removes its joints.
+    pub fn join(&mut self, joint: &Joint) -> Option<JointId> {
+        let Joint { body, to, kind, at, limits } = *joint;
+        let (locked, axis) = match kind {
+            JointKind::Fixed => (JointAxesMask::LOCKED_FIXED_AXES, Vec3::X),
+            JointKind::Ball => (JointAxesMask::LOCKED_SPHERICAL_AXES, Vec3::X),
+            JointKind::Hinge(axis) => (JointAxesMask::LOCKED_REVOLUTE_AXES, axis),
+            JointKind::Slider(axis) => (JointAxesMask::LOCKED_PRISMATIC_AXES, axis),
+        };
+        let axis = axis.try_normalize()?;
+        let frame = pose(at, Quat::from_rotation_arc(Vec3::X, axis));
+        let local = |id: BodyId| {
+            let found = self.world.bodies.get(id.handle()).filter(|b| !b.is_soft_frame())?;
+            Some(found.position().inverse() * frame)
+        };
+        let own = local(body)?;
+        let other = match to {
+            Some(to) => local(to)?,
+            None => frame,
+        };
+        if to == Some(body) || !at.is_finite() {
+            return None;
+        }
+        let mut data = GenericJoint::new(locked);
+        data.set_local_frame1(other).set_local_frame2(own).set_contacts_enabled(false);
+        if let Some([low, high]) = limits {
+            let free = free_axis(&data)?;
+            let most = if free == JointAxis::AngX { std::f32::consts::PI } else { f32::MAX };
+            if !(-most <= low && low <= high && high <= most) {
+                return None;
+            }
+            data.set_limits(free, [low, high]);
+        }
+        let other = match to {
+            Some(to) => to.handle(),
+            None => match self.anchor.filter(|&a| self.world.bodies.contains(a)) {
+                Some(anchor) => anchor,
+                None => *self.anchor.insert(self.world.bodies.insert(RigidBodyBuilder::fixed())),
+            },
+        };
+        Some(JointId::of(self.world.insert_impulse_joint(other, body.handle(), data)))
+    }
+
+    /// Drives a hinge or a slider, or with `None` lets it swing free. False for any other joint, one that is gone,
+    /// or a motor of numbers that are not finite or a force below 0.
+    pub fn set_motor(&mut self, joint: JointId, motor: Option<Motor>) -> bool {
+        let handle = joint.handle();
+        let Some(axis) = self.world.impulse_joints.get(handle).and_then(|j| free_axis(&j.data)) else {
+            return false;
+        };
+        // Position, speed, stiffness, damping and force. The model scales by mass, so these suit any body: speed
+        // is held tightly, and a position is reached with more damping than would ring.
+        let set = match motor {
+            None => None,
+            Some(Motor { goal, force }) => {
+                let (position, speed, stiffness, damping) = match goal {
+                    Goal::Speed(speed) => (0.0, speed, 0.0, 1e5),
+                    Goal::Position(position) => (position, 0.0, 1e4, 2000.0),
+                };
+                if !(position.is_finite() && speed.is_finite() && force.is_finite() && force >= 0.0) {
+                    return false;
+                }
+                Some((position, speed, stiffness, damping, force))
+            }
+        };
+        let Some(found) = self.world.impulse_joints.get_mut(handle, true) else { return false };
+        match set {
+            None => found.data.motor_axes = JointAxesMask::empty(),
+            Some((position, speed, stiffness, damping, force)) => {
+                found.data.set_motor(axis, position, speed, stiffness, damping).set_motor_max_force(axis, force);
+            }
+        }
+        true
+    }
+
+    /// Takes a joint out. False if there is none.
+    pub fn unjoin(&mut self, joint: JointId) -> bool {
+        self.world.remove_impulse_joint(joint.handle()).is_some()
     }
 
     /// False if there is no such body, as with all that follows.
@@ -755,6 +919,137 @@ mod tests {
         physics.move_character(him, Vec3::Y * 4.0, STEP);
         physics.step(STEP);
         assert!((physics.transform(him).unwrap().0.y - 7.0).abs() < 1e-3);
+    }
+
+    const DOWN: Vec3 = vec3(0.0, 0.0, -9.81);
+
+    fn block(physics: &mut Physics, kind: BodyKind, position: Vec3, half: Vec3) -> BodyId {
+        physics.add(&Body { kind, position, shape: Shape::Block(half), ..Default::default() })
+    }
+
+    /// A bar from x = 0 to 2, hung on the world at its near end.
+    fn arm(physics: &mut Physics, axis: Vec3, limits: Option<[f32; 2]>) -> (BodyId, JointId) {
+        let arm = block(physics, BodyKind::Dynamic, vec3(1.0, 0.0, 0.0), vec3(1.0, 0.1, 0.1));
+        let joint = Joint { body: arm, to: None, kind: JointKind::Hinge(axis), at: Vec3::ZERO, limits };
+        (arm, physics.join(&joint).unwrap())
+    }
+
+    #[test]
+    fn a_hinge_turns_about_its_point_the_right_way_and_within_limits() {
+        let mut physics = Physics::new(DOWN);
+        // About +y, right-handed, +x goes down: gravity turns it the positive way.
+        let (arm, _) = arm(&mut physics, Vec3::Y, Some([-0.2, 0.5]));
+        run(&mut physics, 4.0);
+        let (at, turned) = physics.transform(arm).unwrap();
+        let angle = turned.to_scaled_axis().y;
+        assert!((angle - 0.5).abs() < 0.03, "{angle}");
+        assert!((at.length() - 1.0).abs() < 0.02 && at.z < -0.4, "{at}");
+    }
+
+    #[test]
+    fn a_motor_reaches_a_speed_and_a_position_under_load_and_no_further_than_its_force() {
+        let mut physics = Physics::new(DOWN);
+        let (arm, joint) = arm(&mut physics, Vec3::Y, None);
+        let angle = |physics: &Physics| physics.transform(arm).unwrap().1.to_scaled_axis().y;
+        let motor = |goal, force| Some(Motor { goal, force });
+        assert!(physics.set_motor(joint, motor(Goal::Position(-1.0), 100.0)));
+        run(&mut physics, 3.0);
+        assert!((angle(&physics) + 1.0).abs() < 0.05, "{}", angle(&physics));
+        // Asleep by now, and woken.
+        assert!(physics.set_motor(joint, motor(Goal::Speed(1.0), 100.0)));
+        run(&mut physics, 0.5);
+        assert!((angle(&physics) + 0.5).abs() < 0.05, "{}", angle(&physics));
+        // Too weak to hold it up, and then none at all.
+        for weak in [motor(Goal::Position(-1.0), 0.01), None] {
+            assert!(physics.set_motor(joint, weak));
+            run(&mut physics, 0.5);
+            assert!(angle(&physics) > 0.0, "{}", angle(&physics));
+        }
+    }
+
+    #[test]
+    fn a_slow_motor_does_not_fall_asleep() {
+        let mut physics = Physics::new(DOWN);
+        let lift = block(&mut physics, BodyKind::Dynamic, Vec3::ZERO, Vec3::splat(0.5));
+        let joint = Joint { body: lift, to: None, kind: JointKind::Slider(Vec3::Z), at: Vec3::ZERO, limits: None };
+        let joint = physics.join(&joint).unwrap();
+        assert!(physics.set_motor(joint, Some(Motor { goal: Goal::Speed(0.05), force: 100.0 })));
+        run(&mut physics, 10.0);
+        let (at, turned) = physics.transform(lift).unwrap();
+        assert!((at - vec3(0.0, 0.0, 0.5)).length() < 0.05 && turned.angle_between(Quat::IDENTITY) < 0.01, "{at}");
+    }
+
+    #[test]
+    fn a_ball_joint_holds_its_point_between_two_bodies() {
+        let mut physics = Physics::new(DOWN);
+        let post = block(&mut physics, BodyKind::Fixed, Vec3::ZERO, Vec3::splat(0.5));
+        // Overlapping the post, which it does not collide with.
+        let weight = physics.add(&Body { position: vec3(0.8, 0.0, 0.0), ..Default::default() });
+        let joint = Joint { body: weight, to: Some(post), kind: JointKind::Ball, at: Vec3::ZERO, limits: None };
+        physics.join(&joint).unwrap();
+        run(&mut physics, 0.4);
+        let (at, _) = physics.transform(weight).unwrap();
+        assert!((at.length() - 0.8).abs() < 0.02 && at.z < -0.3, "{at}");
+        assert!(physics.next_contact().is_none());
+    }
+
+    #[test]
+    fn joining_keeps_bodies_turned_differently_as_they_are() {
+        for kind in [JointKind::Fixed, JointKind::Hinge(vec3(1.0, 2.0, 3.0)), JointKind::Slider(Vec3::NEG_X)] {
+            let mut physics = Physics::new(Vec3::ZERO);
+            let poses = [(Vec3::ZERO, vec3(0.3, -1.2, 0.5)), (vec3(2.0, 1.0, 0.0), vec3(2.0, 0.4, -0.7))];
+            let ids = poses.map(|(position, turn)| {
+                physics.add(&Body { position, rotation: Quat::from_scaled_axis(turn), ..Default::default() })
+            });
+            let at = vec3(1.0, 0.0, 1.0);
+            let limits = matches!(kind, JointKind::Hinge(_) | JointKind::Slider(_)).then_some([0.0, 0.0]);
+            physics.join(&Joint { body: ids[0], to: Some(ids[1]), kind, at, limits }).unwrap();
+            run(&mut physics, 1.0);
+            for (id, (position, turn)) in ids.into_iter().zip(poses) {
+                let (now, turned) = physics.transform(id).unwrap();
+                let turn = turned.angle_between(Quat::from_scaled_axis(turn));
+                assert!(now.distance(position) < 0.01 && turn < 0.01, "{kind:?} {now} {turn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_world_joint_cannot_be_hit_and_bad_or_stale_joints_are_refused() {
+        let mut physics = Physics::new(Vec3::ZERO);
+        let ball = physics.add(&Body { position: vec3(3.0, 0.0, 0.0), ..Default::default() });
+        let cloth = square(&mut physics, Vec3::Z, Vec3::Y);
+        let good = Joint { body: ball, to: None, kind: JointKind::Hinge(Vec3::Z), at: Vec3::ZERO, limits: None };
+        for bad in [
+            Joint { body: BodyId(12345), ..good },
+            Joint { to: Some(BodyId(12345)), ..good },
+            Joint { to: Some(ball), ..good },
+            Joint { body: cloth, ..good },
+            Joint { to: Some(cloth), ..good },
+            Joint { kind: JointKind::Hinge(Vec3::ZERO), ..good },
+            Joint { kind: JointKind::Slider(Vec3::NAN), ..good },
+            Joint { at: Vec3::INFINITY, ..good },
+            Joint { limits: Some([1.0, -1.0]), ..good },
+            Joint { limits: Some([0.0, f32::NAN]), ..good },
+            Joint { limits: Some([0.0, 4.0]), ..good },
+            Joint { kind: JointKind::Ball, limits: Some([0.0, 1.0]), ..good },
+        ] {
+            assert!(physics.join(&bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(physics.world.bodies.len(), 2, "nothing made for a refused joint");
+        let hinge = physics.join(&good).unwrap();
+        let fixed = physics.join(&Joint { kind: JointKind::Fixed, ..good }).unwrap();
+        physics.step(STEP);
+        assert!(physics.ray_cast(vec3(0.0, 0.0, -5.0), Vec3::Z, 4.0).is_none() && physics.next_contact().is_none());
+        let motor = Some(Motor { goal: Goal::Speed(1.0), force: 1.0 });
+        assert!(!physics.set_motor(fixed, motor));
+        assert!(!physics.set_motor(hinge, Some(Motor { goal: Goal::Speed(f32::NAN), force: 1.0 })));
+        assert!(!physics.set_motor(hinge, Some(Motor { goal: Goal::Position(0.0), force: -1.0 })));
+        assert!(physics.unjoin(fixed) && !physics.unjoin(fixed) && physics.set_motor(hinge, motor));
+        assert!(physics.remove(ball) && !physics.set_motor(hinge, motor) && !physics.unjoin(hinge));
+        // Its slot taken again, the old id still names nothing.
+        let ball = physics.add(&Body::default());
+        let again = physics.join(&Joint { body: ball, ..good }).unwrap();
+        assert!(again != hinge && again != fixed && !physics.unjoin(hinge) && physics.unjoin(again));
     }
 
     #[test]
