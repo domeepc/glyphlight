@@ -19,7 +19,9 @@ uniform vec4 u_window; // the world texel `u_moon` starts at xy, and where in it
 uniform vec4 u_tall;   // span of `u_moon`'s heights, depth range's stretch and one over it, deep probes w
 uniform vec4 u_hole;   // `Look::open`: centre xy, radius, height
 uniform vec4 u_air;    // `Look::open`'s amount, shafts, the row of `u_lantern` its blocks start at, far haze w
-uniform vec4 u_lamps[2 * LAMPS]; // per slot: where and radius; colour and the distance 1.0 stands for in its map
+// The lamps' grids, over the ground and over the feet of the view's rays: first tile xy, ground units to a tile, tiles
+// along a side, 0 for none.
+uniform vec4 u_tiles[2];
 uniform vec4 u_rings[RINGS]; // steps in water: where xy, seconds since z, strength w, below 0 if not in open water
 uniform vec4 u_plants; // the wind as plants follow it xy, `Look::plants` z, how many treads w
 uniform vec4 u_treads[TREADS]; // where plants are trodden xyz, how far down w
@@ -29,7 +31,7 @@ uniform vec4 u_shade;  // `Look::shadows` x, height of the lowest layer of air y
 uniform vec4 u_span;
 
 // Traced by `engine/trace.rs`.
-uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; what `shade.rs` makes, then a block for each light, see `block`
+uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; what `shade.rs` makes, the lamps' lists, then a block for each light, see `block`
 uniform sampler2D u_moon;    // RG: how low the great light reaches, B: the water here mirrors a tree; under it, the panes
 uniform sampler2D u_probes;  // RGB: root of the bounced light, A: open sky; layers side by side
 uniform sampler2D u_fog;     // root of the lantern's light on the mist, kept at four heights
@@ -130,6 +132,32 @@ vec4 map_at(vec2 at, int map, int panes) {
     return texelFetch(u_lantern, block(map) + p + ivec2(0, panes * ROOM.y), 0);
 }
 
+// A word of the lamps' table, see `lamps::table`.
+uint word(int i) {
+    uvec4 b = uvec4(texelFetch(u_lantern, ivec2(i % ROOM.x, LIST_AT + i / ROOM.x), 0) * 255.0 + 0.5);
+    return b.r | b.g << 8 | b.b << 16 | b.a << 24;
+}
+
+// The words that list the lamps which may reach `p` by grid `g`: the first and past the last.
+ivec2 listed(int g, vec2 p) {
+    vec4 t = u_tiles[g];
+    int across = int(t.w);
+    if (across == 0) return ivec2(0);
+    vec2 at = floor(p / t.z) - t.xy;
+    if (any(lessThan(at, vec2(0))) || any(greaterThanEqual(at, vec2(across)))) return ivec2(0);
+    int i = g * STARTS + int(at.y) * across + int(at.x);
+    return ivec2(int(word(i)), int(word(i + 1)));
+}
+
+// The lamp that word `k` of a list names: its slot, then `at`, where and how far, and `colour`, with the distance 1.0
+// stands for in its map.
+int lamp_of(int k, out vec4 at, out vec4 colour) {
+    int slot = int(word(k)), from = 2 * STARTS + 8 * slot;
+    at = uintBitsToFloat(uvec4(word(from), word(from + 1), word(from + 2), word(from + 3)));
+    colour = uintBitsToFloat(uvec4(word(from + 4), word(from + 5), word(from + 6), word(from + 7)));
+    return slot;
+}
+
 // Distances to the first blocker and the first paper that a map holds at a texel. `far` is what 1.0 stands for in it.
 vec2 held_at(vec2 at, int map, float far) {
     vec4 t = map_at(at, map, 0);
@@ -197,8 +225,10 @@ bool loose = false;
 // What the lamps give a surface at `p` that faces `n`.
 vec3 lamps(vec3 p, vec3 n) {
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < LAMPS; i++) {
-        vec4 at = u_lamps[2 * i], colour = u_lamps[2 * i + 1];
+    ivec2 some = listed(0, p.xy);
+    for (int k = some.x; k < some.y; k++) {
+        vec4 at, colour;
+        int i = lamp_of(k, at, colour);
         vec3 to = at.xyz - p;
         float d = length(to);
         if (d >= at.w) continue;
@@ -214,8 +244,10 @@ vec3 lamps(vec3 p, vec3 n) {
 // The lamps mirrored in something wet at `p` whose face is `n`, as seen along `view`: the sharper, the smaller.
 vec3 glints(vec3 p, vec3 n, vec3 view, float sharp) {
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < LAMPS; i++) {
-        vec4 at = u_lamps[2 * i], colour = u_lamps[2 * i + 1];
+    ivec2 some = listed(0, p.xy);
+    for (int k = some.x; k < some.y; k++) {
+        vec4 at, colour;
+        int i = lamp_of(k, at, colour);
         vec3 to = at.xyz - p;
         float d = length(to);
         if (d >= at.w) continue;

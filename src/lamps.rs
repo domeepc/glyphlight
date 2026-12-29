@@ -2,7 +2,7 @@
 //! lantern's. A still lamp's scenery is traced once; figures near it are laid over that each frame.
 use super::renderer::Lamp;
 use super::trace::{Bvh, FINER, MAP, PANES, cast};
-use glam::{Vec2, Vec3, Vec3Swizzles};
+use glam::{IVec2, Vec2, Vec3, Vec3Swizzles, ivec2, vec2};
 
 /// Lamps that are obeyed at once.
 pub const MOST: usize = 6;
@@ -18,6 +18,109 @@ const KEPT: f32 = 2.0;
 const FADE: f32 = 0.35;
 /// Figures this near a lamp cast nothing: whoever carries it must not stand in its light.
 const CARRIED: f32 = 0.7;
+/// Tiles along a side of a `Grid` at most, the starts that takes in the table, and tiles a lamp is listed in at most.
+const TILES: usize = 32;
+pub const STARTS: usize = TILES * TILES + 1;
+pub const ENTRIES: usize = 128;
+
+/// Which lamps reach where: square tiles pinned to the world, over all that the lamps' discs cover. Outside them no
+/// lamp reaches.
+#[derive(Default)]
+pub struct Grid {
+    first: IVec2,
+    tile: f32,
+    across: i32,
+    /// By tile, row by row, in the order the lamps were given, or the sums in floats would change.
+    lists: Vec<Vec<u32>>,
+}
+
+impl Grid {
+    /// Of lamps given by number, middle and radius.
+    pub fn over(discs: impl Iterator<Item = (u32, Vec2, f32)>) -> Self {
+        // Room for rounding, and nothing endless, or no tile would ever be large enough.
+        let discs: Vec<_> = discs.filter(|d| d.1.is_finite()).map(|(i, at, r)| (i, at, r + 0.05)).collect();
+        if discs.is_empty() {
+            return Self::default();
+        }
+        let lo = discs.iter().fold(Vec2::INFINITY, |lo, d| lo.min(d.1 - d.2));
+        let hi = discs.iter().fold(Vec2::NEG_INFINITY, |hi, d| hi.max(d.1 + d.2));
+        // This ends: a disc smaller than a tile touches 4 at most.
+        let mut tile = 4.0;
+        loop {
+            let first = (lo / tile).floor();
+            let across = ((hi / tile).floor() - first).max_element() + 1.0;
+            // Tiles far from the middle of the world are numbered inexactly in floats.
+            if across <= TILES as f32 && first.abs().max_element() < 4e6 {
+                let mut grid = Self { first: first.as_ivec2(), tile, across: across as i32, lists: Vec::new() };
+                if grid.fill(&discs) {
+                    return grid;
+                }
+            }
+            tile *= 2.0;
+        }
+    }
+
+    /// False if a lamp would be listed too often.
+    fn fill(&mut self, discs: &[(u32, Vec2, f32)]) -> bool {
+        self.lists.resize_with((self.across * self.across) as usize, Vec::new);
+        let most = IVec2::splat(self.across - 1);
+        for &(i, at, r) in discs {
+            let cell = |p: Vec2| (p / self.tile).floor().as_ivec2().saturating_sub(self.first);
+            let (from, to) = (cell(at - r).max(IVec2::ZERO), cell(at + r).min(most));
+            let mut listed = 0;
+            for y in from.y..=to.y {
+                for x in from.x..=to.x {
+                    let lo = self.first.saturating_add(ivec2(x, y)).as_vec2() * self.tile;
+                    if at.distance_squared(at.max(lo).min(lo + self.tile)) <= r * r {
+                        self.lists[(y * self.across + x) as usize].push(i);
+                        listed += 1;
+                    }
+                }
+            }
+            if listed > ENTRIES {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The lamps that may reach `p`.
+    pub fn at(&self, p: Vec2) -> &[u32] {
+        if self.across == 0 {
+            return &[];
+        }
+        let at = (p / self.tile).floor().as_ivec2().saturating_sub(self.first);
+        let inside = at.min_element() >= 0 && at.max_element() < self.across;
+        if inside { &self.lists[(at.y * self.across + at.x) as usize] } else { &[] }
+    }
+}
+
+/// The table the shaders read, from `Lamps::uniforms`: the starts of two grids' lists, the slots' vectors, then the
+/// lists of slots. The second grid is only there for a view turned by `view`, for the glow in the air. With it, each
+/// grid as `u_tiles` says it.
+pub fn table(lamps: &[[f32; 4]], view: Option<f32>) -> (Vec<u32>, [[f32; 4]; 2]) {
+    let mut words = vec![0; 2 * STARTS];
+    words.extend(lamps.as_flattened().iter().map(|v| v.to_bits()));
+    let lit = || (0..lamps.len() / 2).filter(|i| lamps[2 * i][3] > 0.0).map(|i| (i as u32, lamps[2 * i]));
+    let ground = Grid::over(lit().map(|(i, [x, y, _, r])| (i, vec2(x, y), r)));
+    // A view's ray passes lamps far from its foot, so this one goes by the feet of the rays, as `dust()` does, and by
+    // the reach of the glow as their slant stretches it.
+    let air = view.map(|turn| {
+        let slant = Vec2::from_angle(turn).rotate(Vec2::splat(-0.612)) / 0.5;
+        Grid::over(lit().map(|(i, [x, y, z, r])| (i, vec2(x, y) - slant * z, 0.9 * r)))
+    });
+    let mut tiles = [[0.0; 4]; 2];
+    for (g, grid) in [Some(ground), air].into_iter().enumerate() {
+        let Some(grid) = grid else { continue };
+        tiles[g] = [grid.first.x as f32, grid.first.y as f32, grid.tile, grid.across as f32];
+        for (i, list) in grid.lists.iter().enumerate() {
+            words[g * STARTS + i] = words.len() as u32;
+            words.extend(list);
+        }
+        words[g * STARTS + grid.lists.len()] = words.len() as u32;
+    }
+    (words, tiles)
+}
 
 #[derive(Default)]
 struct Slot {
@@ -249,6 +352,45 @@ mod tests {
         assert_eq!(lamps.changed().count(), 1);
         lamps.update(&[lamp(0.0)], (&[&wall], &[], None), &Bvh::new(Vec::new()), Vec2::ZERO, 0.2);
         assert_eq!(lamps.changed().count(), 0);
+    }
+
+    #[test]
+    fn a_grid_lists_every_lamp_that_reaches_a_place() {
+        let mut rng = crate::rand::Rng::new(5);
+        for (lamps, spread, turn) in [(6, 10.0, 0.0), (6, 3000.0, 0.7), (60, 80.0, -2.0), (1, 1e30, 1.0)] {
+            let mut all = Vec::new();
+            for _ in 0..lamps {
+                let at = vec3(rng.range(-spread, spread), rng.range(-spread, spread), rng.range(0.0, 8.0));
+                all.extend([at.extend(rng.range(0.5, FARTHEST)).to_array(), [1.0; 4]]);
+            }
+            let (words, tiles) = table(&all, Some(turn));
+            assert!(words.len() <= 2 * STARTS + lamps * (8 + 2 * ENTRIES), "{}", words.len());
+            // As `listed` in the shaders finds them.
+            let listed = |g: usize, p: Vec2| {
+                let [x, y, tile, across] = tiles[g];
+                let at = (p / tile).floor() - vec2(x, y);
+                if at.min_element() < 0.0 || at.max_element() >= across {
+                    return &words[..0];
+                }
+                let i = g * STARTS + (at.y * across + at.x) as usize;
+                &words[words[i] as usize..words[i + 1] as usize]
+            };
+            let slant = Vec2::from_angle(turn).rotate(Vec2::splat(-0.612)) / 0.5;
+            let view = slant.extend(1.0).normalize();
+            for n in 0..2000 {
+                let [x, y, z, r] = all[n % lamps * 2];
+                let off = vec3(rng.range(-r, r), rng.range(-r, r), rng.range(-r, r));
+                let p = vec3(x, y, z) + off;
+                for (i, lamp) in all.chunks(2).enumerate() {
+                    let at = Vec3::from_slice(&lamp[0][..3]);
+                    let near = at.distance(p) < lamp[0][3];
+                    assert!(!near || listed(0, p.truncate()).contains(&(i as u32)), "ground {i} {p}");
+                    let along = (at - p).dot(view).max(0.0);
+                    let glows = at.distance(p + view * along) < lamp[0][3] * 0.45;
+                    assert!(!glows || listed(1, p.truncate() - slant * p.z).contains(&(i as u32)), "air {i} {p}");
+                }
+            }
+        }
     }
 
     #[test]

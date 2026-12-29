@@ -65,7 +65,7 @@ fn open_at(trees: &[&Bvh], flat: bool, from: Vec3) -> f32 {
 }
 
 /// The image of the air.
-pub fn air_size() -> UVec2 {
+pub const fn air_size() -> UVec2 {
     uvec2((AIR_SIDE * AIR_ACROSS) as u32, (AIR_SIDE * AIR_LAYERS / 4 / AIR_ACROSS) as u32)
 }
 

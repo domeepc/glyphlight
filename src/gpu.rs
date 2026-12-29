@@ -628,12 +628,18 @@ impl Gpu {
     }
 
     /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
-    pub(super) fn draw(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId) {
+    pub(super) fn draw(
+        &mut self,
+        ctx: &mut Context,
+        profile: &mut Profile,
+        work: &mut Work,
+        moon: TextureId,
+        tiles: [[f32; 4]; 2],
+    ) {
         let Some(frame) = work.frame else { return };
         let [top, figures] = self.found;
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
         let light = &work.light;
-        let lamps = light.lamps.uniforms();
         let (from, radius) = frame.lamp;
         let radius = radius.min(trace::LANTERN_FAR);
         let wrap = light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE));
@@ -644,7 +650,7 @@ impl Gpu {
             window: light.first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [if light.span > 0.0 { light.span } else { trace::MOON_SPAN }, 0.0, 0.0, 0.0],
             air: [0.0, 0.0, self.sheet.top as f32, 0.0],
-            lamps,
+            tiles,
             shade: [frame.shadows as u8 as f32, 0.0, light.floor(), light.deep.floor],
             span: [light.low(), light.base, 1.0, light.ground],
             ..Default::default()

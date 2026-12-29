@@ -331,8 +331,10 @@ void main() {
         vec3 n = texelFetch(u_hits, q + ivec2(1, 0), 0).xyz, albedo = texelFetch(u_hits, q + ivec2(2, 0), 0).xyz;
         if (near) back_light += albedo * given(hit.xyz, n, from, radius, 0, LANTERN_FAR);
         vec3 got = vec3(0.0);
-        for (int l = 0; l < LAMPS; l++) {
-            vec4 at = u_lamps[2 * l], colour = u_lamps[2 * l + 1];
+        ivec2 some = listed(0, hit.xy);
+        for (int k = some.x; k < some.y; k++) {
+            vec4 at, colour;
+            int l = lamp_of(k, at, colour);
             got += colour.rgb * given(hit.xyz, n, at.xyz, at.w, l + 1, colour.w);
         }
         float facing = max(dot(n, normalize(u_toward.xyz)), 0.0);

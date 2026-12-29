@@ -4,7 +4,7 @@
 //! and patched where the figures stand. A world too large for one map (`Renderer::add`) has a window of it round the
 //! camera instead, traced a tile at a time.
 use super::glow::{self, Emitter, Glow};
-use super::lamps::Lamps;
+use super::lamps::{Grid, Lamps};
 use super::mesh::{Batch, Material, WATER_LEVEL};
 use super::probes::{self, Probes};
 use super::renderer::{Heights, Lamp};
@@ -1388,9 +1388,10 @@ impl Light {
         let thin = self.parts.iter().flatten().flat_map(|p| [&p.paper, &p.glass]).filter(|t| !t.is_empty());
         let trees: Vec<&Bvh> = trees.into_iter().chain(thin).collect();
         let lamps = self.lamps.lit();
+        let grid = Grid::over(lamps.iter().enumerate().map(|(i, l)| (i as u32, l.at.truncate(), l.radius)));
         // What reaches one hit from all but the lantern.
         let others = |at: Vec3, normal: Vec3| {
-            let mut sum = probes::from_lamps(&lamps, at, normal);
+            let mut sum = probes::from_lamps(&lamps, &grid, at, normal);
             if let Some(sun) = sun {
                 let facing = normal.dot(self.toward.normalize()).max(0.0);
                 if facing > 0.0 {

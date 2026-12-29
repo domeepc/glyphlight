@@ -446,10 +446,10 @@ pub(super) struct Uniforms {
     pub(super) tall: [f32; 4],
     /// `Open::at`, `radius` and `height`.
     pub(super) hole: [f32; 4],
-    /// `Open::amount`, `Look::shafts`, how many lamp slots, and how much the far haze adds.
+    /// `Open::amount`, `Look::shafts`, `Sheet::top`, and how much the far haze adds.
     pub(super) air: [f32; 4],
-    /// Two to a lamp, see `Lamps::uniforms`.
-    pub(super) lamps: [[f32; 4]; 2 * lamps::MOST],
+    /// The lamps' grids, see `lamps::table`.
+    pub(super) tiles: [[f32; 4]; 2],
     /// See `Rings::uniforms`.
     pub(super) rings: [[f32; 4]; ripples::MOST],
     /// The wind as `Bent` follows it, `Look::plants`, and how many `treads` there are.
@@ -587,6 +587,10 @@ pub struct Renderer {
     cut: u32,
     lantern: TextureId,
     sheet: Sheet,
+    /// The turn the air is to be listed for, `None` while there are no shafts; the one it was listed for; and `u_tiles`.
+    view: Option<f32>,
+    listed: Option<f32>,
+    tiles: [[f32; 4]; 2],
     moon: TextureId,
     probes: TextureId,
     fog: TextureId,
@@ -705,7 +709,7 @@ fn source(body: &str, define: &str) -> String {
          const float PROBE_STEP = {:?};\nconst float PROBE_RISE = {:?};\n\
          const float FOG_SIDE = {:?};\nconst float FOG_TOP = {:?};\nconst float SLANT = {:?};\n\
          const float WATER_LEVEL = {:?};\n\
-         const float MOON_TEXEL = {};\nconst int LAMPS = {};\n\
+         const float MOON_TEXEL = {};\nconst int LIST_AT = {};\nconst int STARTS = {};\n\
          const int RINGS = {};\nconst float RING_LIFE = {:?};\nconst int TREADS = {TREADS};\n\
          const float DRIFT = {DRIFT:?};\nconst float GUSTS = {GUSTS:?};\nconst float SPRIG = {SPRIG:?};\n\
          const float PARTS = {PARTS:?};\nconst float FINER = {}.0;\nconst ivec2 VEIL = ivec2({}, {});\n\
@@ -729,7 +733,8 @@ fn source(body: &str, define: &str) -> String {
         trace::SLANT.x,
         super::mesh::WATER_LEVEL,
         trace::MOON_TEXEL,
-        lamps::MOST,
+        Sheet::LISTS_AT,
+        lamps::STARTS,
         ripples::MOST,
         ripples::LIFE,
         trace::FINER,
@@ -791,7 +796,7 @@ pub(super) fn try_shader(ctx: &mut Context, name: &str) -> Result<ShaderId, Stri
     .map(|name| UniformDesc::new(name, UniformType::Float4));
     let mut uniforms = uniforms.to_vec();
     for (name, count) in [
-        ("u_lamps", 2 * lamps::MOST),
+        ("u_tiles", 2),
         ("u_rings", ripples::MOST),
         ("u_plants", 1),
         ("u_treads", TREADS),
@@ -900,7 +905,8 @@ pub(super) fn probe_size() -> UVec2 {
     uvec2((probes::SIDE * probes::LAYERS) as u32, (probes::SIDE + deep) as u32)
 }
 
-/// Where `u_lantern` holds what. From row 0 the figures' map and the air of `shade`, then from row `top` a block for the
+/// Where `u_lantern` holds what. From row 0 the figures' map and the air of `shade`, then the lamps' lists as
+/// `lamps::table` makes them, a word to a texel in rows as wide as a block, then from row `top` a block for the
 /// lantern's light and each of `most` lamps, `across` to a row: the map, under it that of the panes, under that the
 /// veil. There is room for the maps `trace::FINER`; plain ones start where those would.
 #[derive(Clone, Copy)]
@@ -918,8 +924,12 @@ impl Sheet {
     const BLOCK: UVec2 = uvec2(Self::MAP.x, Self::VEIL_AT + shade::VEIL.y);
     pub(super) const AIR_AT: u32 = shade::CAST_SIDE as u32;
 
+    pub(super) const LISTS_AT: u32 = Self::AIR_AT + shade::air_size().y;
+
     fn new(most: u32) -> Self {
-        Self { most, across: 1, top: Self::AIR_AT + shade::air_size().y }
+        // The longest the table can get.
+        let words = 2 * lamps::STARTS as u32 + most * (8 + 2 * lamps::ENTRIES as u32);
+        Self { most, across: 1, top: Self::LISTS_AT + words.div_ceil(Self::BLOCK.x) }
     }
 
     pub fn size(&self) -> UVec2 {
@@ -930,6 +940,16 @@ impl Sheet {
     pub fn block(&self, n: u32) -> UVec2 {
         uvec2(n % self.across, n / self.across) * Self::BLOCK + uvec2(0, self.top)
     }
+}
+
+/// Lists which of the `lamps` reach where, see `lamps::table`, and gives `u_tiles`.
+fn list_lamps(ctx: &mut Context, image: TextureId, lamps: &[[f32; 4]], view: Option<f32>) -> [[f32; 4]; 2] {
+    let (mut words, tiles) = lamps::table(lamps, view);
+    let wide = Sheet::BLOCK.x as usize;
+    words.resize(words.len().next_multiple_of(wide), 0);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ctx.texture_update_part(image, 0, Sheet::LISTS_AT as i32, wide as i32, (words.len() / wide) as i32, &bytes);
+    tiles
 }
 
 /// The moon's map, with the panes' rows if there are any.
@@ -1215,6 +1235,9 @@ impl Renderer {
             cut: 0,
             lantern,
             sheet,
+            view: None,
+            listed: None,
+            tiles: [[0.0; 4]; 2],
             moon,
             probes,
             fog,
@@ -1503,6 +1526,9 @@ impl Renderer {
             let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
             self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
         }
+        // Before what the GPU draws, which reads them.
+        let lamps = work.light.lamps.uniforms();
+        (self.tiles, self.listed) = (list_lamps(&mut self.ctx, self.lantern, &lamps, self.view), self.view);
         // What the GPU draws: the moon's map from the world, then the light that reads it, then the figures on it.
         let drawn = std::mem::take(&mut work.unlit) && self.gpu.is_some();
         let stale = drawn || frame.shadows || work.light.shading.any();
@@ -1519,7 +1545,7 @@ impl Renderer {
             }
             gpu.draw_moon(&mut self.ctx, &mut self.profile, work, self.moon);
             if drawn {
-                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon);
+                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon, self.tiles);
             }
         }
         let gpu = self.gpu.is_some();
@@ -1726,6 +1752,8 @@ impl Renderer {
             let soon = now.time - lit.since < LATE && lit.traced.shadows == now.shadows;
             soon && lit.traced.fits(&now) && self.changes.is_empty() && !self.tracer.done()
         };
+        let shafts = held_amount(look.shafts, 4.0, 0.0);
+        self.view = (shafts > 0.0).then_some(scene.camera.turn);
         let held = self.lit.take().filter(still_good);
         let kept = held.is_some();
         let lit = held.unwrap_or_else(|| self.relight(now, actors, still, close));
@@ -1743,6 +1771,10 @@ impl Renderer {
             falling,
             ..
         } = &lit;
+        // The light is a frame late, the turn is not.
+        if self.listed != self.view {
+            (self.tiles, self.listed) = (list_lamps(&mut self.ctx, self.lantern, lamps, self.view), self.view);
+        }
         let (lantern, radius) = traced.lamp;
         // A world taller than the usual map holds is also deeper than the usual depth range; with a range, deep
         // enough for all of it and for where the view is. Fixed steps in depth then keep their length in the world.
@@ -1783,8 +1815,8 @@ impl Renderer {
             window: first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [*span, stretch, 1.0 / stretch, traced.sun.is_some() as u8 as f32],
             hole: [open.at.x, open.at.y, open.radius, open.height],
-            air: [open.amount, held_amount(look.shafts, 4.0, 0.0), self.sheet.top as f32, *haze],
-            lamps: *lamps,
+            air: [open.amount, shafts, self.sheet.top as f32, *haze],
+            tiles: self.tiles,
             rings: *rings,
             plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
             treads,
