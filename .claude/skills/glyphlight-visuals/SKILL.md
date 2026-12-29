@@ -96,6 +96,12 @@ different times. `ripple` by weight and speed: 0.25 wading, 0.5 a walk, 1 a land
 at a figure's feet; painted black blobs are left out. A low lamp to one side tells the shape of a room, one overhead
 hides it. It adds 1 to 4 ms to the tracer: check a small machine.
 
+### Fur and scales
+
+`hair::Coat::new(&batch, from, fur, Kind::Hair | Kind::Scales)` once on the shape at rest, `coat.grow(&mut batch, from,
+dt, wind)` each frame on the shape modelled anew. One coat per limb, each with its own `lie`, short on head and legs.
+Scales about 0.22 long and 0.15 wide read at zoom 2.4; at most 10000 strands an animal (guide: "Fur and hair").
+
 ## What glass and shafts do, and cost
 
 `Material::Glass` colours the great light, the lantern and the lamps, on floors, figures and bounce; with
