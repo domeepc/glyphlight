@@ -29,6 +29,11 @@ class ClothDef(c.Structure):
                 ("weight", c.c_float), ("stiffness", c.c_float), ("friction", c.c_float)]
 
 
+class Joint(c.Structure):
+    _fields_ = [("body", c.c_uint64), ("to", c.c_uint64), ("kind", c.c_uint32), ("at", Vec3), ("axis", Vec3),
+                ("limited", c.c_uint32), ("low", c.c_float), ("high", c.c_float)]
+
+
 class Vertex(c.Structure):
     _fields_ = [("position", Vec3), ("normal", Vec3), ("color", Vec3), ("material", c.c_uint32)]
 
@@ -53,11 +58,16 @@ body_add_mesh = declare("gly_body_add_mesh", c.c_uint64, c.c_void_p, c.c_void_p)
 body_transform = declare("gly_body_transform", c.c_bool, c.c_void_p, c.c_uint64,
                          c.POINTER(Vec3), c.POINTER(Quat))
 
+joint_default = declare("gly_joint_default", Joint)
+joint_add = declare("gly_joint_add", c.c_uint64, c.c_void_p, c.POINTER(Joint))
+joint_position = declare("gly_joint_motor_position", c.c_bool, c.c_void_p, c.c_uint64, c.c_float, c.c_float)
+
 cloth_def = declare("gly_cloth_def_default", ClothDef)
 cloth_add = declare("gly_cloth_add", c.c_uint64, c.c_void_p, c.POINTER(ClothDef))
 cloth_hold = declare("gly_cloth_hold", c.c_bool, c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.c_uint64)
 cloth_point = declare("gly_cloth_point", c.c_bool, c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.POINTER(Vec3))
 
+BLOCK = 1
 GROUND = 3
 NO_BODY = 2**64 - 1
 
@@ -80,12 +90,25 @@ cloth.corner = Vec3(2, 2, 3)
 cloth = cloth_add(physics, c.byref(cloth))
 # Held in the air by both ends of its first row.
 assert cloth_hold(physics, cloth, 0, 0, NO_BODY) and cloth_hold(physics, cloth, 15, 0, NO_BODY)
+# A door, hung by its edge on the world and opened by a motor.
+door = body_def()
+door.shape, door.size, door.position = BLOCK, Vec3(0.5, 0.05, 1), Vec3(8.5, 8, 1)
+door = body_add(physics, c.byref(door))
+hinge = joint_default()
+hinge.body, hinge.at = door, Vec3(8, 8, 1)
+hinge = joint_add(physics, c.byref(hinge))
+assert joint_position(physics, hinge, 1.5, 100)
+
 for _ in range(180):
     assert physics_step(physics, 1 / 60)
 
 at, turned = Vec3(), Quat()
 assert body_transform(physics, ball, c.byref(at), c.byref(turned))
 assert abs(at.z - 0.5) < 0.02, at.z
+
+swung = Vec3()
+assert body_transform(physics, door, c.byref(swung), c.byref(turned))
+assert abs(swung.x - 8.035) < 0.05 and abs(swung.y - 8.5) < 0.05, (swung.x, swung.y)
 
 hem = Vec3()
 assert cloth_point(physics, cloth, 8, 15, c.byref(hem))

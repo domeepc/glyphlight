@@ -567,7 +567,31 @@ and is pushed) or `Kinematic` (goes where you say).
 - `ray_cast` and `move_character` see the world as it was after the last `step`. Before the first one they find nothing.
 - `next_contact` hands over who began or stopped touching whom. Read them all each frame.
 - Motion is not smoothed between steps, so on a screen faster than 60 Hz it can look slightly uneven.
-- `Physics::world` is Rapier's own world, for joints, sensors and the rest.
+- `Physics::world` is Rapier's own world, for sensors and the rest.
+
+### Joints
+
+```rust,ignore
+let door = physics.add(&Body { shape: Shape::Block(vec3(0.5, 0.05, 1.0)), position: vec3(8.5, 8.0, 1.0),
+    ..Default::default() });
+let hinge = physics.join(&Joint {
+    body: door,
+    to: None,                        // the fixed world, or another body
+    kind: JointKind::Hinge(Vec3::Z), // or Fixed, Ball, Slider(axis)
+    at: vec3(8.0, 8.0, 1.0),         // the edge it turns about
+    limits: Some([0.0, 1.6]),        // radians; a slider's are units
+});
+if let Some(hinge) = hinge {
+    physics.set_motor(hinge, Some(Motor { goal: Goal::Position(1.5), force: 100.0 })); // swing open
+}
+```
+
+`at` and the axis are in the world, and the bodies are joined as they stand: angles and distances count from there,
+positive being `body` going along the axis, or turning right-handed about it. Without a motor a hinge or slider swings
+free; `set_motor` with `None` makes it so again. A motor is after a `Speed` or a `Position`, uses no more than `force`
+(a torque for a hinge) and keeps its bodies awake. A hinge goes to a position the short way round, whatever its limits
+bar. Joined bodies do not collide with each other. `unjoin` takes a joint out, and removing a body takes its joints
+with it. Joints do not break.
 
 ### Cloth
 

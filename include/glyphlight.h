@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #define GLY_NO_BODY UINT64_MAX
+#define GLY_NO_JOINT UINT64_MAX
 #define GLY_SAMPLE_RATE 44100
 
 // Picks the row of characters a surface is drawn with. Rows live in `renderer::RAMPS`.
@@ -302,6 +303,29 @@ typedef uint32_t GlyShape;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// The kinds of `GlyJoint`.
+enum GlyJointKind
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Not at all.
+  GLY_JOINT_KIND_FIXED,
+  // Turn any way about the point.
+  GLY_JOINT_KIND_BALL,
+  // Turn about the axis through the point: doors, wheels.
+  GLY_JOINT_KIND_HINGE,
+  // Slide along the axis without turning: lifts, drawers.
+  GLY_JOINT_KIND_SLIDER,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyJointKind GlyJointKind;
+#else
+typedef uint32_t GlyJointKind;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // The kinds of `gly_emitter_preset`, and what of `size` each reads.
 enum GlyEmitterKind
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -450,7 +474,7 @@ typedef struct GlyVec2 {
   float y;
 } GlyVec2;
 
-// The gamepad. All zero without one, and always outside Linux.
+// The gamepad. All zero without one.
 typedef struct GlyPad {
   // -1 to 1, y up.
   struct GlyVec2 stick;
@@ -737,6 +761,25 @@ typedef struct GlyClothDef {
   // 0 to 1000000.
   float friction;
 } GlyClothDef;
+
+// A joint to be made, between bodies as they now stand. Start from `gly_joint_default`.
+typedef struct GlyJoint {
+  uint64_t body;
+  // What `body` is joined to; `GLY_NO_BODY` is the fixed world.
+  uint64_t to;
+  // A `GlyJointKind`.
+  uint32_t kind;
+  // Where they are joined, in the world.
+  struct GlyVec3 at;
+  // A hinge's or a slider's direction in the world, of any length but 0. Not read for the others.
+  struct GlyVec3 axis;
+  // 1 to go no further than `low` and `high` from where it is now, 0 for any way. A hinge or a slider only.
+  uint32_t limited;
+  // Radians from -pi to pi, or units, `low` not above `high`. Positive is `body` going along the axis, or turning
+  // right-handed about it, as seen from `to`. Not read with `limited` 0.
+  float low;
+  float high;
+} GlyJoint;
 
 // Two bodies began or stopped touching.
 typedef struct GlyContact {
@@ -1324,6 +1367,34 @@ bool gly_ray_cast(const struct GlyPhysics *physics,
 
 // A square of cloth of side 1 at the origin, hanging from its first row, with 16 by 16 points.
 struct GlyClothDef gly_cloth_def_default(void);
+
+// A hinge about z at the origin, without limits, between no bodies yet: set `body`.
+struct GlyJoint gly_joint_default(void);
+
+// Joins two bodies, or one to the world, and gives the joint's id. They no longer collide with each other, and
+// removing one removes its joints. `GLY_NO_JOINT` on bad input.
+uint64_t gly_joint_add(struct GlyPhysics *physics,
+                       const struct GlyJoint *def);
+
+// Drives a hinge or a slider at `speed`, radians or units a second, using at most `force` (a torque for a hinge).
+// It replaces any motor before it. False for another kind of joint, or bad input.
+bool gly_joint_motor_speed(struct GlyPhysics *physics,
+                           uint64_t joint,
+                           float speed,
+                           float force);
+
+// As `gly_joint_motor_speed`, but to an angle or a distance from where it was joined, and there it holds. A hinge
+// goes the short way round, whatever its limits bar.
+bool gly_joint_motor_position(struct GlyPhysics *physics,
+                              uint64_t joint,
+                              float position,
+                              float force);
+
+// Takes the motor off a hinge or a slider, which then swings free.
+bool gly_joint_motor_off(struct GlyPhysics *physics, uint64_t joint);
+
+// Takes a joint out. False if there is none.
+bool gly_joint_remove(struct GlyPhysics *physics, uint64_t joint);
 
 // Adds a cloth and gives its id, a body id: `gly_body_remove`, `gly_body_transform` (its middle), rays and contacts
 // know it; the setters of bodies refuse it. `GLY_NO_BODY` on bad input.

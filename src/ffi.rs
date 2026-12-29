@@ -15,7 +15,7 @@ use crate::gamepad::PadState;
 use crate::hair::{self, Coat, Fur, Hair, Kind};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::particles::{self, Emitter, Meets};
-use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
+use crate::physics::{Body, BodyId, BodyKind, Cloth, Goal, Joint, JointId, JointKind, Motor, Physics, Shape};
 use crate::plants::Plant;
 use crate::profile::STAGES;
 use crate::renderer::{
@@ -32,6 +32,8 @@ use std::sync::{Arc, Mutex};
 
 /// What `gly_body_add` and `gly_body_add_mesh` give when they fail. The header defines it by hand.
 pub const GLY_NO_BODY: u64 = u64::MAX;
+/// What `gly_joint_add` gives when it fails. The header defines it by hand.
+pub const GLY_NO_JOINT: u64 = u64::MAX;
 
 /// The four batches rebuilt each frame, for `gly_layer`.
 #[repr(u32)]
@@ -77,6 +79,20 @@ pub enum GlyShape {
     Block,
     /// Upright: `x` is the radius, `z` half the straight part's height.
     Capsule,
+}
+
+/// The kinds of `GlyJoint`.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyJointKind {
+    /// Not at all.
+    Fixed,
+    /// Turn any way about the point.
+    Ball,
+    /// Turn about the axis through the point: doors, wheels.
+    Hinge,
+    /// Slide along the axis without turning: lifts, drawers.
+    Slider,
 }
 
 /// The kinds of `gly_emitter_preset`, and what of `size` each reads.
@@ -283,7 +299,7 @@ pub struct GlyCursorGlyph {
     pub color: GlyVec3,
 }
 
-/// The gamepad. All zero without one, and always outside Linux.
+/// The gamepad. All zero without one.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GlyPad {
@@ -429,6 +445,27 @@ pub struct GlyBodyDef {
     pub density: f32,
     pub friction: f32,
     pub restitution: f32,
+}
+
+/// A joint to be made, between bodies as they now stand. Start from `gly_joint_default`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyJoint {
+    pub body: u64,
+    /// What `body` is joined to; `GLY_NO_BODY` is the fixed world.
+    pub to: u64,
+    /// A `GlyJointKind`.
+    pub kind: u32,
+    /// Where they are joined, in the world.
+    pub at: GlyVec3,
+    /// A hinge's or a slider's direction in the world, of any length but 0. Not read for the others.
+    pub axis: GlyVec3,
+    /// 1 to go no further than `low` and `high` from where it is now, 0 for any way. A hinge or a slider only.
+    pub limited: u32,
+    /// Radians from -pi to pi, or units, `low` not above `high`. Positive is `body` going along the axis, or turning
+    /// right-handed about it, as seen from `to`. Not read with `limited` 0.
+    pub low: f32,
+    pub high: f32,
 }
 
 /// A sheet of cloth to be added. Start from `gly_cloth_def_default`. Its points are named by column, counted along
@@ -2565,6 +2602,99 @@ fn cloth(def: &GlyClothDef) -> Checked<Cloth> {
     })
 }
 
+/// A hinge about z at the origin, without limits, between no bodies yet: set `body`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_joint_default() -> GlyJoint {
+    GlyJoint {
+        body: GLY_NO_BODY,
+        to: GLY_NO_BODY,
+        kind: GlyJointKind::Hinge as u32,
+        at: out3(Vec3::ZERO),
+        axis: out3(Vec3::Z),
+        limited: 0,
+        low: 0.0,
+        high: 0.0,
+    }
+}
+
+fn joint(def: &GlyJoint) -> Checked<Joint> {
+    let kinds = [GlyJointKind::Fixed, GlyJointKind::Ball, GlyJointKind::Hinge, GlyJointKind::Slider];
+    let kind = match pick(&kinds, def.kind, "no such kind of joint")? {
+        GlyJointKind::Fixed => JointKind::Fixed,
+        GlyJointKind::Ball => JointKind::Ball,
+        GlyJointKind::Hinge => JointKind::Hinge(three(def.axis)?),
+        GlyJointKind::Slider => JointKind::Slider(three(def.axis)?),
+    };
+    let limits = match pick(&[false, true], def.limited, "limited must be 0 or 1")? {
+        true => {
+            sane(&[def.low, def.high])?;
+            Some([def.low, def.high])
+        }
+        false => None,
+    };
+    let to = (def.to != GLY_NO_BODY).then_some(BodyId(def.to));
+    Ok(Joint { body: BodyId(def.body), to, kind, at: three(def.at)?, limits })
+}
+
+/// Joins two bodies, or one to the world, and gives the joint's id. They no longer collide with each other, and
+/// removing one removes its joints. `GLY_NO_JOINT` on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_joint_add(physics: *mut Physics, def: *const GlyJoint) -> u64 {
+    tried("gly_joint_add", GLY_NO_JOINT, || {
+        let physics = unsafe { get_mut(physics) }?;
+        let joint = joint(unsafe { get(def) }?)?;
+        let why = "no such body, a cloth, a body joined to itself, an axis of no length or bad limits";
+        Ok(physics.join(&joint).ok_or(why)?.0)
+    })
+}
+
+unsafe fn motor(name: &str, physics: *mut Physics, joint: u64, motor: Checked<Option<Motor>>) -> bool {
+    done(name, || {
+        let physics = unsafe { get_mut(physics) }?;
+        let set = physics.set_motor(JointId(joint), motor?);
+        if set { Ok(()) } else { Err("no such hinge or slider") }
+    })
+}
+
+fn powered(goal: Goal, value: f32, force: f32) -> Checked<Option<Motor>> {
+    sane(&[value])?;
+    Ok(Some(Motor { goal, force: within(force, 0.0, LIMIT, "force must be 0 to a million")? }))
+}
+
+/// Drives a hinge or a slider at `speed`, radians or units a second, using at most `force` (a torque for a hinge).
+/// It replaces any motor before it. False for another kind of joint, or bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_joint_motor_speed(physics: *mut Physics, joint: u64, speed: f32, force: f32) -> bool {
+    unsafe { motor("gly_joint_motor_speed", physics, joint, powered(Goal::Speed(speed), speed, force)) }
+}
+
+/// As `gly_joint_motor_speed`, but to an angle or a distance from where it was joined, and there it holds. A hinge
+/// goes the short way round, whatever its limits bar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_joint_motor_position(
+    physics: *mut Physics,
+    joint: u64,
+    position: f32,
+    force: f32,
+) -> bool {
+    unsafe { motor("gly_joint_motor_position", physics, joint, powered(Goal::Position(position), position, force)) }
+}
+
+/// Takes the motor off a hinge or a slider, which then swings free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_joint_motor_off(physics: *mut Physics, joint: u64) -> bool {
+    unsafe { motor("gly_joint_motor_off", physics, joint, Ok(None)) }
+}
+
+/// Takes a joint out. False if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_joint_remove(physics: *mut Physics, joint: u64) -> bool {
+    done("gly_joint_remove", || {
+        let gone = unsafe { get_mut(physics) }?.unjoin(JointId(joint));
+        if gone { Ok(()) } else { Err("no such joint") }
+    })
+}
+
 const NO_POINT: &str = "no such cloth or point";
 
 /// Adds a cloth and gives its id, a body id: `gly_body_remove`, `gly_body_transform` (its middle), rays and contacts
@@ -3241,6 +3371,51 @@ mod tests {
             while gly_next_contact(p, &mut contact) {}
             gly_physics_free(p);
             gly_physics_free(null_mut());
+        }
+    }
+
+    #[test]
+    fn bad_joints_are_refused_and_extremes_do_not_crash() {
+        unsafe {
+            let p = gly_physics_new(NONE);
+            let ball = gly_body_add(p, &gly_body_def_default());
+            let massless = gly_body_add(p, &GlyBodyDef { density: 0.0, position: ONE, ..gly_body_def_default() });
+            let good = GlyJoint { body: ball, limited: 1, high: 1.0, ..gly_joint_default() };
+            for bad in [
+                gly_joint_default(),
+                GlyJoint { to: ball, ..good },
+                GlyJoint { to: 12345, ..good },
+                GlyJoint { kind: 4, ..good },
+                GlyJoint { kind: GlyJointKind::Ball as u32, ..good },
+                GlyJoint { at: NAN, ..good },
+                GlyJoint { axis: NAN, ..good },
+                GlyJoint { axis: NONE, ..good },
+                GlyJoint { limited: 2, ..good },
+                GlyJoint { low: 2.0, ..good },
+                GlyJoint { high: 4.0, ..good },
+                GlyJoint { high: f32::NAN, ..good },
+            ] {
+                assert_eq!(gly_joint_add(p, &bad), GLY_NO_JOINT);
+            }
+            assert_eq!(gly_joint_add(null_mut(), &good), GLY_NO_JOINT);
+            assert_eq!(gly_joint_add(p, null()), GLY_NO_JOINT);
+
+            let hinge = gly_joint_add(p, &good);
+            let slider = gly_joint_add(p, &GlyJoint { kind: 3, to: massless, limited: 0, ..good });
+            let welded = gly_joint_add(p, &GlyJoint { kind: 0, body: massless, limited: 0, ..good });
+            assert!(hinge != GLY_NO_JOINT && slider != GLY_NO_JOINT && welded != GLY_NO_JOINT);
+            assert!(!gly_joint_motor_speed(p, welded, 1.0, 1.0) && !gly_joint_motor_off(p, welded));
+            assert!(!gly_joint_motor_speed(p, hinge, f32::NAN, 1.0));
+            assert!(!gly_joint_motor_speed(p, hinge, 1.0, -1.0));
+            assert!(!gly_joint_motor_position(p, hinge, f32::INFINITY, 1.0));
+            assert!(!gly_joint_motor_position(p, hinge, 1.0, f32::NAN));
+            assert!(!gly_joint_motor_speed(null_mut(), hinge, 1.0, 1.0) && !gly_joint_remove(p, GLY_NO_JOINT));
+            assert!(gly_joint_motor_speed(p, hinge, LIMIT, LIMIT) && gly_joint_motor_position(p, slider, LIMIT, LIMIT));
+            for _ in 0..120 {
+                assert!(gly_physics_step(p, 0.05));
+            }
+            assert!(gly_joint_motor_off(p, hinge) && gly_joint_remove(p, hinge) && !gly_joint_remove(p, hinge));
+            gly_physics_free(p);
         }
     }
 

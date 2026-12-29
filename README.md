@@ -20,7 +20,7 @@ from C, C++ and any language that can call C.
 - **Coloured glass**: light comes through it in its colour, with shafts behind it.
 - **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
 - **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, scenery as a mesh, a character that
-  walks, rays, contacts.
+  walks, rays, contacts, joints with limits and motors.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
 - **Fur, scales and hair**: locks of strands that hang, swing and blow, and overlapping rows of scales.
@@ -81,19 +81,18 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
 ## What it does not do
 
 - There is one style, characters, and one camera tilt; the view can turn all the way round.
-- There is one lantern and one great light, sun or moon. There are as many lamps as the game allows with
-  `Look::lamps`, six unless it says otherwise. `Glow` light is soft, and figures shadow it
-  too with `Look::glow_shadows`.
-  A fire made of particles gives light by the lamp that `Emitter::lamp()` gives.
-- Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
+- There is one lantern and one great light, sun or moon. Six lamps shine at once unless the game allows more with
+  `Look::lamps`. The light of `Glow` is soft, and figures shadow it only with `Look::glow_shadows`. A fire made of particles
+  gives light by the lamp that `Emitter::lamp()` gives.
 - A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
-- Gamepads work on Linux only.
+- There is one gamepad: a stick, the D-pad and six buttons. On Windows only pads that speak XInput, as Xbox's do. Not yet
+  tried with a real pad on macOS and Windows.
 
 | System  | State |
 |---------|-------|
 | Linux   | Tested, OpenGL 3.3 |
 | macOS   | On Metal. Built and drawn in CI only |
-| Windows | The library and the Rust demo compile for `windows-gnu`; never run |
+| Windows | Built and tested in CI, without a window; never drawn |
 
 ## Licences
 
