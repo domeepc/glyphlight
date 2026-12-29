@@ -1,0 +1,44 @@
+# Things that must change together
+
+One fact a line, for searching, not for reading whole: `rg -i 'NAME|NAME' .claude/pairs.md` with every symbol, uniform and file you change. The graph does not see GLSL or C, so nothing else will tell you. Keep each fact on one line and name its files and symbols.
+
+- `renderer::Uniforms`, its name list in `shader()`, and `shaders/common.glsl`.
+- `Camera::world_pixels` and `iso()` in `common.glsl`; `afloat()` is its inverse, at `mesh::WATER_LEVEL`.
+- `Camera::turn`: every screen direction on the ground comes from `Camera::right()` / `away()`, or in GLSL from `turned()` / `unturned()`. The great light and its traced map (with its mirrored trees) stay fixed to the world.
+- `text::Face`, `text::FONTS` (atlas order) and the row maths in `glyph.vert`.
+- `renderer::ink_top` is a constant in the shaders, also in the translated ones, so it must never follow a font given to `text::set_font`: `Font::load` makes that one as tall as the engine's own instead.
+- The index order of `renderer::shapes`, the `INK_TOP` / `INK_ROWS` / `TEXELS` constants it injects, and `letters.frag`.
+- The image order of a letter grid in `Renderer::draw` and `tex0`..`tex4` in `letters.frag`.
+- With glass in the world (`Light::glazed`, `u_snow.z`) each of the light's maps is followed by as many rows for the panes: `Light::moon` and `u_moon`, `Light::lantern`, the lamps' maps, and in `u_lantern` all of those under all the maps. `trace::dye` and `dye()` pack the colour. Ask `moon_size()`, never `textureSize(u_moon)`.
+- `in_mirror()` in `common.glsl` gives all that is mirrored its depth, in `letters.frag` and `glyph.vert`, between the water and the characters floating on it (`at.z -= 0.007`). It is drawn twice: `u_grid.z` = 4 lays down only depth.
+- `mesh::Material`, `renderer::RAMPS`, and the material constants in `solid.frag` and `cells.frag`. `mesh::FINE` is added to a vertex's material for `Batch::fine`: `solid.frag` and `solid.vert` take it off again, and `u_grid.w` = 2 marks the pass that lays the world's fine solids on the still grid.
+- A streamed world's map (`Renderer::add`) is a window: `Light::first` / `size`, `Uniforms::window` and `held()` in `common.glsl` say where a world texel lies in it. Without `Look::heights` nothing may stand higher than `MOON_LOW + TALL_SPAN`; with it every world has the window.
+- `Light::low` / `span` / `base` (`trace::Plane`) are `u_span.xy` and `u_tall.x`: project along the great light only with `Plane::at` or `slanted()`; `Light::cast_centre` matches `cast_at`. `u_span.z` scales fixed depth steps, `u_span.w` is the ground's height, `u_shade.zw` the probes' floors.
+- `Light::span` and `Uniforms::tall` are one: the map's heights are decoded by it. A tall world also stretches the depth range (`iso()`), which every use of a depth in the shaders (`grade`, `UNIT`, the cut-away) must undo.
+- `u_lantern` holds the lantern's map and under it one per lamp slot; `lamps::Lamps::uniforms` and `u_lamps` go by slot. `u_probes` holds the fine block and under it the coarse one (`probes::DEEP_*`).
+- `cells.frag` writes `Bone` with `Glow`'s ramp row and `Paper` with the one after: the atlas stays 32 rows, as a taller one moves every letter by a hair.
+- `Uniforms::toward` is the light the moon's map on the GPU was traced for (`Light::toward`), not the newest wish.
+- `u_grid.w` in `glyph.vert` while loose glyphs are drawn: 0 the world's (snow lies on them), 1 what moves, 3 rain and snow, 4 drops off water, shown only where `glyph.vert` finds some, 5 the soft ones of `Batch::puff`.
+- Water's slope is `waves()` plus `rings()` wherever it is read: `solid.frag`, `letters.frag`, twice in `glyph.vert`. `rings()` may read no image: `letters.frag` is not given the light's maps. `u_snow.w` counts `u_rings`, `u_plants.w` counts `u_treads`. `Uniforms` stays within 4096 bytes, for Metal.
+- `Batch::sprig` packs height over the root and leaf into `Glyph::ch` by `mesh::SPRIG`; `glyph.vert` unpacks them, and its `leaning()` reads the gusts by `DRIFT` and `GUSTS`, as `Renderer::draw` sums the wind.
+- `u_turn.w` is `Look::wash`, and `u_cell.x` is `Look::stroke` while loose glyphs are drawn.
+- `u_lantern` also holds, under the lamps' maps, `shade.rs`'s figures' map, veils and air: `renderer::shade_rows` and `CAST_TOP`, `VEIL_TOP`, `AIR_TOP` in `common.glsl`. The lamps' maps are `trace::FINER` times as fine with `Look::shadows` on, and stacked at their plain size with it off (`trace::map_texel`, `map_size()`).
+- `Shade`'s layouts and `cast_at`, `past_smoke`, `lamp_soft` and `air_at` in `common.glsl`; `u_shade` is `Look::shadows` of the traced frame and the height of the lowest layer of air.
+- `Batch::puff` packs opacity and thickness into a `Glyph`, `Glyph::smoke` and the `puff` part of `glyph.vert` unpack them.
+- `mesh::Vertex` / `mesh::Glyph` fields and the vertex attributes in `Renderer::new`.
+- `Batch::water_tile` packs a floating character into a `Glyph`; the `FLOATING` part of `glyph.vert` unpacks it.
+- `u_grid`: z = 1 off the world grid, 2 for mirrored figures, 3 for mirrored scenery, 4 for the depth of both; w = 1 on close-ups.
+- Pure black means contact shadow to `letters.frag`: nothing else may output it. With `Look::shadows` `solid.frag` leaves it out.
+- The alpha of the finished frame marks what glows, for `bloom.frag`.
+- `renderer::Slice`'s two vectors and the `u_cell` / `u_grid` that `compose` in `bloom.frag` reads them from.
+- `trace.frag` has twins of `Bvh::hit` and `lantern_ray_of`, `cast` (with its near limits, in `Gpu::draw` too), `map_seen`, `fog::fill` and the relighting in `probes.rs`. `Bvh::texels` is the layout it reads, `Probes::unsent` and `Probes::pass` what it is told of the probes; `Gpu::draw` fills `u_rings`, which these passes use as they like. A new product of light is skipped on the CPU where `Light::gpu` is set.
+- `glow::Emitter::given` and the `SHINE` part of `trace.frag` are twins; `Gpu::stand` packs `glow::Tiles` for it, and `Probes::shine` decides which columns are worked out, as that part does.
+- On the GPU the CPU writes only B and A of `u_moon` and of the figures' map, with RG 0: every upload of them must be followed, in the same frame, by drawing the heights again. `Light::shading` says which, `Window::blank` which slots hold none, and `trace::met_at` / `shade` / `shade::fill_cast` have their twin in the `HEIGHTS` part of `trace.frag`. A pipeline that writes RG alone leaves GL's mask so: apply a full one before the pass ends, or the next clear is masked too.
+- `trace.rs` and the shaders: the map layouts (`lantern_ray` and `lamp_seen`; `moon_seen` and `mirrored`), `MIRRORED`. `probes.rs` sizes and packing with `probes()`; `fog.rs` and `trace::SLANT` with `lamplit()` in `common.glsl`.
+- `u_toward`, `u_light` and `u_fx.zw` belong to the traced frame (`tracer::Frame`), not to the current `Scene`.
+- With anti-aliasing on, cells and scroll still fall on whole window pixels, so that it never changes which letter is drawn.
+- `on_water()` in `letters.frag` rounds half a pixel down where Rust rounds up, marked `shortcut:`. The Counting Wood has the same fault.
+- For Metal: the image order in `programs()` is the binding numbers; `Uniforms` is buffer 0; the order of the vertex attributes is that of the `in`s. Anything new the renderer asks of miniquad's context must be added to `metal.rs`.
+- A public type or function that other languages need: `ffi.rs`, the header, `docs/C_API.md` and `examples/demo.cpp`.
+- `tools/figure.py`'s bone and clip names and walking speed, `tests/figure.glb`, the tests in `glb.rs` and the guide's "Animation".
+- What `glb.rs` reads or leaves out, and the export settings in the guide, `figure.py` and `glyphlight-animation`.

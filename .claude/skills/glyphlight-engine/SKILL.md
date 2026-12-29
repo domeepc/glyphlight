@@ -11,8 +11,7 @@ description: >
 
 # Changing the Glyphlight engine
 
-`CLAUDE.md` is the contract: its commands, layout, rules and dependency procedure. Read it first. The engine
-must serve any game, so nothing in it names one.
+`CLAUDE.md` is the contract: its commands, layout and rules. The engine must serve any game, so nothing in it names one.
 
 ## When to use
 
@@ -23,8 +22,8 @@ must serve any game, so nothing in it names one.
 ## Workflow
 
 1. **Inspect.** Follow the repo's agent workflow if it sets one. Ask the graph (`graphify def NAME`,
-   `callers`, `affected`), then read "Things that must change together" in `CLAUDE.md` and go through each
-   line that touches your change. The graph does not see GLSL or C.
+   `callers`, `affected`), then `rg -i 'NAME|NAME' .claude/pairs.md` with all you will change and heed each line it
+   gives. The graph does not see GLSL or C.
 2. **Keep the promise.** `Look::default()` and `Scene` draw what they drew before. A new picture needs a new
    switch, off by default. Light is ray traced, not faked: on the GPU by `shaders/trace.frag`, on the CPU in Rust
    as the fallback. A change to one is a change to both.
@@ -34,8 +33,7 @@ must serve any game, so nothing in it names one.
    - `cargo test translate_shaders -- --ignored` after a shader or injected constant (needs podman).
    - `cbindgen --config cbindgen.toml --output include/glyphlight.h` after `src/ffi.rs` or an exported type.
    - For other languages: `ffi.rs`, the header, `docs/C_API.md` and `examples/demo.cpp`.
-6. **Check.** `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, then the pictures below, then
-   `graphify update .`. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
+6. **Check.** `tools/check.sh`, then the pictures below. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
    light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card): it compares the
    maps both ways, frame by frame for a streamed world under a turning light. What glows lights the probes by
    `src/glow.rs` and the `SHINE` pass; `Look::glow_light` is on by default (the one switch that is, since 0.4.0).
@@ -121,11 +119,11 @@ Rust from driver time. A difference within the spread between runs is noise.
 - **CI fails on the header** → `glyphlight.h` is stale → run cbindgen.
 - **Right in Rust, garbled on screen** → `Uniforms`, its name list and `common.glsl` differ → match order.
 - **Something lit or placed wrongly only in a tall, streamed or glazed world** → a second decode of the same
-  fact → check the span, window and pane rows lines in `CLAUDE.md`.
+  fact → `rg -i 'span|window|glazed' .claude/pairs.md`.
 - **Only Metal is wrong** → image order, attribute order or a new miniquad call missing in `metal.rs`.
 - **C input crashes** → a value in `ffi.rs` went unchecked → check every pointer, number and enum; add
   functions, do not change them.
-- **A new crate** → follow "Dependencies" in `CLAUDE.md` before building any of it.
+- **A new crate** → follow `.claude/dependencies.md` before building any of it.
 
 ## Related skills
 
