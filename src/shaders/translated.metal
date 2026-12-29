@@ -6449,7 +6449,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ maps.frag 5274ca6c40cda98b
+//@ maps.frag c77d32bb31a9ad0f
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -6953,7 +6953,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ heights.frag ad76bd2f0636da4f
+//@ heights.frag 1768c11e7b02704b
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -7388,7 +7388,7 @@ fragment main0_out main0(constant Uniforms& _475 [[buffer(0)]], texture2d<float>
     return out;
 }
 
-//@ shine.vert 1d1a185d50546454
+//@ shine.vert b3c50a1f34146419
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -7444,7 +7444,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ shine.frag 4edc491e3a963e53
+//@ shine.frag eb3ab733dd6b4dba
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -7897,6 +7897,49 @@ fragment main0_out main0(constant Uniforms& _457 [[buffer(0)]], texture2d<float>
             far = param_14;
             met = param_15;
             colour = param_16;
+            int4 figures = int4(_457.u_rings[3]);
+            bool _1055 = !met;
+            bool _1061;
+            if (_1055)
+            {
+                _1061 = figures.w > 0;
+            }
+            else
+            {
+                _1061 = _1055;
+            }
+            bool _1077;
+            if (_1061)
+            {
+                int param_17 = figures.x;
+                float3 param_18 = p;
+                float3 param_19 = inv;
+                float param_20 = 0.3499999940395355224609375;
+                float param_21 = far;
+                _1077 = enter(u_moving, u_movingSmplr, param_17, param_18, param_19, param_20, param_21) < 1000000015047466219876688855040.0;
+            }
+            else
+            {
+                _1077 = _1061;
+            }
+            if (_1077)
+            {
+                int param_22 = figures.x;
+                int param_23 = figures.y;
+                int param_24 = figures.z;
+                int param_25 = figures.w;
+                float3 param_26 = p;
+                float3 param_27 = dir;
+                float3 param_28 = inv;
+                float param_29 = 0.3499999940395355224609375;
+                float param_30 = far;
+                bool param_31 = met;
+                float3 param_32 = colour;
+                tree(u_moving, u_movingSmplr, param_22, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32);
+                far = param_30;
+                met = param_31;
+                colour = param_32;
+            }
             if (met)
             {
                 continue;
@@ -7905,16 +7948,16 @@ fragment main0_out main0(constant Uniforms& _457 [[buffer(0)]], texture2d<float>
         float fade = 1.0 - ((d2 / reach2) * (d2 / reach2));
         sum += (b.xyz * (((a.w / (d2 + a.w)) * fade) * fade));
     }
-    float3 _1082;
+    float3 _1141;
     if (born)
     {
-        _1082 = sum;
+        _1141 = sum;
     }
     else
     {
-        _1082 = mix(out.frag.xyz, sum, float3(ease));
+        _1141 = mix(out.frag.xyz, sum, float3(ease));
     }
-    out.frag = float4(_1082, 0.0);
+    out.frag = float4(_1141, 0.0);
     return out;
 }
 
@@ -7974,7 +8017,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ turned.frag de89c928b91946f8
+//@ turned.frag 9f1eeb75fb4a761a
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -8078,7 +8121,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ mist.frag b6a9c422c2b469d1
+//@ mist.frag bb4f1a739319cacb
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -8389,7 +8432,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ mist_out.frag f75ae96de3ed7c8f
+//@ mist_out.frag 9c7c5ce972cd302d
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -8493,7 +8536,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ relit.frag ae620c88850c7acf
+//@ relit.frag 73402fbe213b2043
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -9031,7 +9074,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ relit_out.frag 6c49592602ede45f
+//@ relit_out.frag af9a71c51c681301
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>

@@ -245,7 +245,7 @@ pub(super) struct Gpu {
     /// The map for the light on its way.
     coming: Option<(TextureId, RenderPass, UVec2)>,
     /// How this trace's trees are found, see `stand`.
-    found: [[f32; 4]; 2],
+    found: [[f32; 4]; 3],
     /// The renderer's `u_lantern`, `u_fog` and `u_probes`, and the passes that draw into them.
     images: [TextureId; 3],
     sheet: Sheet,
@@ -307,7 +307,7 @@ impl Gpu {
             turned,
             moon: None,
             coming: None,
-            found: [[0.0; 4]; 2],
+            found: [[0.0; 4]; 3],
             images: targets,
             sheet,
             lantern,
@@ -394,8 +394,15 @@ impl Gpu {
         Ok(())
     }
 
-    /// Writes this trace's `moving`: the tree over the parts' trees, and the figures'. Gives how each is found.
-    fn stand(&mut self, ctx: &mut Context, figures: Option<&Bvh>, tiles: [&Tiles; 2]) -> Result<[[f32; 4]; 2], String> {
+    /// Writes this trace's `moving`: the tree over the parts' trees, the figures', and that of those which shade the
+    /// light of what glows, `shading`. Gives how each is found.
+    fn stand(
+        &mut self,
+        ctx: &mut Context,
+        figures: Option<&Bvh>,
+        shading: Option<&Bvh>,
+        tiles: [&Tiles; 2],
+    ) -> Result<[[f32; 4]; 3], String> {
         let trees: Vec<(&Placed, &Tree)> =
             self.parts.iter().flatten().flat_map(|p| p.trees.iter().map(move |t| (p, t))).collect();
         let mut texels = Vec::new();
@@ -409,10 +416,18 @@ impl Gpu {
             texels[at + 1][3] = part.row as f32;
             texels[at + 2] = [tree.nodes, tree.first_leaf, tree.tris, tree.count].map(|n| n as f32);
         }
-        let mut found = [[nodes, first_leaf, tris, trees.len()].map(|n| n as f32), [0.0; 4]];
-        if let Some(figures) = figures.filter(|f| !f.is_empty()) {
-            let [nodes, first_leaf, tris] = figures.texels(&mut texels);
-            found[1] = [nodes, first_leaf, tris, figures.tris().len()].map(|n| n as f32);
+        let mut found = [[nodes, first_leaf, tris, trees.len()].map(|n| n as f32), [0.0; 4], [0.0; 4]];
+        let mut put = |tree: &Bvh| {
+            let [nodes, first_leaf, tris] = tree.texels(&mut texels);
+            [nodes, first_leaf, tris, tree.tris().len()].map(|n| n as f32)
+        };
+        let figures = figures.filter(|f| !f.is_empty());
+        if let Some(figures) = figures {
+            found[1] = put(figures);
+        }
+        if let Some(shading) = shading {
+            let same = figures.is_some_and(|f| std::ptr::eq(f, shading));
+            found[2] = if same { found[1] } else { put(shading) };
         }
         for (block, tiles) in tiles.into_iter().enumerate() {
             let table = texels.len();
@@ -463,8 +478,11 @@ impl Gpu {
     /// Brings the trees' images to what `work` holds, before any of the draws.
     pub(super) fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;
-        let tiles = work.light.blocks().map(|block| &block.tiles);
-        self.found = self.stand(ctx, work.stood.as_ref(), tiles)?;
+        let [fine, deep] = work.light.blocks().map(|block| std::mem::take(&mut block.tiles));
+        let found = self.stand(ctx, work.stood.as_ref(), work.glow_figures(), [&fine, &deep]);
+        let [a, b] = work.light.blocks();
+        (a.tiles, b.tiles) = (fine, deep);
+        self.found = found?;
         Ok(())
     }
 
@@ -478,7 +496,7 @@ impl Gpu {
     /// what `trace::shade` writes, or for `panes` its second half.
     fn height_quad(&self, ctx: &mut Context, sky: &Sky, (at, size): (UVec2, UVec2), panes: bool) {
         let mut rings = [[0.0; 4]; super::ripples::MOST];
-        [rings[0], rings[1]] = self.found;
+        [rings[0], rings[1]] = [self.found[0], self.found[1]];
         let origin = sky.origin + uvec2(0, if panes { sky.size.y } else { 0 });
         rings[2] = origin.as_vec2().extend(sky.first.x as f32).extend(sky.first.y as f32).to_array();
         rings[3] = [sky.size.x as f32, sky.size.y as f32, sky.texel, sky.top];
@@ -650,7 +668,7 @@ impl Gpu {
         tiles: [[f32; 4]; 2],
     ) {
         let Some(frame) = work.frame else { return };
-        let [top, figures] = self.found;
+        let [top, figures, shading] = self.found;
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
         let light = &work.light;
         let (from, radius) = frame.lamp;
@@ -734,6 +752,7 @@ impl Gpu {
             if block.tiles.any() || self.glowed[coarse] {
                 let tiles = &block.tiles;
                 let mut shine = rings;
+                shine[3] = shading;
                 [shine[0], shine[1]] = [top, [self.tables[coarse] as f32, 0.0, 0.0, tiles.across as f32]];
                 [shine[1][1], shine[1][2]] = [tiles.first.x as f32, tiles.first.y as f32];
                 shine[2] = [tiles.tile as f32, tiles.rise, tiles.every as f32, tiles.ease];

@@ -908,6 +908,12 @@ bool gly_set_heights(struct GlyApp *app,
                      float low,
                      float high);
 
+// Has figures stand in the way of the light of what glows from now on (see `gly_set_glow_light`): those of the layers
+// that throw shadows, but for their `GLY_MATERIAL_GLOW` surfaces. Off at the start. False, and nothing changed, on bad
+// input.
+bool gly_set_glow_shadows(struct GlyApp *app,
+                          bool on);
+
 // Sets how strongly the great light is seen in the dust where it comes in, and lamps glow in the air, from now on:
 // 0 is none, as at the start, 1 usual, at most 4. False, and nothing changed, on bad input.
 bool gly_set_shafts(struct GlyApp *app,

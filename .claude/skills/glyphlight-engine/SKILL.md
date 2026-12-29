@@ -38,6 +38,7 @@ description: >
    maps both ways, frame by frame for a streamed world under a turning light, with more lamps than usual. Speed with
    many lamps: `cargo test --release --lib a_hundred_lamps -- --ignored --nocapture`. What glows lights the probes by
    `src/glow.rs` and the `SHINE` pass; `Look::glow_light` is on by default (the one switch that is, since 0.4.0).
+   With `Look::glow_shadows` the figures that do not glow shade it too (`glow::Shadowers` says which tiles to redo).
    With `Look::heights` the ground is triangles (`Part::ground`), the great light's map is a window that lies at
    `Light::base`, and `u_span` carries that to the shaders: every height there is measured from `u_span` or the probes'
    floors (`u_shade.zw`), never from 0.

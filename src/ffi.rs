@@ -983,7 +983,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
         let old = unsafe { (*app).renderer.look };
         // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
         // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
-        // `gly_set_glow_light`,
+        // `gly_set_glow_light`, `gly_set_glow_shadows`,
         // `gly_set_open`, `gly_set_plants`, `gly_set_shadows`, `gly_set_heights` and `gly_set_lamp_limit`.
         let kept = Look {
             sky: old.sky,
@@ -997,6 +997,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
             deep: old.deep,
             shafts: old.shafts,
             glow_light: old.glow_light,
+            glow_shadows: old.glow_shadows,
             open: old.open,
             plants: old.plants,
             shadows: old.shadows,
@@ -1209,6 +1210,18 @@ pub unsafe extern "C" fn gly_set_heights(app: *mut App, low: f32, high: f32) -> 
 
 fn shafts(strength: f32) -> Checked<f32> {
     within(strength, 0.0, 4.0, "the shafts must be from 0 to 4")
+}
+
+/// Has figures stand in the way of the light of what glows from now on (see `gly_set_glow_light`): those of the layers
+/// that throw shadows, but for their `GLY_MATERIAL_GLOW` surfaces. Off at the start. False, and nothing changed, on bad
+/// input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_glow_shadows(app: *mut App, on: bool) -> bool {
+    done("gly_set_glow_shadows", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.look.glow_shadows = on };
+        Ok(())
+    })
 }
 
 /// Sets how strongly the great light is seen in the dust where it comes in, and lamps glow in the air, from now on:
@@ -3386,6 +3399,7 @@ mod tests {
                 !gly_set_deep(null_mut(), true)
                     && !gly_set_shafts(null_mut(), 1.0)
                     && !gly_set_glow_light(null_mut(), 1.0)
+                    && !gly_set_glow_shadows(null_mut(), true)
                     && !gly_set_heights(null_mut(), 0.0, 1.0)
             );
             assert!(!gly_set_open(null_mut(), 0.0, 0.0, 1.0, 1.0, 1.0));

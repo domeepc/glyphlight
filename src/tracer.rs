@@ -45,6 +45,8 @@ pub struct Frame {
     pub ground: f32,
     /// `Look::glow_light`.
     pub glow: f32,
+    /// `Look::glow_shadows`.
+    pub glow_shadows: bool,
     /// `Look::deep`: the colour of what comes straight from the great light, to be bounced.
     pub sun: Option<Vec3>,
 }
@@ -69,6 +71,8 @@ pub struct Work {
     /// The frame last traced, or about to be. `None` until a wood has been.
     pub frame: Option<Frame>,
     pub figures: Vec<Tri>,
+    /// With `Look::glow_shadows`, those of `figures` that do not glow.
+    pub unlit_figures: Vec<Tri>,
     pub smoke: Vec<Puff>,
     pub lamps: Vec<Lamp>,
     /// Parts of the moon's map to upload, in this order.
@@ -81,6 +85,8 @@ pub struct Work {
     at_once: bool,
     /// The figures' tree of the last trace, and of its mist what `fog::begin` gave; `None` with the lantern out.
     pub stood: Option<Bvh>,
+    /// The tree of `unlit_figures`, if it is not the figures' own.
+    dark: Option<Bvh>,
     pub misted: Option<(IVec2, Vec2, f32)>,
     /// Rectangles of the moon's map the GPU redraws in place of `patches`: where figures stood, from the world alone,
     /// and where they stand now.
@@ -175,7 +181,11 @@ impl Work {
         }
         self.light.trace_lamps(&self.lamps, &figures, centre.extend(frame.height), time);
         lap(Stage::Lamps);
-        self.light.trace_blocks((centre, frame.height), (from, radius, colour), time, frame.sun);
+        // A second tree only where some figure glows.
+        let unlit = std::mem::take(&mut self.unlit_figures);
+        self.dark = (frame.glow_shadows && unlit.len() < figures.tris().len()).then(|| Bvh::new(unlit));
+        let shading = shading(&frame, &figures, self.dark.as_ref());
+        self.light.trace_blocks((centre, frame.height), (from, radius, colour), time, frame.sun, shading);
         lap(Stage::Probes);
         // Put back the wood where figures stood, then shade where they stand now, unless they have a map of their own.
         let now = self.light.shadowed(&figures, centre, SHADOW_REACH).filter(|_| !frame.shadows);
@@ -192,6 +202,18 @@ impl Work {
         lap(Stage::Figures);
         (self.stood, self.unlit) = (Some(figures), true);
         self.times = Some(times);
+    }
+}
+
+/// The figures that shade the light of what glows.
+fn shading<'a>(frame: &Frame, figures: &'a Bvh, dark: Option<&'a Bvh>) -> Option<&'a Bvh> {
+    frame.glow_shadows.then(|| dark.unwrap_or(figures)).filter(|t| !t.is_empty())
+}
+
+impl Work {
+    /// `shading` of the last trace, for the GPU.
+    pub(super) fn glow_figures(&self) -> Option<&Bvh> {
+        shading(self.frame.as_ref()?, self.stood.as_ref()?, self.dark.as_ref())
     }
 }
 

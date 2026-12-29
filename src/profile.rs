@@ -95,6 +95,7 @@ const SWITCHES: &[Switch] = &[
     Switch { name: c"deep", is_on: |l| l.deep, off: |l| l.deep = false },
     Switch { name: c"shafts", is_on: |l| l.shafts > 0.0, off: |l| l.shafts = 0.0 },
     Switch { name: c"glow light", is_on: |l| l.glow_light > 0.0, off: |l| l.glow_light = 0.0 },
+    Switch { name: c"glow shadows", is_on: |l| l.glow_shadows, off: |l| l.glow_shadows = false },
     Switch { name: c"plants", is_on: |l| l.plants, off: |l| l.plants = false },
     Switch { name: c"weather", is_on: |l| l.weather != Weather::default(), off: |l| l.weather = Weather::default() },
     Switch { name: c"clouds", is_on: |l| l.sky.clouds > 0.0, off: |l| l.sky.clouds = 0.0 },

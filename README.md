@@ -82,7 +82,8 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
 
 - There is one style, characters, and one camera tilt; the view can turn all the way round.
 - There is one lantern and one great light, sun or moon. There are as many lamps as the game allows with
-  `Look::lamps`, six unless it says otherwise. What is made of `Glow` lights softly, with shadows of the scenery only.
+  `Look::lamps`, six unless it says otherwise. `Glow` light is soft, and figures shadow it
+  too with `Look::glow_shadows`.
   A fire made of particles gives light by the lamp that `Emitter::lamp()` gives.
 - Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
 - A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.

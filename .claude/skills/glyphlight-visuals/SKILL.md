@@ -114,9 +114,10 @@ passes lamp light dimly and shows shadows of whoever stands behind.
 ## What glows gives light
 
 Every `Material::Glow` surface that is not black lights what is round it, `look.glow_light` 0 to 8, 1 by default. Glowing
-mushrooms, windows and eyes need no `Lamp`. Its shadows are coarse (probes, 0.5 units, static world only), it needs
-`deep` beyond 11.5 units of the view's centre or above 3.6, and particles that glow give none. Where a lamp is needed to
-be sharp, far or shadowed by figures, use a `Lamp`, outside the glowing ball, or turn `glow_light` down.
+mushrooms, windows and eyes need no `Lamp`. Its shadows are coarse (probes, 0.5 units) and thrown by the static world,
+with `look.glow_shadows` by figures too (soft, faint under a large glowing surface). It needs `deep` beyond 11.5 units of
+the view's centre or above 3.6, and particles that glow give none. Where a lamp is needed to be sharp or far, use a
+`Lamp`, outside the glowing ball, or turn `glow_light` down.
 
 ## A map of any height
 
@@ -159,6 +160,7 @@ before loading it: the ground is then its `Material::Ground` triangles, and the 
 
 Last verified 2026-12-28, glyphlight 0.3.0.
 
-- From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_glow_light`, `gly_set_lamps`,
+- From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_glow_light`,
+  `gly_set_glow_shadows`, `gly_set_lamps`,
   `gly_set_plants`, `gly_set_shadows`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
   `docs/C_API.md`, "Functions".

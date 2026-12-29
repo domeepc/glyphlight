@@ -354,7 +354,8 @@ void main() {
 // [1] where the block's table of tiles begins in `u_moving`, the world tile it starts at, and tiles along a side. [2]
 // columns a side of a tile, the height between layers, every how many traces a column takes its turn at the restless,
 // and how far it then eases. A tile is its emitters' first texel, their count and whether
-// it is restless; an emitter is two texels, where and `q`, then its colour and reach.
+// it is restless; an emitter is two texels, where and `q`, then its colour and reach. [3] the figures' tree that shades
+// what glows, as [1] of MAPS; a count of 0 is none.
 uniform sampler2D u_previous; // what glows gave, as it was
 
 void main() {
@@ -388,6 +389,10 @@ void main() {
             float far = d - SHORT;
             bool met = false;
             world(DARK, p, dir, inv, 0.0, far, met, colour);
+            ivec4 figures = ivec4(u_rings[3]);
+            if (!met && figures.w > 0 && enter(u_moving, figures.x, p, inv, BODY, far) < NONE) {
+                tree(u_moving, figures.x, figures.y, figures.z, figures.w, p, dir, inv, BODY, far, met, colour);
+            }
             if (met) continue;
         }
         float fade = 1.0 - (d2 / reach2) * (d2 / reach2);

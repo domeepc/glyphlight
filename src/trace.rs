@@ -3,7 +3,7 @@
 //! frame, and one of how far down the great light reaches, drawn when a world is loaded, anew as that light moves,
 //! and patched where the figures stand. A world too large for one map (`Renderer::add`) has a window of it round the
 //! camera instead, traced a tile at a time.
-use super::glow::{self, Emitter, Glow};
+use super::glow::{self, Emitter, Glow, Shadowers};
 use super::lamps::{Grid, Lamps};
 use super::mesh::{Batch, Material, WATER_LEVEL};
 use super::probes::{self, Probes};
@@ -163,8 +163,17 @@ fn halve(tris: &mut [Tri], room: usize) {
 /// What of a batch stops light. Ground and water only receive it; pure black is a painted shadow, and
 /// fur leaves the shadow to what it grows on.
 pub fn solids(b: &Batch) -> Vec<Tri> {
+    triangles(b, stops)
+}
+
+/// `solids` but for what glows, which does not shade the light of what glows.
+pub(super) fn unlit(b: &Batch) -> Vec<Tri> {
+    triangles(b, |m| stops(m) && m != Material::Glow as u8 as f32)
+}
+
+fn stops(material: f32) -> bool {
     let passed = [Material::Ground, Material::Water, Material::Paper, Material::Glass].map(|m| m as u8 as f32);
-    triangles(b, |m| !passed.contains(&m))
+    !passed.contains(&material)
 }
 
 /// What of a batch is made of one material.
@@ -582,6 +591,7 @@ fn put_tile(map: &mut [u8], slot: usize, tile: &[u8], channels: std::ops::Range<
 /// The wood as the rays see it, and the two images made from it, RGBA.
 #[derive(Default)]
 pub struct Light {
+    shadowers: Shadowers,
     /// What glows of what moves, not yet `lit`, `Look::glow_light`, and that a chunk has come or gone since last lit.
     pub(super) movers: Vec<Emitter>,
     pub(super) glow_light: f32,
@@ -1365,7 +1375,7 @@ impl Light {
 
     /// This frame's probes round `centre`, lit by the lantern as last traced. RGBA, see `probes`.
     pub fn trace_probes(&mut self, centre: Vec2, lamp: (Vec3, f32, Vec3), time: f32) -> &[u8] {
-        self.trace_blocks((centre, 0.0), lamp, time, None)
+        self.trace_blocks((centre, 0.0), lamp, time, None, None)
     }
 
     /// `trace_probes`, and with `sun` (the colour of what comes straight from the great light) the coarse block too
@@ -1376,6 +1386,7 @@ impl Light {
         lamp: (Vec3, f32, Vec3),
         time: f32,
         sun: Option<Vec3>,
+        figures: Option<&Bvh>,
     ) -> &[u8] {
         let mut probes = std::mem::take(&mut self.probes);
         let mut deep = std::mem::replace(&mut self.deep, Probes::deep());
@@ -1383,6 +1394,7 @@ impl Light {
         // The GPU relights from the hits; here only the open sky is eased.
         let (lamp, sun) = if self.gpu { ((lamp.0, 0.0, lamp.2), sun.map(|_| Vec3::ZERO)) } else { (lamp, sun) };
         let moved = std::mem::take(&mut self.moved);
+        let stirred = self.shadowers.stir(figures.map_or(&[], Bvh::tris));
         let trees: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).filter(|t| !t.is_empty()).collect();
         // With them the paper and the glass, as the probes have always had.
         let thin = self.parts.iter().flatten().flat_map(|p| [&p.paper, &p.glass]).filter(|t| !t.is_empty());
@@ -1409,7 +1421,7 @@ impl Light {
         let dark = self.parts.iter().flatten().map(Part::unlit).filter(|t| !t.is_empty());
         let dark: Vec<&Bvh> = dark.chain(ground.iter().copied()).collect();
         let land = self.range.map(|_| (height, ground.as_slice()));
-        let glow = Glow { emitters: &emitters, dark: &dark, moved };
+        let glow = Glow { emitters: &emitters, dark: &dark, moved, figures, stirred: &stirred };
         probes.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));
         if sun.is_some() {
             deep.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));

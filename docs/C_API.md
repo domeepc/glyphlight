@@ -143,6 +143,7 @@ ids are 64 bits wide.
 | | `gly_set_shafts` | The great light seen in the dust, coloured behind `GLY_MATERIAL_GLASS`, and lamps glowing in the air, 0 to 4 |
 | | `gly_set_heights` | The lowest and highest point of the map: all between is lit and drawn right, and the ground is its triangles |
 | | `gly_set_glow_light` | How strongly every `GLY_MATERIAL_GLOW` surface lights what is round it, 0 to 8; 1 is usual and the default |
+| | `gly_set_glow_shadows` | Figures shadow the light of what glows too, softly; off at the start |
 | | `gly_set_open` | Dissolves what stands above a height within a radius, to look into a hall |
 | | `gly_set_cursor` | A mouse pointer of characters in place of the system's |
 | | `gly_project` | World point to window pixels |

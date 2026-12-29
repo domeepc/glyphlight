@@ -361,7 +361,7 @@ impl Probes {
         self.tiles.every = shape.shines;
         self.tiles.ease = 1.0 - (1.0 - self.ease).powi(shape.shines as i32);
         if !self.gpu {
-            self.shine(glow.dark);
+            self.shine(glow.dark, glow.figures);
         }
         for y in 0..if self.gpu { 0 } else { side } {
             for x in 0..side {
@@ -390,7 +390,7 @@ impl Probes {
 
     /// What glows gives the probes past `dark`: worked out where the column is new or its tile's list is, then eased
     /// while the tile is restless.
-    fn shine(&mut self, dark: &[&Bvh]) {
+    fn shine(&mut self, dark: &[&Bvh], figures: Option<&Bvh>) {
         let Self { shape, ref tiles, ref mut columns, frame, floor, .. } = *self;
         let Tiles { every, ease, .. } = *tiles;
         bands(columns, shape.side, |row, columns| {
@@ -409,7 +409,7 @@ impl Probes {
                 for (k, probe) in column.probes.iter_mut().enumerate() {
                     if stale {
                         let p = at.extend(floor + (k as f32 + 0.5) * shape.rise);
-                        probe.aim = tile.list.iter().map(|e| e.given(p, &near)).sum();
+                        probe.aim = tile.list.iter().map(|e| e.given(p, &near, figures)).sum();
                     }
                     let eases = !new && tile.restless > 0;
                     probe.shine = if eases { probe.shine.lerp(probe.aim, ease) } else { probe.aim };

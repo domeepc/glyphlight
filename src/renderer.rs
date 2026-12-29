@@ -166,6 +166,9 @@ pub struct Look {
     /// Strength of the light that every surface of `mesh::Material::Glow` gives off, black ones aside: 1 usual, at
     /// most 8, 0 none. It reaches what the probes of bounced light reach, and its shadows are as coarse as they.
     pub glow_light: f32,
+    /// Whether figures stand in the way of the light of `glow_light`: the solid ones of the layers that throw
+    /// shadows, but for their `Material::Glow` surfaces.
+    pub glow_shadows: bool,
     /// See `Open`.
     pub open: Open,
     /// Plants that answer the wind's direction: all loose glyphs that bend lean the way it blows, gusts run through
@@ -356,6 +359,7 @@ impl Default for Look {
             deep: false,
             shafts: 0.0,
             glow_light: 1.0,
+            glow_shadows: false,
             open: Open::default(),
             plants: false,
             shadows: false,
@@ -656,13 +660,14 @@ fn programs() -> [Program; 17] {
     let heights = "#define HEIGHTS".to_string();
     let shine = format!(
         "#define SHINE\nconst int DARK = {};\nconst int HIT = {};\nconst int RAYS = {};\nconst int DEEP_ROW = {};\n\
-         const int MOST = {};\nconst float SHORT = {:?};",
+         const int MOST = {};\nconst float SHORT = {:?};\nconst float BODY = {:?};",
         trace::DARK,
         probes::HIT,
         probes::RAYS,
         probes::SIDE,
         glow::MOST,
-        glow::SHORT
+        glow::SHORT,
+        glow::BODY
     );
     let mist = format!(
         "#define MIST\nconst int MIST_SIDE = {};\nconst float MIST_STEP = {:?};\nconst int MIST_FINE = {};\n\
@@ -1734,6 +1739,9 @@ impl Renderer {
         work.lamps.clone_from(&self.lamps);
         work.light.lamps.hold(self.sheet.most as usize);
         work.figures = if count(actors) <= FIGURE_TRIANGLES { trace::solids(actors) } else { Vec::new() };
+        let shading = frame.glow_shadows && frame.glow > 0.0;
+        let dark = shading && count(actors) <= FIGURE_TRIANGLES;
+        work.unlit_figures = if dark { trace::unlit(actors) } else { Vec::new() };
         work.smoke.clear();
         work.light.movers.clear();
         if frame.glow > 0.0 {
@@ -1742,6 +1750,9 @@ impl Renderer {
         if frame.shadows {
             if work.figures.len() + count(still) <= FIGURE_TRIANGLES {
                 work.figures.append(&mut trace::solids(still));
+                if shading {
+                    work.unlit_figures.append(&mut trace::unlit(still));
+                }
             }
             work.smoke.extend(actors.soft.iter().chain(&still.soft).filter_map(Glyph::smoke));
         }
@@ -1827,6 +1838,7 @@ impl Renderer {
             weather,
             shadows: look.shadows,
             glow: held_amount(look.glow_light, 8.0, 0.0),
+            glow_shadows: look.glow_shadows,
             height: scene.camera.target.z,
             ground: range.map_or(0.0, |_| scene.player.z),
             view: (window * 0.5 / scene.camera.pixels_per_unit()).min(Vec2::splat(40.0)),
@@ -2554,6 +2566,7 @@ mod tests {
                     shadows,
                     sun: Some(vec3(0.3, 0.4, 0.7)),
                     glow: 2.0,
+                    glow_shadows: phase % 2 == 1,
                     ..Default::default()
                 };
                 // Walking, and then still for the light to settle.
@@ -2565,6 +2578,9 @@ mod tests {
                     let mut eyes = Batch::default();
                     eyes.block(vec3(x, 8.5, 1.4), Vec3::splat(0.1), 0.0, vec3(1.0, 0.2, 0.9), Material::Glow);
                     work.light.movers = glow::glowing(&eyes);
+                    // As if some of the figure glowed, which wants a second tree; in the last phases none does.
+                    let glowing = if phase < 4 { 2 } else { 0 };
+                    work.unlit_figures = work.figures[glowing..].to_vec();
                     work.smoke.clone_from(&smoke);
                     work.run();
                 }

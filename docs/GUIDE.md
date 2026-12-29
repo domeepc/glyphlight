@@ -203,6 +203,7 @@ give the same picture but for a letter here and there; only `cpu` gives the same
 | `deep` | off | Bounced light in large spaces, see below |
 | `shafts` | 0.0 | The great light seen in dust, and lamps glowing in the air; 1 is usual, at most 4 |
 | `glow_light` | 1.0 | Light that every `Glow` surface gives off, 0 to 8; 0 is none, see below |
+| `glow_shadows` | off | Figures shadow the light of `Glow` surfaces too, see below |
 | `open` | none | A hole looked through into a hall, see below |
 | `lamps` | 6 | Lamps obeyed at once, see below. Set it at loading: a change drops all the light traced so far |
 | `plants` | off | Plants answer the wind's direction and are trodden down, see below |
@@ -351,8 +352,10 @@ Every surface of `Material::Glow` that is not black casts its own colour on what
 figures in `layers` alike; how strongly is `look.glow_light`. It is traced with the bounced light, so:
 
 - With `look.heights` the heights below count from that of what the camera looks at, not from 0.
-- Its shadows are as coarse as the probes (0.5 units) and only the static world casts them; glowing surfaces, glass and
-  paper let it pass. It lights nothing above about 3.6 units, and with `deep`, coarsely, to 35.
+- Its shadows are soft and as coarse as the probes (0.5 units). The static world casts them, and with
+  `look.glow_shadows` (`gly_set_glow_shadows`) figures too: those of the layers that throw shadows, but for their `Glow`
+  surfaces, and not onto what is within 0.35 units of them. A large `Glow` surface gives a faint one. Glowing surfaces,
+  glass and paper let the light pass. It lights nothing above about 3.6 units, and with `deep`, coarsely, to 35.
 - Without `deep` it is seen within 11.5 units of what the camera looks at.
 - A surface's light goes by its area and colour and fades to nothing within 16 units at most: a small eye is faint.
 - Glowing surfaces within a cell of 1 unit are one light. Where more than 64 lights reach one patch of 4 units, those in
