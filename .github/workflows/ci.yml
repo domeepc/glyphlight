@@ -54,3 +54,35 @@ jobs:
         with:
           name: shots
           path: shots
+  # A new version in Cargo.toml on main goes to crates.io once all of the above has passed. crates.io trusts this file
+  # by its name (crate settings, Trusted Publishing), so there is no token to keep.
+  publish:
+    needs: [linux, macos]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: See whether crates.io has this version
+        id: version
+        # Named, it also fails when the first half of a pipe does, as when crates.io does not answer.
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          versions=$(curl -sSf https://index.crates.io/gl/yp/glyphlight | jq -r .vers)
+          if grep -qxF "$version" <<< "$versions"; then new=false; else new=true; fi
+          echo "$version is new: $new"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+      - name: Build the package as it will be published
+        # Before there is a token, so that no build script can read it.
+        if: steps.version.outputs.new == 'true'
+        run: cargo package --locked
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.version.outputs.new == 'true'
+        id: auth
+      - if: steps.version.outputs.new == 'true'
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
