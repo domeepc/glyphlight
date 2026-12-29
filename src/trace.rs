@@ -7,7 +7,7 @@ use super::glow::{self, Emitter, Glow};
 use super::lamps::Lamps;
 use super::mesh::{Batch, Material, WATER_LEVEL};
 use super::probes::{self, Probes};
-use super::renderer::Lamp;
+use super::renderer::{Heights, Lamp};
 use super::shade::{Puff, Shade};
 use glam::{IVec2, UVec2, Vec2, Vec3, Vec3A, ivec2, uvec2, vec2, vec3};
 use std::f32::consts::TAU;
@@ -35,6 +35,36 @@ pub const TALL_SPAN: f32 = 64.0;
 /// The span that holds what stands `top` high.
 fn span_for(top: f32) -> f32 {
     if top > MOON_LOW + MOON_SPAN { TALL_SPAN } else { MOON_SPAN }
+}
+
+/// Past a range the map and the rays still reach this far, so that nothing lies on its very edge.
+const MARGIN: f32 = 2.0;
+/// With `Look::heights` the map lies at a height near the camera's target, in steps of this above the lowest point;
+/// it follows once the target is `ASTRAY` from it, and a step past `LEAPT_UP` is traced at once.
+const PLANE_STEP: f32 = 16.0;
+const ASTRAY: f32 = 12.0;
+const LEAPT_UP: f32 = 40.0;
+
+/// How the great light's map holds what it does: traced `toward` the light, it lies at the height `base`, and its
+/// heights run from `low` over `span`.
+#[derive(Clone, Copy)]
+pub(super) struct Plane {
+    pub toward: Vec3,
+    pub low: f32,
+    pub span: f32,
+    pub base: f32,
+}
+
+impl Plane {
+    /// Ground units the way to the light runs for each unit it climbs.
+    pub fn slant(&self) -> Vec2 {
+        self.toward.truncate() / self.toward.z
+    }
+
+    /// Where on the map `p` is seen from the light.
+    pub fn at(&self, p: Vec3) -> Vec2 {
+        p.truncate() - self.slant() * (p.z - self.base)
+    }
 }
 
 /// Stretches the heights of a map traced for the span `from` to the span `to`.
@@ -163,10 +193,19 @@ fn triangles(b: &Batch, of: impl Fn(f32) -> bool) -> Vec<Tri> {
 }
 
 /// Needles and leaves: one small triangle for each glyph that moves in the wind at these heights.
-fn leaves(b: &Batch, high: std::ops::Range<f32>) -> Vec<Tri> {
+fn leaves(b: &Batch, ground: Option<&Bvh>, high: std::ops::Range<f32>) -> Vec<Tri> {
+    let over = |p: Vec3| match ground {
+        None => p.z,
+        // How far over the ground under it, or all the way up where there is none.
+        Some(ground) => {
+            let mut far = f32::INFINITY;
+            ground.hit(p + Vec3::Z * 0.05, Vec3::NEG_Z, 0.0, &mut far);
+            far - 0.05
+        }
+    };
     b.glyphs
         .iter()
-        .filter(|g| g.sway > 0.0 && g.pos.z > high.start && g.pos.z <= high.end)
+        .filter(|g| g.sway > 0.0 && Some(over(g.pos)).is_some_and(|z| z > high.start && z <= high.end))
         .map(|g| {
             let turn = g.pos.x * 91.0 + g.pos.y * 57.0;
             let ab = vec3(turn.cos(), turn.sin(), 0.3) * g.size * 0.45;
@@ -399,6 +438,8 @@ pub(super) struct Part {
     /// What glows in it, not yet `lit`, and, if anything does, its solids that do not.
     glows: Vec<Emitter>,
     dark: Bvh,
+    /// What rays meet in place of the plane at height 0, with `Look::heights`.
+    ground: Bvh,
     /// The box round its share of the water.
     water: Option<(Vec3, Vec3)>,
     /// Where its ground lies under its water.
@@ -418,16 +459,26 @@ pub(super) const GLASS: u32 = 16;
 pub(super) const DARK: u32 = 32;
 
 impl Part {
-    pub(super) fn trees(&self) -> [(&Bvh, u32); 6] {
+    /// With `hills` its ground too, which then is all that the plane at height 0 is otherwise.
+    pub(super) fn trees(&self, hills: bool) -> [(&Bvh, u32); 7] {
+        static NONE: LazyLock<Bvh> = LazyLock::new(|| Bvh::new(Vec::new()));
+        let ground = if hills { &self.ground } else { &NONE };
         let solid = if self.glows.is_empty() { SOLID | DARK } else { SOLID };
         let rest = [(&self.crowns, CROWN), (&self.bushes, BUSH), (&self.paper, PAPER), (&self.glass, GLASS)];
         let [a, b, c, d] = rest;
-        [(&self.solids, solid), a, b, c, d, (&self.dark, DARK)]
+        [(&self.solids, solid), a, b, c, d, (&self.dark, DARK), (ground, SOLID | DARK)]
     }
 
     /// Its solids that do not glow.
     fn unlit(&self) -> &Bvh {
         if self.glows.is_empty() { &self.solids } else { &self.dark }
+    }
+
+    /// Tells leaves high and low by their height over the ground instead of over 0, for `Look::heights`.
+    pub(super) fn on_hills(&mut self, b: &Batch) {
+        let [crowns, bushes] =
+            [0.9..f32::INFINITY, 0.3..0.9].map(|high| Bvh::sorted(leaves(b, Some(&self.ground), high)));
+        (self.crowns, self.bushes) = (crowns, bushes);
     }
 
     pub(super) fn new(b: &Batch) -> Self {
@@ -444,7 +495,8 @@ impl Part {
             .chain(loose)
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
         let (paper, glass) = (made_of(b, Material::Paper), made_of(b, Material::Glass));
-        let (crowns, bushes) = (leaves(b, 0.9..f32::INFINITY), leaves(b, 0.3..0.9));
+        let (crowns, bushes) = (leaves(b, None, 0.9..f32::INFINITY), leaves(b, None, 0.3..0.9));
+        let ground = Bvh::sorted(made_of(b, Material::Ground));
         let [solids, crowns, bushes, paper, glass] = [solids(b), crowns, bushes, paper, glass].map(Bvh::sorted);
         let glows = glow::glowing(b);
         let dark = if glows.is_empty() {
@@ -455,7 +507,7 @@ impl Part {
             triangles(b, |m| m != shining && !passed.contains(&m))
         };
         let dark = Bvh::sorted(dark);
-        Self { solids, crowns, bushes, paper, glass, glows, dark, water, shore, lo, hi }
+        Self { solids, crowns, bushes, paper, glass, glows, dark, ground, water, shore, lo, hi }
     }
 
     /// Its shore near enough to `p` to be all that tells how damp the ground there is.
@@ -469,6 +521,12 @@ impl Part {
 fn wetness(banks: impl Iterator<Item = Vec2>, g: Vec2) -> u8 {
     let d = banks.fold(DAMP * DAMP, |d, p| d.min(p.distance_squared(g))).sqrt() / DAMP;
     ((1.0 - d * d * (3.0 - 2.0 * d)) * 255.0) as u8
+}
+
+/// The parts' ground trees, where rays have to meet the ground: with `hills`, which is `Look::heights`.
+fn ground_of(parts: &[Option<Part>], hills: bool) -> impl Iterator<Item = &Bvh> {
+    let parts = hills.then_some(parts.iter().flatten());
+    parts.into_iter().flatten().map(|p| &p.ground).filter(|t| !t.is_empty())
 }
 
 /// The window of a streamed world's map: which tiles of it, by slot, are behind.
@@ -541,8 +599,15 @@ pub struct Light {
     pub(super) lamps: Lamps,
     /// See `Look::shadows`.
     pub(super) shade: Shade,
-    /// What the heights of `moon` run over from `MOON_LOW`.
+    /// What the heights of `moon` run over from `low()`.
     pub(super) span: f32,
+    /// `Look::heights`, as held.
+    pub(super) range: Option<Heights>,
+    /// The height the moon's map lies at, and the one it is wished at. 0 without a range.
+    pub(super) base: f32,
+    wish_base: f32,
+    /// The height of the player, from which mist is measured. 0 without a range.
+    pub(super) ground: f32,
     /// RG: how far the first blocker is, BA: the first paper. The panes' rows, RG: how far the first pane is, BA: its
     /// `dye`.
     pub lantern: Vec<u8>,
@@ -561,7 +626,7 @@ pub struct Light {
     window: Option<Window>,
     /// The next map, the light it is for, and, of a whole map or one the GPU draws, how many of its texel rows are
     /// done. The GPU keeps its own map, and the one here is empty.
-    coming: Option<(Vec3, Vec<u8>, usize)>,
+    coming: Option<(Vec3, f32, Vec<u8>, usize)>,
 }
 
 impl Light {
@@ -572,14 +637,32 @@ impl Light {
     /// As `new`, with the great light `toward`, which must point well above the ground.
     /// With `gpu` the map's heights are left to it.
     pub(super) fn lit_from(chunks: &[(Vec2, Batch)], toward: Vec3, gpu: bool) -> Self {
+        Self::lit_within(chunks, toward, gpu, None)
+    }
+
+    /// `lit_from`, with `range` as `Look::heights`: the map is then a window, and nothing of it is traced yet.
+    pub(super) fn lit_within(chunks: &[(Vec2, Batch)], toward: Vec3, gpu: bool, range: Option<Heights>) -> Self {
         let mut parts: Vec<Option<Part>> = chunks.iter().map(|_| None).collect();
-        bands(&mut parts, 1, |i, o| o[0] = Some(Part::new(&chunks[i].1)));
+        bands(&mut parts, 1, |i, o| {
+            let mut part = Part::new(&chunks[i].1);
+            if range.is_some() {
+                part.on_hills(&chunks[i].1);
+            }
+            o[0] = Some(part);
+        });
 
         let far = chunks.iter().flat_map(|c| &c.1.vertices).fold(Vec2::ZERO, |m, v| m.max(v.pos.truncate()));
         let size = (far / (MOON_TEXEL * TILE as f32)).ceil().max(Vec2::ONE).as_uvec2() * TILE as u32;
         let lantern = vec![255; (LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize];
         let fresh = (0..parts.len()).collect();
         let mut light = Self { parts, fresh, lantern, size, toward, deep: Probes::deep(), gpu, ..Default::default() };
+        if range.is_some() {
+            if light.parts.iter().flatten().any(|p| !p.glass.is_empty()) {
+                light.glaze();
+            }
+            light.set_range(range);
+            return light;
+        }
         let top = light.top() - 0.1;
         light.span = span_for(top);
         // What stands tall throws its shadow past the last vertex, and the map must hold where it falls.
@@ -641,7 +724,7 @@ impl Light {
     /// Gives the maps the panes' rows, empty.
     fn glaze(&mut self) {
         if !std::mem::replace(&mut self.glazed, true) {
-            let maps = [Some(&mut self.moon), self.coming.as_mut().map(|c| &mut c.1)];
+            let maps = [Some(&mut self.moon), self.coming.as_mut().map(|c| &mut c.2)];
             maps.into_iter().flatten().for_each(|map| map.resize(map.len() * 2, 0));
             self.restart();
             // Theirs come with the next trace.
@@ -652,7 +735,7 @@ impl Light {
     /// The GPU's coming map is of another size or span now.
     fn restart(&mut self) {
         if let Some(coming) = self.coming.as_mut().filter(|_| self.gpu) {
-            coming.2 = 0;
+            coming.3 = 0;
         }
     }
 
@@ -668,12 +751,57 @@ impl Light {
         self.shading = Shading::default();
         (self.size, self.first, self.coming) = (UVec2::splat(WINDOW as u32), IVec2::ZERO, None);
         self.moon = vec![0; WINDOW * WINDOW * 4 * (1 + self.glazed as usize)];
-        self.span = MOON_SPAN;
+        self.span = self.span_over(0.0);
         self.deep = Probes::deep();
         self.lantern.resize((LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize, 255);
         if self.toward == Vec3::ZERO {
             self.toward = MOON;
         }
+    }
+
+    /// The lowest height the moon's map can hold, below any ground.
+    pub(super) fn low(&self) -> f32 {
+        self.range.map_or(MOON_LOW, |r| r.low - MARGIN)
+    }
+
+    /// The span of the map's heights for a world whose highest thing is `top` high.
+    fn span_over(&self, top: f32) -> f32 {
+        self.range.map_or_else(|| span_for(top), |r| r.high - r.low + 2.0 * MARGIN)
+    }
+
+    /// The map as it lies, or for the light and height on their way.
+    pub(super) fn plane(&self) -> Plane {
+        let span = if self.span > 0.0 { self.span } else { MOON_SPAN };
+        Plane { toward: self.toward, low: self.low(), span, base: self.base }
+    }
+
+    pub(super) fn coming_plane(&self) -> Plane {
+        let (toward, base) = self.coming.as_ref().map_or((self.toward, self.base), |c| (c.0, c.1));
+        Plane { toward, base, ..self.plane() }
+    }
+
+    /// Takes `Look::heights`. All that was traced is let go: the map becomes a window round the camera, empty.
+    pub(super) fn set_range(&mut self, range: Option<Heights>) {
+        self.range = range;
+        self.base = range.map_or(0.0, |_| self.low());
+        (self.wish_base, self.ground) = (self.base, 0.0);
+        self.stream();
+        (self.probes, self.shade) = Default::default();
+        self.lamps.stale(Vec3::NEG_INFINITY, Vec3::INFINITY);
+        // Their ground goes to the GPU, or leaves it.
+        self.fresh = (0..self.parts.len()).collect();
+    }
+
+    /// Wishes the map at a height near that of the camera's target.
+    pub(super) fn aim_height(&mut self, height: f32) {
+        if self.range.is_some() && (height - self.wish_base).abs() > ASTRAY {
+            self.wish_base = self.low() + ((height - self.low()) / PLANE_STEP).round() * PLANE_STEP;
+        }
+    }
+
+    /// The ground, where rays have to meet it: with a range.
+    fn grounds(&self) -> impl Iterator<Item = &Bvh> {
+        ground_of(&self.parts, self.range.is_some())
     }
 
     /// Everything but the leaves, paper and glass too.
@@ -683,13 +811,14 @@ impl Light {
             .flatten()
             .flat_map(|p| [&p.solids, &p.paper, &p.glass])
             .filter(|t| !t.tris.is_empty())
+            .chain(self.grounds())
             .collect()
     }
 
     /// What stops the great light.
     fn all_trees(&self) -> Vec<&Bvh> {
         let crowns = self.parts.iter().flatten().map(|p| &p.crowns);
-        self.parts.iter().flatten().flat_map(|p| [&p.solids, &p.paper]).chain(crowns).collect()
+        self.parts.iter().flatten().flat_map(|p| [&p.solids, &p.paper]).chain(crowns).chain(self.grounds()).collect()
     }
 
     fn panes(&self) -> Vec<&Bvh> {
@@ -701,9 +830,10 @@ impl Light {
         top_of(&self.all_trees()).max(top_of(&self.panes()))
     }
 
-    /// The top of the highest solid standing over a square of ground, 0 over none.
+    /// The top of the highest solid standing over a square of ground, 0 (or the lowest there is) over none.
     pub(super) fn top_over(&self, lo: Vec2, hi: Vec2) -> f32 {
-        reaching(&self.solid_trees(), lo, hi).iter().fold(0.0, |top, t| top.max(t.hi().z))
+        let none = self.range.map_or(0.0, |_| self.low());
+        reaching(&self.solid_trees(), lo, hi).iter().fold(none, |top, t| top.max(t.hi().z))
     }
 
     /// Puts a chunk in place `key`, or takes away what is there, and marks what of the light that changes.
@@ -730,13 +860,18 @@ impl Light {
 
     /// Marks the tiles that what stands in a box can shade, dampen or be mirrored in.
     fn soil(&mut self, lo: Vec3, hi: Vec3) {
+        let now = self.plane();
+        let planes = [Some(now), self.coming.as_ref().map(|_| self.coming_plane())];
         let Some(window) = &mut self.window else { return };
-        let top = hi.z.max(0.0);
-        let (mut back, mut on) = (SLANT * top, Vec2::ZERO);
-        for toward in [self.toward].into_iter().chain(self.coming.as_ref().map(|c| c.0)) {
-            let slant = toward.truncate() / toward.z * top;
-            (back, on) = (back.max(slant), on.max(-slant));
+        let (mut back, mut on) = (Vec2::ZERO, Vec2::ZERO);
+        for plane in planes.into_iter().flatten() {
+            // What the box, and all between it and the map's height, throws onto the map.
+            let slant = plane.slant();
+            let (under, over) = (slant * (lo.z - plane.base).min(0.0), slant * (hi.z - plane.base).max(0.0));
+            (back, on) = (back.max(under).max(over), on.max(-under).max(-over));
         }
+        // What is mirrored in the water, up to the top of the box.
+        back = back.max(SLANT * hi.z.max(0.0));
         let tile = |p: Vec2| (p / (TILE as f32 * MOON_TEXEL)).floor().as_ivec2();
         let first = self.first / TILE as i32;
         let from = tile(lo.truncate() - back - DAMP).max(first);
@@ -765,7 +900,7 @@ impl Light {
             for slot in 0..window.dirty.len() {
                 if tile_in(slot, old) != tile_in(slot, new) {
                     put_tile(&mut self.moon, slot, &blank, 0..4);
-                    if let Some((_, map, _)) = &mut self.coming {
+                    if let Some((_, _, map, _)) = &mut self.coming {
                         match self.gpu {
                             true => self.shading.coming.push(slot),
                             false => put_tile(map, slot, &blank, 0..4),
@@ -806,13 +941,13 @@ impl Light {
                 let origin = tile_in(*slot, first) * TILE as i32;
                 self.soak(origin, texels, TILE);
                 if !self.gpu {
-                    shade_tile((&all, &panes), self.toward, self.span, origin, texels);
+                    shade_tile((&all, &panes), self.plane(), origin, texels);
                 }
             });
             for (slot, texels) in &tiles {
                 put_tile(&mut self.moon, *slot, texels, 0..4);
                 // The coming light's map takes what does not depend on the light; its heights are traced after.
-                if let (Some((_, map, _)), Some(window)) = (&mut self.coming, &mut self.window)
+                if let (Some((_, _, map, _)), Some(window)) = (&mut self.coming, &mut self.window)
                     && !self.gpu
                 {
                     put_tile(map, *slot, texels, 2..4);
@@ -858,11 +993,6 @@ impl Light {
     pub(super) fn filled(&self) -> Option<Vec<usize>> {
         let blank = &self.window.as_ref()?.blank;
         blank.contains(&true).then(|| (0..blank.len()).filter(|&s| !blank[s]).collect())
-    }
-
-    /// Toward what the coming map is drawn for.
-    pub(super) fn coming_toward(&self) -> Vec3 {
-        self.coming.as_ref().map_or(self.toward, |c| c.0)
     }
 
     /// Writes into B and A of a tile of `texels`, `stride` to a row, from the world texel `origin`: whether the water
@@ -915,40 +1045,42 @@ impl Light {
         let (trees, first) =
             if panes { (self.panes(), first - self.size.y as usize) } else { (self.all_trees(), first) };
         let top = top_of(&trees);
-        let (width, span) = (self.size.x as usize, self.span);
+        let width = self.size.x as usize;
+        let plane = Plane { toward, ..self.plane() };
         bands(texels, width * STRIP * 4, |strip, texels| {
-            shade(&trees, toward, (top, span), ivec2(0, (first + strip * STRIP) as i32), width, texels, panes);
+            shade(&trees, plane, top, ivec2(0, (first + strip * STRIP) as i32), width, texels, panes);
         });
     }
 
     /// `turn_to` for a window: true when `moon` is a new map. A leap is traced here and now.
     fn turn_window(&mut self, wish: Vec3, at_once: bool) -> bool {
         let off = self.toward.angle_between(wish);
-        if off > LEAPT || (at_once && off > MOVED) {
-            (self.toward, self.coming, self.shading) = (wish, None, Shading::default());
+        let rise = (self.wish_base - self.base).abs();
+        if off > LEAPT || rise > LEAPT_UP || (at_once && (off > MOVED || rise > 0.0)) {
+            (self.toward, self.base, self.coming, self.shading) = (wish, self.wish_base, None, Shading::default());
             if let Some(window) = &mut self.window {
                 window.dirty.fill(true);
             }
             self.trace_tiles(Vec2::ZERO, true);
             return true;
         }
-        if self.coming.is_none() && off <= MOVED {
+        if self.coming.is_none() && off <= MOVED && rise == 0.0 {
             return false;
         }
         if self.gpu {
             return self.turn_on_gpu(wish);
         }
-        let (toward, mut map, row) = self.coming.take().unwrap_or_else(|| {
+        let (toward, base, mut map, row) = self.coming.take().unwrap_or_else(|| {
             if let Some(window) = &mut self.window {
                 window.done.fill(false);
             }
-            (wish, self.moon.clone(), 0)
+            (wish, self.wish_base, self.moon.clone(), 0)
         });
+        let plane = Plane { toward, base, ..self.plane() };
         let Some(done) = self.window.as_ref().map(|w| &w.done) else { return false };
         let first = self.first / TILE as i32;
         let behind: Vec<usize> = (0..done.len()).filter(|&s| !done[s]).collect();
         let (all, panes) = (self.all_trees(), self.panes());
-        let span = self.span;
         let begun = Instant::now();
         let mut traced = 0;
         for slots in behind.chunks(WORKERS.len() + 1) {
@@ -958,7 +1090,7 @@ impl Light {
             let mut tiles: Vec<(usize, Vec<u8>)> = slots.iter().map(|&s| (s, vec![0; self.tile_bytes()])).collect();
             bands(&mut tiles, 1, |_, tile| {
                 let (slot, texels) = &mut tile[0];
-                shade_tile((&all, &panes), toward, span, tile_in(*slot, first) * TILE as i32, texels);
+                shade_tile((&all, &panes), plane, tile_in(*slot, first) * TILE as i32, texels);
             });
             tiles.iter().for_each(|(slot, texels)| put_tile(&mut map, *slot, texels, 0..2));
             traced += slots.len();
@@ -967,24 +1099,24 @@ impl Light {
             behind[..traced].iter().for_each(|&s| window.done[s] = true);
         }
         if traced < behind.len() {
-            self.coming = Some((toward, map, row));
+            self.coming = Some((toward, base, map, row));
             return false;
         }
-        (self.toward, self.moon) = (toward, map);
+        (self.toward, self.base, self.moon) = (toward, base, map);
         true
     }
 
     /// Hands the GPU the next rows of the coming map, and with the last of them that map. Never a new `moon`.
     fn turn_on_gpu(&mut self, wish: Vec3) -> bool {
-        let (toward, map, row) = self.coming.take().unwrap_or_else(|| (wish, Vec::new(), 0));
+        let (toward, base, map, row) = self.coming.take().unwrap_or_else(|| (wish, self.wish_base, Vec::new(), 0));
         let rows = self.size.y as usize * (1 + self.glazed as usize);
         let next = rows.min(row + SHADED.div_ceil(self.size.x as usize));
         let from = self.shading.rows.map_or(row, |r| r.0.min(row));
         self.shading.rows = Some((from, next));
         if next < rows {
-            self.coming = Some((toward, map, next));
+            self.coming = Some((toward, base, map, next));
         } else {
-            (self.toward, self.shading.turned) = (toward, true);
+            (self.toward, self.base, self.shading.turned) = (toward, base, true);
             if let Some(window) = &mut self.window {
                 window.blank.fill(false);
             }
@@ -1021,7 +1153,7 @@ impl Light {
             }
             return self.turn_on_gpu(wish);
         }
-        let (toward, mut map, mut row) = self.coming.take().unwrap_or_else(|| (wish, self.moon.clone(), 0));
+        let (toward, base, mut map, mut row) = self.coming.take().unwrap_or_else(|| (wish, 0.0, self.moon.clone(), 0));
         let (width, half) = (self.size.x as usize * 4, self.size.y as usize);
         let rows = map.len() / width;
         // A strip for each thread, again and again until the time is spent.
@@ -1034,7 +1166,7 @@ impl Light {
             row = next;
         }
         if row < rows {
-            self.coming = Some((toward, map, row));
+            self.coming = Some((toward, base, map, row));
             return false;
         }
         (self.toward, self.moon) = (toward, map);
@@ -1045,11 +1177,14 @@ impl Light {
     /// the ground or the water. True is the water.
     pub(super) fn lands(&self, from: Vec3, dir: Vec3) -> (f32, bool) {
         let to = |level: f32| (from.z - level) / -dir.z;
-        let ground = (from + dir * to(0.0)).truncate();
+        // Without a range the ground is the plane at height 0; with one it is among the trees below.
+        let (level, floor) = self.range.map_or((0.0, 0.0), |_| (WATER_LEVEL, self.low()));
+        let ground = (from + dir * to(level)).truncate();
         let over = |w: &(Vec3, Vec3)| w.0.truncate().cmple(ground).all() && w.1.truncate().cmpge(ground).all();
         // Water lies under the dry ground too, as in `solid.frag`.
-        let water = self.parts.iter().flatten().filter_map(|p| p.water).find(over).filter(|_| self.damp(ground) > 0.9);
-        let floor = to(water.map_or(0.0, |w| w.0.z));
+        let water = self.parts.iter().flatten().filter_map(|p| p.water).find(over);
+        let water = water.filter(|w| (self.range.is_none() || from.z > w.0.z) && self.damp(ground) > 0.9);
+        let floor = to(water.map_or(floor, |w| w.0.z));
         let mut far = floor;
         for t in self.solid_trees() {
             t.hit(from, dir, 0.0, &mut far);
@@ -1084,6 +1219,7 @@ impl Light {
             .map(|p| &p.solids)
             // Past his hand and the glass.
             .map(|t| (t, 0.2))
+            .chain(ground_of(&self.parts, self.range.is_some()).map(|t| (t, 0.2)))
             .chain([(figures, CARRIED)])
             .filter(|(t, _)| near(t))
             .collect();
@@ -1095,17 +1231,27 @@ impl Light {
         self.lantern.resize(size * (1 + self.glazed as usize), 255);
         self.lantern.fill(255);
         let (map, panes) = self.lantern.split_at_mut(size);
-        cast(map, from, radius, LANTERN_FAR, &solid, 0);
-        cast(map, from, radius, LANTERN_FAR, &paper, 2);
-        cast(panes, from, radius, LANTERN_FAR, &glass, PANES);
+        let flat = self.range.is_none();
+        cast(map, flat, from, radius, LANTERN_FAR, &solid, 0);
+        cast(map, flat, from, radius, LANTERN_FAR, &paper, 2);
+        cast(panes, flat, from, radius, LANTERN_FAR, &glass, PANES);
     }
 
     /// Brings the lamps' maps up to `time`, see `Lamps::update`.
-    pub(super) fn trace_lamps(&mut self, lamps: &[Lamp], figures: &Bvh, centre: Vec2, time: f32) {
-        let solid: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).collect();
+    pub(super) fn trace_lamps(&mut self, lamps: &[Lamp], figures: &Bvh, centre: Vec3, time: f32) {
+        let height = self.range.map(|_| centre.z);
+        let centre = centre.truncate();
+        let solid: Vec<&Bvh> = self
+            .parts
+            .iter()
+            .flatten()
+            .map(|p| &p.solids)
+            .chain(ground_of(&self.parts, self.range.is_some()))
+            .collect();
         let paper: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.paper).collect();
         let glass: Option<Vec<&Bvh>> = self.glazed.then_some(self.parts.iter().flatten().map(|p| &p.glass).collect());
         self.lamps.gpu = self.gpu;
+        self.lamps.height = height;
         self.lamps.update(lamps, (&solid, &paper, glass.as_deref()), figures, centre, time);
     }
 
@@ -1123,23 +1269,31 @@ impl Light {
         let bushes = self.parts.iter().flatten().map(|p| &p.bushes);
         let trees: Vec<&Bvh> = self.all_trees().into_iter().chain(bushes).filter(|t| !t.is_empty()).collect();
         shade.gpu = self.gpu;
+        shade.hills = self.range.is_some();
         shade.look_round(&trees, centre, at_once);
         shade.fill_air(figures, centre.truncate());
-        shade.fill_cast(figures, smoke, centre.truncate(), self.toward, self.span.max(MOON_SPAN));
+        let plane = self.plane();
+        shade.fill_cast(figures, smoke, self.cast_centre(centre.truncate()), plane);
         let lit = (lantern.1 > 0.0).then_some((0, lantern.0, LANTERN_FAR));
         let lights: Vec<_> = lit.into_iter().chain(self.lamps.stand()).collect();
         shade.fill_veils(smoke, &lights, 1 + super::lamps::MOST);
         self.shade = shade;
     }
 
+    /// The middle of the figures' own map, which lies at the height of the great light's: where on it what is at the
+    /// player's height round `centre` is seen.
+    pub(super) fn cast_centre(&self, centre: Vec2) -> Vec2 {
+        self.plane().at(centre.extend(self.ground))
+    }
+
     /// The first thing met on the straight way between two points: where, the way its face looks, and whether it is
-    /// water. The ground is the plane at height 0.
+    /// water. The ground is the plane at height 0, or with a range its triangles.
     pub(super) fn meets(&self, from: Vec3, to: Vec3) -> Option<(Vec3, Vec3, bool)> {
         let (lo, hi) = (from.min(to), from.max(to));
         let dir = to - from;
         let mut far = 1.0;
         let mut met = None;
-        for t in self.parts.iter().flatten().flat_map(|p| [&p.solids, &p.paper, &p.glass]) {
+        for t in self.parts.iter().flatten().flat_map(|p| [&p.solids, &p.paper, &p.glass]).chain(self.grounds()) {
             if !t.is_empty() && t.lo().cmple(hi).all() && t.hi().cmpge(lo).all() {
                 met = t.hit(from, dir, 0.0, &mut far).or(met);
             }
@@ -1153,18 +1307,21 @@ impl Light {
         }
         let ground = to.truncate();
         let water = self.damp(ground) > 0.9;
+        if !water && self.range.is_some() {
+            return None;
+        }
         let level = if water { WATER_LEVEL } else { 0.0 };
         (to.z <= level && from.z >= level).then(|| (from + dir * ((from.z - level) / -dir.z), Vec3::Z, water))
     }
 
     /// Takes the span that holds the tallest thing loaded, true when `moon` is rewritten for it.
     pub(super) fn fit_span(&mut self) -> bool {
-        let span = span_for(self.top() - 0.1);
+        let span = self.span_over(self.top() - 0.1);
         if span == self.span || self.span == 0.0 {
             return false;
         }
         respan(&mut self.moon, self.span, span);
-        if let Some((_, map, _)) = &mut self.coming {
+        if let Some((_, _, map, _)) = &mut self.coming {
             respan(map, self.span, span);
         }
         self.restart();
@@ -1177,25 +1334,25 @@ impl Light {
         if self.size == UVec2::ZERO {
             return 1.0;
         }
-        let at = ((p.truncate() - self.toward.truncate() / self.toward.z * p.z) / MOON_TEXEL).floor().as_ivec2();
+        let at = (self.plane().at(p) / MOON_TEXEL).floor().as_ivec2();
         let from = at - self.first;
         if from.min_element() < 0 || from.cmpge(self.size.as_ivec2()).any() {
             return 1.0;
         }
         let texel = &self.moon[self.byte(at)..];
-        let low = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * self.span + MOON_LOW;
+        let low = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * self.span + self.low();
         ((p.z - low + 0.3) / 0.24).clamp(0.0, 1.0)
     }
 
     /// The colour in which the great light comes to `p`, white but where it has come through a pane.
     fn stained(&self, p: Vec3) -> Vec3 {
-        let at = ((p.truncate() - self.toward.truncate() / self.toward.z * p.z) / MOON_TEXEL).floor().as_ivec2();
+        let at = (self.plane().at(p) / MOON_TEXEL).floor().as_ivec2();
         let from = at - self.first;
         if !self.glazed || from.min_element() < 0 || from.cmpge(self.size.as_ivec2()).any() {
             return Vec3::ONE;
         }
         let texel = &self.moon[self.moon.len() / 2 + self.byte(at)..];
-        let pane = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * self.span + MOON_LOW;
+        let pane = u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0 * self.span + self.low();
         if p.z < pane - 0.18 { dyed([texel[2], texel[3]]) } else { Vec3::ONE }
     }
 
@@ -1208,14 +1365,14 @@ impl Light {
 
     /// This frame's probes round `centre`, lit by the lantern as last traced. RGBA, see `probes`.
     pub fn trace_probes(&mut self, centre: Vec2, lamp: (Vec3, f32, Vec3), time: f32) -> &[u8] {
-        self.trace_blocks(centre, lamp, time, None)
+        self.trace_blocks((centre, 0.0), lamp, time, None)
     }
 
     /// `trace_probes`, and with `sun` (the colour of what comes straight from the great light) the coarse block too
     /// and the great light's own bounce in both.
     pub(super) fn trace_blocks(
         &mut self,
-        centre: Vec2,
+        (centre, height): (Vec2, f32),
         lamp: (Vec3, f32, Vec3),
         time: f32,
         sun: Option<Vec3>,
@@ -1226,7 +1383,10 @@ impl Light {
         // The GPU relights from the hits; here only the open sky is eased.
         let (lamp, sun) = if self.gpu { ((lamp.0, 0.0, lamp.2), sun.map(|_| Vec3::ZERO)) } else { (lamp, sun) };
         let moved = std::mem::take(&mut self.moved);
-        let trees = self.solid_trees();
+        let trees: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).filter(|t| !t.is_empty()).collect();
+        // With them the paper and the glass, as the probes have always had.
+        let thin = self.parts.iter().flatten().flat_map(|p| [&p.paper, &p.glass]).filter(|t| !t.is_empty());
+        let trees: Vec<&Bvh> = trees.into_iter().chain(thin).collect();
         let lamps = self.lamps.lit();
         // What reaches one hit from all but the lantern.
         let others = |at: Vec3, normal: Vec3| {
@@ -1244,15 +1404,23 @@ impl Light {
         let still = self.parts.iter().flatten().flat_map(|p| &p.glows);
         let emitters: Vec<Emitter> =
             still.chain(&self.movers).filter(|_| strength > 0.0).map(|e| e.lit(strength)).collect();
-        let dark: Vec<&Bvh> = self.parts.iter().flatten().map(Part::unlit).filter(|t| !t.is_empty()).collect();
+        let ground: Vec<&Bvh> = self.grounds().collect();
+        let dark = self.parts.iter().flatten().map(Part::unlit).filter(|t| !t.is_empty());
+        let dark: Vec<&Bvh> = dark.chain(ground.iter().copied()).collect();
+        let land = self.range.map(|_| (height, ground.as_slice()));
         let glow = Glow { emitters: &emitters, dark: &dark, moved };
-        probes.update_with(&trees, &self.lantern, centre, lamp, (others, glow), time);
+        probes.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));
         if sun.is_some() {
-            deep.update_with(&trees, &self.lantern, centre, lamp, (others, glow), time);
+            deep.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));
         }
-        drop((trees, dark));
+        drop((trees, dark, ground));
         (self.probes, self.deep) = (probes, deep);
         &self.probes.texels
+    }
+
+    /// The height of the lowest layer of the fine block of probes.
+    pub(super) fn floor(&self) -> f32 {
+        self.probes.floor
     }
 
     /// The fine block and the coarse.
@@ -1283,8 +1451,9 @@ impl Light {
             return None;
         }
         let (lo, hi) = (figures.lo(), figures.hi());
-        let slant = self.toward.truncate() / self.toward.z;
-        let (a, b) = (slant * lo.z, slant * hi.z);
+        let slant = self.plane().slant();
+        let (a, b) = (slant * (lo.z - self.base), slant * (hi.z - self.base));
+        let about = self.cast_centre(about);
         let min = (lo.truncate() - a.max(b)).max(about - reach);
         let max = (hi.truncate() - a.min(b)).min(about + reach);
         let end = self.first + self.size.as_ivec2();
@@ -1299,6 +1468,7 @@ impl Light {
     pub(super) fn patches(&self, rect: (IVec2, UVec2), figures: Option<&Bvh>) -> Vec<((UVec2, UVec2), Vec<u8>)> {
         let top = figures.map_or(0.0, |f| f.hi().z + 0.1);
         let mut parts = Vec::new();
+        let plane = self.plane();
         for (first, place, size) in self.parts_of(rect) {
             let wide = size.x as usize;
             let mut out = Vec::with_capacity((size.element_product() * 4) as usize);
@@ -1309,7 +1479,7 @@ impl Light {
                 bands(&mut out, wide * 4, |y, row| {
                     for (x, texel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let g = ((first + ivec2(x as i32, y as i32)).as_vec2() + 0.5) * MOON_TEXEL;
-                        let cast = sixteen((height(&[figures], g, top, self.toward) - MOON_LOW) / self.span);
+                        let cast = sixteen((height(&[figures], g, top, plane) - plane.low) / plane.span);
                         if cast > [texel[0], texel[1]] {
                             texel[..2].copy_from_slice(&cast);
                         }
@@ -1375,7 +1545,7 @@ impl Light {
         }
         bands(&mut tiles, 1, |_, tile| {
             let (slot, texels) = &mut tile[0];
-            shade_tile((&all, &panes), self.toward, self.span, tile_in(*slot, first) * TILE as i32, texels);
+            shade_tile((&all, &panes), self.plane(), tile_in(*slot, first) * TILE as i32, texels);
         });
         tiles.iter().for_each(|(slot, texels)| put_tile(&mut moon, *slot, texels, 0..2));
         (moon, settled)
@@ -1432,7 +1602,16 @@ pub(super) const PANES: usize = 4;
 
 /// Pulls the distances in `channel` of a map round `from`, 1.0 being `scale`, in to whatever of `trees` lies
 /// nearer and within `radius`. Each tree goes with how near a hit may be.
-pub(super) fn cast(map: &mut [u8], from: Vec3, radius: f32, scale: f32, trees: &[(&Bvh, f32)], channel: usize) {
+/// With `flat` nothing lies under height 0.
+pub(super) fn cast(
+    map: &mut [u8],
+    flat: bool,
+    from: Vec3,
+    radius: f32,
+    scale: f32,
+    trees: &[(&Bvh, f32)],
+    channel: usize,
+) {
     if trees.is_empty() {
         return;
     }
@@ -1444,7 +1623,7 @@ pub(super) fn cast(map: &mut [u8], from: Vec3, radius: f32, scale: f32, trees: &
             let dir = lantern_ray_of(i % width, band * 4 + i / width, size);
             let held = u16::from_be_bytes([texel[channel], texel[channel + 1]]);
             // Nothing lies under the ground.
-            let mut far = if dir.z < 0.0 { radius.min((from.z + 0.3) / -dir.z) } else { radius };
+            let mut far = if flat && dir.z < 0.0 { radius.min((from.z + 0.3) / -dir.z) } else { radius };
             if held < u16::MAX {
                 far = far.min(held as f32 / 65535.0 * scale);
             }
@@ -1471,38 +1650,33 @@ fn top_of(trees: &[&Bvh]) -> f32 {
 }
 
 /// `shade` for one tile and, where it has them, its panes.
-fn shade_tile((all, panes): (&[&Bvh], &[&Bvh]), toward: Vec3, span: f32, origin: IVec2, texels: &mut [u8]) {
+fn shade_tile((all, panes): (&[&Bvh], &[&Bvh]), plane: Plane, origin: IVec2, texels: &mut [u8]) {
     let (map, stains) = texels.split_at_mut(TILE * TILE * 4);
-    shade(all, toward, (top_of(all), span), origin, TILE, map, false);
-    shade(panes, toward, (top_of(panes), span), origin, TILE, stains, true);
+    shade(all, plane, top_of(all), origin, TILE, map, false);
+    shade(panes, plane, top_of(panes), origin, TILE, stains, true);
 }
 
 /// Writes into the RG of `texels`, rows of `width` from the world texel `origin`, how low the light reaches from
 /// `toward`, past `trees` none of which is higher than `top`. For `panes`, their height and `dye`, or 0 where none is.
 /// shortcut: light that comes through several panes takes the colour of the first; multiply them if that is seen.
-fn shade(
-    trees: &[&Bvh],
-    toward: Vec3,
-    (top, span): (f32, f32),
-    origin: IVec2,
-    width: usize,
-    texels: &mut [u8],
-    panes: bool,
-) {
-    let to_light = toward.normalize();
-    let shift = (to_light / to_light.z * top).truncate();
+fn shade(trees: &[&Bvh], plane: Plane, top: f32, origin: IVec2, width: usize, texels: &mut [u8], panes: bool) {
+    let to_light = plane.toward.normalize();
+    let slant = (to_light / to_light.z).truncate();
+    let shift = slant * (top - plane.base);
+    // The ray also runs on below the map's height. Without a range that is under the ground, where nothing is.
+    let under = if plane.base == 0.0 && plane.low == MOON_LOW { Vec2::ZERO } else { slant * (plane.low - plane.base) };
     let rows = texels.len() / (width * 4);
     for tile in 0..width / TILE {
         let lo = (origin + ivec2((tile * TILE) as i32, 0)).as_vec2() * MOON_TEXEL;
         let hi = lo + vec2(TILE as f32, rows as f32) * MOON_TEXEL;
         // Trees in the slanted column over this piece.
-        let near = reaching(trees, lo.min(lo + shift), hi.max(hi + shift));
+        let near = reaching(trees, lo + shift.min(under).min(Vec2::ZERO), hi + shift.max(under).max(Vec2::ZERO));
         for y in 0..rows {
             for x in 0..TILE {
                 let g = lo + (vec2(x as f32, y as f32) + 0.5) * MOON_TEXEL;
-                let (height, met) = met_at(&near, g, top, toward);
+                let (height, met) = met_at(&near, g, top, plane);
                 let texel = &mut texels[(y * width + tile * TILE + x) * 4..][..4];
-                let low = sixteen((height - MOON_LOW) / span);
+                let low = sixteen((height - plane.low) / plane.span);
                 match met {
                     Some(pane) if panes => texel.copy_from_slice(&[low, dye(pane.color)].concat()),
                     None if panes => texel.fill(0),
@@ -1513,16 +1687,16 @@ fn shade(
     }
 }
 
-/// The height the light from `toward` first meets something on its way down past `top` to the ground at `g`.
-pub(super) fn height(trees: &[&Bvh], g: Vec2, top: f32, toward: Vec3) -> f32 {
-    met_at(trees, g, top, toward).0
+/// The height the light first meets something on its way down past `top` to `g` on the map, and on to its lowest.
+pub(super) fn height(trees: &[&Bvh], g: Vec2, top: f32, plane: Plane) -> f32 {
+    met_at(trees, g, top, plane).0
 }
 
 /// `height`, and what is met there.
-fn met_at<'a>(trees: &[&'a Bvh], g: Vec2, top: f32, toward: Vec3) -> (f32, Option<&'a Tri>) {
-    let to_moon = toward.normalize();
-    let from = g.extend(0.0) + to_moon / to_moon.z * top;
-    let mut far = (top - MOON_LOW) / to_moon.z;
+fn met_at<'a>(trees: &[&'a Bvh], g: Vec2, top: f32, plane: Plane) -> (f32, Option<&'a Tri>) {
+    let to_moon = plane.toward.normalize();
+    let from = g.extend(plane.base) + to_moon / to_moon.z * (top - plane.base);
+    let mut far = (top - plane.low) / to_moon.z;
     let met = trees.iter().fold(None, |met, t| t.hit(from, -to_moon, 0.0, &mut far).or(met));
     (top - far * to_moon.z, met)
 }
@@ -1587,6 +1761,36 @@ mod tests {
         assert!((seen(0) - 4.5).abs() < 0.05, "{}", seen(0));
         assert_eq!(seen(LANTERN_SIZE.x as usize / 4), LANTERN_FAR);
         assert_eq!(seen(LANTERN_SIZE.x as usize / 2), LANTERN_FAR);
+    }
+
+    #[test]
+    fn a_range_holds_both_its_ends_and_streams_round_the_camera() {
+        let range = Heights { low: -200.0, high: 300.0 };
+        let mut b = Batch::default();
+        b.sheet(Vec2::ZERO, 16.0, 16, Material::Ground, |_| (-200.0, Vec3::ONE));
+        b.block(vec3(8.0, 8.0, 299.0), vec3(1.0, 1.0, 0.5), 0.0, Vec3::ONE, Material::Wood);
+        let mut light = Light::lit_within(&[(Vec2::ZERO, b)], MOON, false, Some(range));
+        assert_eq!((light.span, light.low(), light.base), (504.0, -202.0, -202.0));
+        light.aim_height(-200.0);
+        assert!(light.base == -202.0, "near enough to stay");
+        light.aim_height(299.0);
+        assert!(light.turn_to(MOON, false) && (light.base - 299.0).abs() <= PLANE_STEP);
+        // Under the block, down its light's way to the ground far below; and on the ground beside, which is not.
+        let under = vec3(8.0, 8.0, 298.5) - MOON / MOON.z * 3.0;
+        assert_eq!(light.sunlit(under), 0.0);
+        assert_eq!(light.sunlit(vec3(8.0, 8.0, 300.0)), 1.0);
+        light.aim_height(-200.0);
+        light.turn_to(MOON, true);
+        let shadow = vec3(8.0, 8.0, 298.5) - MOON / MOON.z * 498.5;
+        light.follow(shadow.truncate());
+        light.trace_tiles(shadow.truncate(), true);
+        assert_eq!(light.sunlit(shadow), 0.0, "the block's shadow, 500 below it");
+        assert_eq!(light.sunlit(shadow + vec3(6.0, -6.0, 0.0)), 1.0, "the ground does not shade itself");
+        // Drops and particles land on the ground where it is, and on nothing at height 0.
+        let (far, water) = light.lands(vec3(3.0, 3.0, 10.0), Vec3::NEG_Z);
+        assert!((far - 210.0).abs() < 0.01 && !water, "{far}");
+        assert!(light.meets(vec3(3.0, 3.0, 1.0), vec3(3.0, 3.0, -1.0)).is_none());
+        assert!(light.meets(vec3(3.0, 3.0, -199.0), vec3(3.0, 3.0, -201.0)).is_some());
     }
 
     #[test]

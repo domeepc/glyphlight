@@ -3,7 +3,7 @@
 //! results, so that only one of the two ever holds it.
 use super::fog;
 use super::profile::{COUNT, Stage};
-use super::renderer::{Lamp, Weather};
+use super::renderer::{Heights, Lamp, Weather};
 use super::shade::Puff;
 use super::trace::{Bvh, Light, Tri};
 use super::weather::Drops;
@@ -41,6 +41,8 @@ pub struct Frame {
     /// `Look::shadows`, and the height of what the camera looks at.
     pub shadows: bool,
     pub height: f32,
+    /// The player's height with `Look::heights`, else 0: what mist is measured from.
+    pub ground: f32,
     /// `Look::glow_light`.
     pub glow: f32,
     /// `Look::deep`: the colour of what comes straight from the great light, to be bounced.
@@ -109,6 +111,15 @@ impl Work {
         self.rects = [None; 2];
     }
 
+    /// Takes `Look::heights`, and drops what was traced without them.
+    pub fn set_range(&mut self, range: Option<Heights>) {
+        self.light.set_range(range);
+        (self.frame, self.shaded, self.redrawn) = (None, None, false);
+        self.patches.clear();
+        self.rects = [None; 2];
+        self.mist.forget();
+    }
+
     /// Lets go of the light so far, or after a cut the last picture's would fade out over the new one.
     pub fn forget(&mut self) {
         self.light.forget();
@@ -128,6 +139,8 @@ impl Work {
             at = Instant::now();
         };
         self.light.glow_light = frame.glow;
+        self.light.ground = frame.ground;
+        self.light.aim_height(frame.height);
         // Before the figures, whose shadows lie on whichever map this leaves.
         let at_once = std::mem::take(&mut self.at_once);
         self.redrawn |= self.light.fit_span();
@@ -160,9 +173,9 @@ impl Work {
         if radius > 0.0 {
             lap(Stage::Mist);
         }
-        self.light.trace_lamps(&self.lamps, &figures, centre, time);
+        self.light.trace_lamps(&self.lamps, &figures, centre.extend(frame.height), time);
         lap(Stage::Lamps);
-        self.light.trace_blocks(centre, (from, radius, colour), time, frame.sun);
+        self.light.trace_blocks((centre, frame.height), (from, radius, colour), time, frame.sun);
         lap(Stage::Probes);
         // Put back the wood where figures stood, then shade where they stand now, unless they have a map of their own.
         let now = self.light.shadowed(&figures, centre, SHADOW_REACH).filter(|_| !frame.shadows);

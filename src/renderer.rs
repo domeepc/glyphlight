@@ -175,6 +175,25 @@ pub struct Look {
     /// figures, thrown by `Layers::still` and smoke too, and corners, eaves and what a figure stands on darker in the
     /// light from all round. The pure black that is painted at a figure's feet is then left out.
     pub shadows: bool,
+    /// The lowest and highest point of the game's map: everything between them is lit, shaded and drawn right,
+    /// however high it lies. The ground is then the triangles of `Material::Ground`, not the plane at height 0,
+    /// and the great light's map follows the camera as with `Renderer::add`. None keeps every rule for a world that
+    /// stands on 0 and is no more than 62 high. Water stays at `mesh::WATER_LEVEL`. Change it as seldom as you can:
+    /// all the light is traced anew. A range that is not two finite numbers, `low` below `high`, is none.
+    pub heights: Option<Heights>,
+}
+
+/// See `Look::heights`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Heights {
+    pub low: f32,
+    pub high: f32,
+}
+
+impl Heights {
+    pub(crate) fn held(self) -> Option<Self> {
+        ((self.high - self.low).is_finite() && self.low < self.high).then_some(self)
+    }
 }
 
 /// How what is in `Layers::actors`, `still` and `close` is shown. The default changes nothing.
@@ -335,6 +354,7 @@ impl Default for Look {
             open: Open::default(),
             plants: false,
             shadows: false,
+            heights: None,
         }
     }
 }
@@ -436,8 +456,11 @@ pub(super) struct Uniforms {
     pub(super) plants: [f32; 4],
     /// Where plants are pressed down, and how far.
     pub(super) treads: [[f32; 4]; TREADS],
-    /// `Look::shadows`, and the height of the lowest layer of air.
+    /// `Look::shadows`, and the height of the lowest layer of air, of the probes and of the coarse ones.
     pub(super) shade: [f32; 4],
+    /// The lowest height `u_moon` can hold, the height it lies at, what fixed steps in depth are scaled by, and the
+    /// height that mist is measured from.
+    pub(super) span: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -467,13 +490,20 @@ impl Piece {
         let reeds = batch.glyphs.iter().filter(|g| part.damp(g.pos.truncate()) > EDGE).copied().collect();
         Self { centre, batch, part, reeds }
     }
+
+    /// For a world with `Look::heights`: tells tufts from crowns by their height over the chunk's ground, not over 0.
+    pub fn on_hills(mut self) -> Self {
+        self.part.on_hills(&self.batch);
+        self
+    }
 }
 
 struct Chunk {
     centre: Vec2,
     radius: f32,
-    /// The height it is culled by.
+    /// The height it is culled by, and with `Look::heights` the one it starts at.
     tall: f32,
+    low: f32,
     solids: Bindings,
     indices: i32,
     glyphs: Bindings,
@@ -511,8 +541,10 @@ struct Lit {
     /// Heights the moon's map holds.
     span: f32,
     haze: f32,
-    /// `Shade::floor`.
-    floor: f32,
+    /// `Shade::floor`, and those of the two blocks of probes.
+    floors: [f32; 3],
+    /// The lowest height the map holds, the height it lies at, and the one mist is measured from.
+    heights: [f32; 3],
     /// The map's first texel, in the world and in the image.
     first: IVec2,
     wrap: IVec2,
@@ -567,6 +599,8 @@ pub struct Renderer {
     lit: Option<Lit>,
     /// The moon's map is a window round the camera, not the whole world.
     streamed: bool,
+    /// `Look::heights` as the light has it.
+    heights: Option<Heights>,
     /// The images of the maps have rows for glass, as `Light::glazed` had it.
     glazed: bool,
     bright: Pipeline,
@@ -670,7 +704,7 @@ fn source(body: &str, define: &str) -> String {
          const float PROBE_STEP = {:?};\nconst float PROBE_RISE = {:?};\n\
          const float FOG_SIDE = {:?};\nconst float FOG_TOP = {:?};\nconst float SLANT = {:?};\n\
          const float WATER_LEVEL = {:?};\n\
-         const float MOON_TEXEL = {};\nconst float MOON_LOW = {}.0;\nconst int LAMPS = {};\n\
+         const float MOON_TEXEL = {};\nconst int LAMPS = {};\n\
          const int RINGS = {};\nconst float RING_LIFE = {:?};\nconst int TREADS = {TREADS};\n\
          const float DRIFT = {DRIFT:?};\nconst float GUSTS = {GUSTS:?};\nconst float SPRIG = {SPRIG:?};\n\
          const float PARTS = {PARTS:?};\nconst float FINER = {}.0;\nconst ivec2 VEIL = ivec2({}, {});\n\
@@ -694,7 +728,6 @@ fn source(body: &str, define: &str) -> String {
         trace::SLANT.x,
         super::mesh::WATER_LEVEL,
         trace::MOON_TEXEL,
-        trace::MOON_LOW,
         lamps::MOST,
         ripples::MOST,
         ripples::LIFE,
@@ -762,6 +795,7 @@ pub(super) fn try_shader(ctx: &mut Context, name: &str) -> Result<ShaderId, Stri
         ("u_plants", 1),
         ("u_treads", TREADS),
         ("u_shade", 1),
+        ("u_span", 1),
     ] {
         uniforms.push(UniformDesc::new(name, UniformType::Float4).array(count));
     }
@@ -1172,6 +1206,7 @@ impl Renderer {
             changes: Vec::new(),
             lit: None,
             streamed: false,
+            heights: None,
             glazed: false,
             bright,
             blur,
@@ -1211,10 +1246,12 @@ impl Renderer {
         self.lit = None;
         self.rings.clear();
         self.bent.forget();
-        self.streamed = false;
+        self.heights = self.look.heights.and_then(Heights::held);
+        self.streamed = self.heights.is_some();
         // Waited for first: `Light::new` traces too, on the same threads.
         let work = self.tracer.work();
-        work.load(Light::lit_from(chunks, held_toward(self.look.sky.toward), self.gpu.is_some()));
+        let toward = held_toward(self.look.sky.toward);
+        work.load(Light::lit_within(chunks, toward, self.gpu.is_some(), self.heights));
         if let Some(gpu) = &mut self.gpu {
             gpu.clear();
             // At once, so that a world too large for it is traced on the CPU from the start.
@@ -1227,9 +1264,18 @@ impl Renderer {
         self.new_moon();
         let work = self.tracer.work();
         self.glazed = work.light.glazed;
-        let damp = |g: &&Glyph| work.light.damp(g.pos.truncate()) > EDGE;
-        let reeds: Vec<Vec<Glyph>> =
-            chunks.iter().map(|(_, b)| b.glyphs.iter().filter(damp).copied().collect()).collect();
+        let reeds: Vec<Vec<Glyph>> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, (_, b))| {
+                // A window has yet to be traced: by the chunk's own water, as a chunk that is added.
+                let damp = |g: &&Glyph| match work.light.part(i).filter(|_| self.streamed) {
+                    Some(part) => part.damp(g.pos.truncate()) > EDGE,
+                    None => work.light.damp(g.pos.truncate()) > EDGE,
+                };
+                b.glyphs.iter().filter(damp).copied().collect()
+            })
+            .collect();
         self.chunks = chunks
             .iter()
             .zip(&reeds)
@@ -1245,6 +1291,12 @@ impl Renderer {
             centre,
             radius: batch.vertices.iter().map(|v| v.pos.truncate().distance(centre)).fold(0.0, f32::max),
             tall,
+            low: {
+                let all = batch.vertices.iter().map(|v| v.pos.z);
+                let all = all.chain(batch.glyphs.iter().chain(&batch.water).map(|g| g.pos.z - g.size));
+                let low = all.fold(f32::INFINITY, f32::min);
+                if low.is_finite() { low } else { 0.0 }
+            },
             solids: self.bind_solids(batch, BufferUsage::Immutable),
             indices: batch.indices.len() as i32,
             glyphs: self.bind_glyphs(&batch.glyphs, BufferUsage::Immutable),
@@ -1299,6 +1351,13 @@ impl Renderer {
     fn stream(&mut self) {
         self.streamed = true;
         self.tracer.work().stream();
+        self.rebind_moon();
+    }
+
+    /// Takes a new `Look::heights`: the map becomes a window, and all is traced anew.
+    fn set_heights(&mut self, heights: Option<Heights>) {
+        (self.heights, self.streamed, self.lit) = (heights, true, None);
+        self.tracer.work().set_range(heights);
         self.rebind_moon();
     }
 
@@ -1527,7 +1586,8 @@ impl Renderer {
             span: if light.span > 0.0 { light.span } else { trace::MOON_SPAN },
             // Indoors the far haze has no night sky to take its colour from.
             haze: if traced.sun.is_some() { light.deep.open_over(traced.centre) } else { 1.0 },
-            floor: light.shade.floor(),
+            floors: [light.shade.floor(), light.floor(), light.deep.floor],
+            heights: [light.low(), light.base, light.ground],
             first: light.first,
             wrap: light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE)),
             falling: std::mem::take(&mut work.drops.glyphs),
@@ -1616,6 +1676,11 @@ impl Renderer {
             (Vec2::ZERO, [[0.0; 4]; TREADS], 0)
         };
 
+        let range = look.heights.and_then(Heights::held);
+        if range != self.heights {
+            self.set_heights(range);
+        }
+
         // The light on screen is what was traced since the last frame, unless that no longer fits.
         let now = Frame {
             lamp: scene.lantern,
@@ -1629,6 +1694,7 @@ impl Renderer {
             shadows: look.shadows,
             glow: held_amount(look.glow_light, 8.0, 0.0),
             height: scene.camera.target.z,
+            ground: range.map_or(0.0, |_| scene.player.z),
             view: (window * 0.5 / scene.camera.pixels_per_unit()).min(Vec2::splat(40.0)),
             // What `lit()` gives for what comes straight from it.
             sun: look.deep.then(|| Vec3::new(0.30, 0.42, 0.72) * scene.moonlight * 0.6 * sky.direct * look.sky_tint),
@@ -1648,17 +1714,31 @@ impl Renderer {
             rings: (rings, ringing),
             span,
             haze,
-            floor,
+            floors,
+            heights,
             first,
             wrap,
             falling,
             ..
         } = &lit;
         let (lantern, radius) = traced.lamp;
-        // A world taller than the usual map holds is also deeper than the usual depth range.
-        let stretch = if *span > trace::MOON_SPAN { 3.0 } else { 1.0 };
+        // A world taller than the usual map holds is also deeper than the usual depth range; with a range, deep
+        // enough for all of it and for where the view is. Fixed steps in depth then keep their length in the world.
+        let (stretch, nudge) = match range {
+            None => (if *span > trace::MOON_SPAN { 3.0 } else { 1.0 }, 1.0),
+            Some(r) => {
+                let (seen, him) = (scene.camera.target.z, scene.player.z);
+                let tall = r.high.max(seen).max(him) - r.low.min(seen).min(him);
+                let stretch = ((4.0 * tall + 40.0) / 40.0).max(1.0);
+                (stretch, 1.0 / stretch)
+            }
+        };
+        let mut camera_depth = scene.camera.target.truncate().dot(scene.camera.away()) * 0.866;
+        if range.is_some() {
+            camera_depth -= scene.camera.target.z * 0.5;
+        }
         let open = look.open.held();
-        let shade = [traced.shadows as u8 as f32, *floor, 0.0, 0.0];
+        let shade = [traced.shadows as u8 as f32, floors[0], floors[1], floors[2]];
 
         // Scaled after snapping, so that characters keep their place whether anti-aliased or not.
         let origin = scene.camera.origin() * scale;
@@ -1666,12 +1746,7 @@ impl Renderer {
             view: [origin.x, origin.y, screen.x, screen.y],
             light: lantern.extend(radius).to_array(),
             player: scene.player.extend(camera.pixels_per_unit()).to_array(),
-            mood: [
-                scene.time,
-                scene.moonlight,
-                scene.dread,
-                scene.camera.target.truncate().dot(scene.camera.away()) * 0.866,
-            ],
+            mood: [scene.time, scene.moonlight, scene.dread, camera_depth],
             fx: [scene.memory, scene.cut_away, traced.centre.x, traced.centre.y],
             lamp: look.lamp_tint.extend(look.fog).to_array(),
             sky: look.sky_tint.extend(look.bloom).to_array(),
@@ -1692,6 +1767,7 @@ impl Renderer {
             plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
             treads,
             shade,
+            span: [heights[0], heights[1], nudge, heights[2]],
             grid: [0.0; 4],
         };
         let splashes = self.rings.drops(scene.time);
@@ -1715,7 +1791,10 @@ impl Renderer {
         let (ctx, profile) = (&mut self.ctx, &mut self.profile);
         let (_, grids, post) = self.grids.as_ref().unwrap();
         let chunks = || self.chunks.iter().flatten();
-        let sees = |c: &Chunk, at: Vec2| scene.camera.sees_up_to(at, c.radius, c.tall);
+        let sees = |c: &Chunk, at: Vec2| {
+            let low = range.map_or(0.0, |_| c.low);
+            scene.camera.sees_up_to(at, c.radius, (low, c.tall - low))
+        };
         let visible: Vec<&Chunk> = chunks().filter(|c| sees(c, c.centre)).collect();
         // What stands up mirrors downwards, so its image reaches the window from above it.
         let up = scene.camera.away() * 2.0;
@@ -2207,16 +2286,17 @@ mod tests {
         assert!(expected.as_chunks::<4>().0.iter().any(|t| t[0] > 0), "{what}: nothing shades the ground");
         if frame.shadows {
             let work = r.tracer.work();
-            let (toward, figures) = (work.light.toward, work.stood.as_ref().unwrap());
+            let (plane, figures) = (work.light.plane(), work.stood.as_ref().unwrap());
             let (side, top) = (shade::CAST_SIDE, figures.hi().z + 0.1);
-            let first = (frame.centre / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2;
-            let span = work.light.span.max(trace::MOON_SPAN);
+            let centre = work.light.cast_centre(frame.centre);
+            let first = (centre / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2;
+            let span = plane.span;
             let mut expected = work.light.shade.cast.clone();
             for (i, texel) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let p = IVec2::new((i % side) as i32, (i / side) as i32);
                 let at = first + (p - first).rem_euclid(IVec2::splat(side as i32));
-                let low = trace::height(&[figures], (at.as_vec2() + 0.5) * shade::CAST_TEXEL, top, toward);
-                texel[..2].copy_from_slice(&trace::sixteen((low - trace::MOON_LOW) / span));
+                let low = trace::height(&[figures], (at.as_vec2() + 0.5) * shade::CAST_TEXEL, top, plane);
+                texel[..2].copy_from_slice(&trace::sixteen((low - plane.low) / span));
             }
             let size = lantern_size();
             let mut maps = vec![0u8; size.element_product() as usize * 4];
@@ -2230,15 +2310,16 @@ mod tests {
         moon
     }
 
-    fn both_ways() {
+    fn both_ways(heights: Option<Heights>) {
         use crate::mesh::Material;
         use crate::tracer::Work;
         let mut chunks = yard();
         let mut r = Renderer::new();
         assert!(r.gpu.is_some(), "no GPU to compare with");
+        r.look.heights = heights;
         r.load_world(&chunks);
         let mut cpu = Work::default();
-        cpu.load(Light::new(&chunks));
+        cpu.load(Light::lit_within(&chunks, trace::MOON, false, heights));
         let figure = |x: f32| {
             let mut b = Batch::default();
             b.block(vec3(x, 8.5, 0.6), vec3(0.2, 0.2, 0.6), 0.4, Vec3::ONE, crate::mesh::Material::Wood);
@@ -2432,7 +2513,10 @@ mod tests {
             fn draw(&mut self) {}
         }
         start(conf::Conf::default(), || {
-            both_ways();
+            both_ways(None);
+            println!("with a range");
+            // Far below the yard, so that the map moves well off its lowest point.
+            both_ways(Some(Heights { low: -204.0, high: 40.0 }));
             window::order_quit();
             Box::new(Idle)
         });

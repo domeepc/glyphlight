@@ -62,7 +62,7 @@ pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32
                 let z = (k as f32 + 0.5) * rise;
                 let p = ground - slant * z;
                 if p.distance_squared(lamp) < radius * radius {
-                    let to = p.extend(z) - from;
+                    let to = p.extend(z + light.ground) - from;
                     let d = to.length().max(0.01);
                     let lit = (1.0 - d / radius).max(0.0).powf(1.7) * lantern_seen(&light.lantern, to / d, d);
                     sum += lit * (1.0 - z / TOP) * (1.0 + WET * light.damp(p)) * rise * 2.0;

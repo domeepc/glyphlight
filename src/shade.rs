@@ -1,7 +1,7 @@
 //! What `Look::shadows` adds to the traced light: a map of the great light of the figures' own, finer than the world's;
 //! what smoke takes of each light; and how shut in each place round the camera is, for the light that comes from all
 //! round. `common.glsl` reads all of it from below the lantern's and the lamps' maps.
-use super::trace::{Bvh, MOON_LOW, STAGE, bands, height, lantern_ray_of, reaching, sixteen};
+use super::trace::{Bvh, Plane, STAGE, bands, height, lantern_ray_of, reaching, sixteen};
 use glam::{IVec2, IVec3, UVec2, Vec2, Vec3, ivec2, ivec3, uvec2, vec2};
 use std::time::Instant;
 
@@ -44,14 +44,20 @@ fn ray(i: usize) -> Vec3 {
 /// How open it is `AIR_STEP` off an endless plane, which is as open as a surface gets.
 #[cfg(any(test, not(target_os = "macos")))]
 pub fn flat() -> f32 {
-    open_at(&[], Vec3::Z * AIR_STEP)
+    open_at(&[], true, Vec3::Z * AIR_STEP)
 }
 
-/// 0..1: how much of what is round `from` is free of things near by. The ground is the plane at height 0.
-fn open_at(trees: &[&Bvh], from: Vec3) -> f32 {
+/// The height of the lowest layer of what is kept round the camera, air or probes, when it was at `floor` and what is
+/// looked at is at `height`: by steps of 2, so that stairs do not have it all traced anew at every one.
+pub(super) fn floor_over(floor: f32, height: f32) -> f32 {
+    if height < floor - 0.1 || height > floor + 3.0 { (height / 2.0).floor() * 2.0 } else { floor }
+}
+
+/// 0..1: how much of what is round `from` is free of things near by. With `flat` the ground is the plane at height 0; else it is among the trees.
+fn open_at(trees: &[&Bvh], flat: bool, from: Vec3) -> f32 {
     let mut open = 1.0;
     for dir in (0..RAYS).map(ray) {
-        let mut far = if dir.z < 0.0 && from.z > 0.0 { REACH.min(from.z / -dir.z) } else { REACH };
+        let mut far = if flat && dir.z < 0.0 && from.z > 0.0 { REACH.min(from.z / -dir.z) } else { REACH };
         trees.iter().for_each(|t| _ = t.hit(from, dir, 0.0, &mut far));
         open -= far_off(far) / RAYS as f32;
     }
@@ -74,6 +80,8 @@ struct Column {
 pub struct Shade {
     /// `cast`'s RG is drawn by the graphics card, and left 0 here.
     pub gpu: bool,
+    /// The ground is among the trees, not the plane at height 0: `Look::heights`.
+    pub hills: bool,
     /// RG: how low the great light reaches past the figures, as in the world's map; 0 where none stands in its way.
     /// B: how much smoke takes of it, A: how high that is.
     pub cast: Vec<u8>,
@@ -137,10 +145,9 @@ impl Shade {
         let at_once = at_once || self.columns.is_empty();
         self.columns.resize(AIR_SIDE * AIR_SIDE, Column::default());
         self.open.resize(AIR_SIDE * AIR_SIDE, [255; AIR_LAYERS]);
-        // By steps, so that stairs do not have it all traced anew at every one.
-        let floor = self.floor();
-        if centre.z < floor - 0.1 || centre.z > floor + 3.0 {
-            self.base = (centre.z / 2.0).floor() as i32 * (2.0 / AIR_STEP) as i32;
+        let floor = floor_over(self.floor(), centre.z);
+        if floor != self.floor() {
+            self.base = (floor / AIR_STEP) as i32;
             self.columns.iter_mut().for_each(|c| c.stale = true);
         }
         let first = first_cell(centre.truncate());
@@ -157,7 +164,7 @@ impl Shade {
         let far = |p: &Vec2| p.distance_squared(centre.truncate());
         behind.sort_by(|a, b| far(&a.1).total_cmp(&far(&b.1)));
         let begun = Instant::now();
-        let base = self.base;
+        let (base, flat) = (self.base, !self.hills);
         for some in behind.chunks(if at_once { behind.len().max(1) } else { 96 }) {
             if !at_once && begun.elapsed() >= STAGE {
                 break;
@@ -167,7 +174,7 @@ impl Shade {
                 for (column, (_, at)) in columns.iter_mut().zip(&some[n * 4..]) {
                     let near = reaching(trees, *at - REACH, *at + REACH);
                     for k in base..base + AIR_LAYERS as i32 {
-                        let open = open_at(&near, at.extend((k as f32 + 0.5) * AIR_STEP));
+                        let open = open_at(&near, flat, at.extend((k as f32 + 0.5) * AIR_STEP));
                         column[k.rem_euclid(AIR_LAYERS as i32) as usize] = (open * 255.0 + 0.5) as u8;
                     }
                 }
@@ -265,15 +272,15 @@ impl Shade {
         });
     }
 
-    /// Writes `cast`: the figures and the smoke as the light from `toward` meets them, for the map's `span`.
-    pub fn fill_cast(&mut self, figures: &Bvh, smoke: &[Puff], centre: Vec2, toward: Vec3, span: f32) {
+    /// Writes `cast`: the figures and the smoke as the light meets them, held as `plane` says, round `centre` on it.
+    pub(super) fn fill_cast(&mut self, figures: &Bvh, smoke: &[Puff], centre: Vec2, plane: Plane) {
         self.cast.resize(CAST_SIDE * CAST_SIDE * 4, 0);
         // The first time all of it is sent.
         self.marked.resize(TILES * TILES, true);
         let old = std::mem::replace(&mut self.marked, vec![false; TILES * TILES]);
         let first = (centre / CAST_TEXEL).floor().as_ivec2() - CAST_SIDE as i32 / 2;
         let end = first + CAST_SIDE as i32 - 1;
-        let slant = toward.truncate() / toward.z;
+        let (toward, span) = (plane.toward, plane.span);
         let (marked, side) = (&mut self.marked, IVec2::splat(TILES as i32));
         let mut mark = |lo: Vec2, hi: Vec2| {
             let texel = |p: Vec2| (p / CAST_TEXEL).floor().as_ivec2();
@@ -287,7 +294,7 @@ impl Shade {
             }
         };
         for t in figures.tris() {
-            let [a, b, c] = t.corners().map(|p| p.truncate() - slant * p.z);
+            let [a, b, c] = t.corners().map(|p| plane.at(p));
             mark(a.min(b).min(c), a.max(b).max(c));
         }
         let unit = toward.normalize();
@@ -295,7 +302,7 @@ impl Shade {
         let balls: Vec<(Vec2, f32, f32, f32)> = smoke
             .iter()
             .map(|&(at, r, dense)| {
-                let ground = at.truncate() - slant * at.z;
+                let ground = plane.at(at);
                 mark(ground - r / unit.z, ground + r / unit.z);
                 (ground, r, dense, at.z)
             })
@@ -332,10 +339,10 @@ impl Shade {
                 let from = cell_in(ivec2((x * TILE) as i32, y as i32), first, CAST_SIDE);
                 for (i, texel) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let g = ((from + ivec2(i as i32, 0)).as_vec2() + 0.5) * CAST_TEXEL;
-                    let low = if gpu || figures.is_empty() { MOON_LOW } else { height(&[figures], g, top, toward) };
-                    texel[..2].copy_from_slice(&sixteen((low - MOON_LOW) / span));
+                    let low = if gpu || figures.is_empty() { plane.low } else { height(&[figures], g, top, plane) };
+                    texel[..2].copy_from_slice(&sixteen((low - plane.low) / span));
                     let of = taken.get(x * TILE + i).copied().unwrap_or(Vec2::ZERO);
-                    let high = if of.x > 0.0 { (of.y / of.x - MOON_LOW) / span } else { 0.0 };
+                    let high = if of.x > 0.0 { (of.y / of.x - plane.low) / span } else { 0.0 };
                     texel[2] = share(1.0 - (-of.x).exp());
                     texel[3] = share(high);
                 }
@@ -437,6 +444,7 @@ pub(super) fn points([a, b, c]: [Vec3; 3], limit: f32, put: &mut impl FnMut(Vec3
 mod tests {
     use super::*;
     use crate::mesh::{Batch, Material};
+    use crate::trace::MOON_LOW;
     use crate::trace::{MOON_SPAN, solids};
     use glam::vec3;
 
@@ -500,22 +508,23 @@ mod tests {
     fn figures_and_smoke_stand_before_the_great_light_and_leave_nothing_behind() {
         let mut shade = Shade::default();
         let toward = vec3(0.6, 0.0, 0.8);
+        let plane = Plane { toward, low: MOON_LOW, span: MOON_SPAN, base: 0.0 };
         let (at, puff) = (vec3(100.0, 50.0, 2.0), (vec3(103.0, 50.0, 2.0), 0.5, 0.5));
         let texel = |shade: &Shade, p: Vec3| {
             let g = p.truncate() - toward.truncate() / toward.z * p.z;
             let at = (g / CAST_TEXEL).floor().as_ivec2().rem_euclid(IVec2::splat(CAST_SIDE as i32)).as_uvec2();
             shade.cast[(at.y as usize * CAST_SIDE + at.x as usize) * 4..][..4].to_vec()
         };
-        shade.fill_cast(&block(at, Vec3::splat(0.3)), &[puff], at.truncate(), toward, MOON_SPAN);
+        shade.fill_cast(&block(at, Vec3::splat(0.3)), &[puff], at.truncate(), plane);
         assert_eq!(shade.sent.len(), TILES);
         let (under, smoky) = (texel(&shade, at), texel(&shade, puff.0));
         let high = u16::from_be_bytes([under[0], under[1]]) as f32 / 65535.0 * MOON_SPAN + MOON_LOW;
         assert!((high - 2.3).abs() < 0.02 && under[2] == 0, "{high}");
         assert!(smoky[..2] == [0, 0] && smoky[2] > 80, "{smoky:?}");
         assert_eq!(texel(&shade, at + Vec3::Y * 2.0), [0; 4]);
-        shade.fill_cast(&none(), &[], at.truncate(), toward, MOON_SPAN);
+        shade.fill_cast(&none(), &[], at.truncate(), plane);
         assert!(!shade.sent.is_empty() && shade.sent.len() < 6 && shade.cast.iter().all(|&b| b == 0));
-        shade.fill_cast(&none(), &[], at.truncate(), toward, MOON_SPAN);
+        shade.fill_cast(&none(), &[], at.truncate(), plane);
         assert!(shade.sent.is_empty());
     }
 

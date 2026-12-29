@@ -23,7 +23,10 @@ uniform vec4 u_lamps[2 * LAMPS]; // per slot: where and radius; colour and the d
 uniform vec4 u_rings[RINGS]; // steps in water: where xy, seconds since z, strength w, below 0 if not in open water
 uniform vec4 u_plants; // the wind as plants follow it xy, `Look::plants` z, how many treads w
 uniform vec4 u_treads[TREADS]; // where plants are trodden xyz, how far down w
-uniform vec4 u_shade;  // `Look::shadows` x, height of the lowest layer of air y
+uniform vec4 u_shade;  // `Look::shadows` x, height of the lowest layer of air y, of the probes z, of the coarse ones w
+// The lowest height `u_moon` holds, the height it lies at, what fixed steps in depth are scaled by, and the height that
+// mist is measured from.
+uniform vec4 u_span;
 
 // Traced by `engine/trace.rs`.
 uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; the lantern, then the lamps, then each one's panes; under them what `shade.rs` makes
@@ -69,6 +72,11 @@ vec2 unturned(vec2 v) {
     return vec2(v.x * u_turn.x + v.y * u_turn.y, v.y * u_turn.x - v.x * u_turn.y);
 }
 
+// Where on the great light's maps `p` is seen from the light: `trace::Plane::at`.
+vec2 slanted(vec3 p) {
+    return p.xy - u_toward.xy / u_toward.z * (p.z - u_span.y);
+}
+
 // GPU twin of `camera::Camera::world_pixels`.
 vec3 iso(vec3 p) {
     vec2 q = unturned(p.xy);
@@ -93,7 +101,7 @@ vec4 to_clip(vec3 iso_px) {
 // characters floating on it, in a thin slice where what is mirrored keeps its own order. `depth` is that of the thing
 // upside down below the water. All as 0..1.
 float in_mirror(float sheet, float depth) {
-    return sheet - 0.0015 - 0.001 * (1.0 - clamp(depth, 0.0, 1.0));
+    return sheet - (0.0015 + 0.001 * (1.0 - clamp(depth, 0.0, 1.0))) * u_span.z;
 }
 
 // Two bytes, high first, as 0..1.
@@ -221,13 +229,13 @@ ivec2 held(ivec2 from) {
 
 // Whether the moon reaches `p` past what one texel of its map holds.
 float under_moon(ivec2 at, float z) {
-    float low = sixteen(texelFetch(u_moon, held(at), 0).rg) * u_tall.x + MOON_LOW;
+    float low = sixteen(texelFetch(u_moon, held(at), 0).rg) * u_tall.x + u_span.x;
     return smoothstep(-0.3, -0.06, z - low);
 }
 
 // 0..1: how much of the moon `p` sees past the world. The map lies on the ground, slanted along the light.
 float world_seen(vec3 p) {
-    vec2 at = (p.xy - u_toward.xy / u_toward.z * p.z) / MOON_TEXEL - 0.5;
+    vec2 at = slanted(p) / MOON_TEXEL - 0.5;
     ivec2 i = ivec2(floor(at)) - ivec2(u_window.xy);
     if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i + 1, moon_size()))) return 1.0;
     vec2 f = at - floor(at);
@@ -238,13 +246,15 @@ float world_seen(vec3 p) {
 // A texel of the figures' own map of the great light, which starts where all maps of the lantern's kind end.
 const int CAST_TOP = int(LANTERN_SIZE.y * FINER) * 2 * (LAMPS + 1), VEIL_TOP = CAST_TOP + CAST_SIDE, AIR_TOP = VEIL_TOP + VEIL.y;
 vec4 cast_at(ivec2 at) {
-    if (any(greaterThan(abs(vec2(at) - u_fx.zw / CAST_TEXEL), vec2(CAST_SIDE / 2 - 2)))) return vec4(0.0);
+    // The figures' map is kept round where the middle of the view lies on it, see `Light::cast_centre`.
+    vec2 middle = slanted(vec3(u_fx.zw, u_span.w));
+    if (any(greaterThan(abs(vec2(at) - middle / CAST_TEXEL), vec2(CAST_SIDE / 2 - 2)))) return vec4(0.0);
     return texelFetch(u_lantern, ivec2(mod(vec2(at), float(CAST_SIDE))) + ivec2(0, CAST_TOP), 0);
 }
 
 // What smoke, by one texel of that map, leaves of the great light at the height `z`.
 float past_smoke(vec4 texel, float z) {
-    float high = texel.a * u_tall.x + MOON_LOW;
+    float high = texel.a * u_tall.x + u_span.x;
     return 1.0 - texel.b * smoothstep(0.3, -0.3, z - high);
 }
 
@@ -252,14 +262,14 @@ float past_smoke(vec4 texel, float z) {
 float moon_seen(vec3 p) {
     float seen = world_seen(p);
     if (u_shade.x < 0.5 || seen <= 0.0) return seen;
-    vec4 t = cast_at(ivec2(floor((p.xy - u_toward.xy / u_toward.z * p.z) / CAST_TEXEL)));
-    return seen * smoothstep(-0.2, -0.05, p.z - sixteen(t.rg) * u_tall.x - MOON_LOW) * past_smoke(t, p.z);
+    vec4 t = cast_at(ivec2(floor(slanted(p) / CAST_TEXEL)));
+    return seen * smoothstep(-0.2, -0.05, p.z - sixteen(t.rg) * u_tall.x - u_span.x) * past_smoke(t, p.z);
 }
 
 // The colour in which one texel lets the great light down to `z`, and in w whether that is below its pane.
 vec4 past_pane(ivec2 at, float z) {
     vec4 t = texelFetch(u_moon, held(at) + ivec2(0, moon_size().y), 0);
-    float pane = sixteen(t.rg) * u_tall.x + MOON_LOW;
+    float pane = sixteen(t.rg) * u_tall.x + u_span.x;
     float below = 1.0 - smoothstep(-0.3, -0.06, z - pane);
     return vec4(mix(vec3(1.0), dye(t.ba), below), below);
 }
@@ -267,7 +277,7 @@ vec4 past_pane(ivec2 at, float z) {
 // The colour in which the great light comes to `p`: white, or that of the pane it has come through, and then w is 1.
 vec4 moon_stained(vec3 p) {
     if (u_snow.z < 0.5) return vec4(1.0, 1.0, 1.0, 0.0);
-    vec2 at = (p.xy - u_toward.xy / u_toward.z * p.z) / MOON_TEXEL - 0.5;
+    vec2 at = slanted(p) / MOON_TEXEL - 0.5;
     ivec2 i = ivec2(floor(at)) - ivec2(u_window.xy);
     if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i + 1, moon_size()))) return vec4(1.0, 1.0, 1.0, 0.0);
     vec2 f = at - floor(at);
@@ -354,7 +364,7 @@ vec4 probe(ivec3 at) {
 
 // The fine block's light at `p`.
 vec4 fine_probes(vec3 p) {
-    vec3 at = p / vec3(PROBE_STEP, PROBE_STEP, PROBE_RISE) - 0.5;
+    vec3 at = (p - vec3(0.0, 0.0, u_shade.z)) / vec3(PROBE_STEP, PROBE_STEP, PROBE_RISE) - 0.5;
     ivec3 i = ivec3(floor(at));
     vec3 f = at - floor(at);
     vec4 low = mix(mix(probe(i), probe(i + ivec3(1, 0, 0)), f.x),
@@ -373,7 +383,7 @@ vec4 deep_probe(ivec3 at) {
 }
 
 vec4 deep_probes(vec3 p) {
-    vec3 at = p / vec3(DEEP_STEP, DEEP_STEP, DEEP_RISE) - 0.5;
+    vec3 at = (p - vec3(0.0, 0.0, u_shade.w)) / vec3(DEEP_STEP, DEEP_STEP, DEEP_RISE) - 0.5;
     ivec3 i = ivec3(floor(at));
     vec3 f = at - floor(at);
     vec4 low = mix(mix(deep_probe(i), deep_probe(i + ivec3(1, 0, 0)), f.x),
@@ -389,7 +399,7 @@ vec4 probes(vec3 p, vec3 n) {
     vec4 none = vec4(0, 0, 0, 1);
     if (u_tall.w < 0.5) return inside <= 0.0 ? none : mix(none, fine_probes(p), inside);
     // With the coarse block, the fine one gives way to it above its own height too.
-    inside *= 1.0 - smoothstep(2.5, 3.3, p.z);
+    inside *= 1.0 - smoothstep(2.5, 3.3, p.z - u_shade.z);
     vec2 off = abs(p.xy - u_fx.zw);
     float edge = 1.0 - smoothstep(26.0, 30.0, max(off.x, off.y));
     // Farther off the surface, or the probes beyond a wall would have their say.
@@ -422,10 +432,10 @@ vec2 point_in(int i, float far) {
 
 // How low the great light reaches at a world texel of the world's map or the figures'.
 float low_at(ivec2 at, bool figures) {
-    if (figures) return sixteen(cast_at(at).rg) * u_tall.x + MOON_LOW;
+    if (figures) return sixteen(cast_at(at).rg) * u_tall.x + u_span.x;
     ivec2 i = at - ivec2(u_window.xy);
-    if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, moon_size()))) return MOON_LOW;
-    return sixteen(texelFetch(u_moon, held(i), 0).rg) * u_tall.x + MOON_LOW;
+    if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, moon_size()))) return u_span.x;
+    return sixteen(texelFetch(u_moon, held(i), 0).rg) * u_tall.x + u_span.x;
 }
 
 // How far over a surface through `z` what one texel holds is, `tilt` being how the surface climbs over the map.
@@ -462,7 +472,7 @@ float sun_part(vec2 g, float z, vec2 tilt, bool figures) {
 float sun_seen(vec3 p, vec3 n) {
     // Off the surface a little, or it would lie in its own shadow.
     p += n * 0.04;
-    vec2 slant = u_toward.xy / u_toward.z, g = p.xy - slant * p.z;
+    vec2 slant = u_toward.xy / u_toward.z, g = slanted(p);
     vec2 tilt = -n.xy / max(dot(n, vec3(slant, 1.0)), 0.15);
     float seen = min(sun_part(g, p.z, tilt, false), sun_part(g, p.z, tilt, true));
     return seen * past_smoke(cast_at(ivec2(floor(g / CAST_TEXEL))), p.z);
@@ -597,11 +607,12 @@ float bank(vec2 p) {
 vec3 lamplit(vec3 c, vec3 p) {
     if (u_light.w <= 0.0) return c;
     vec2 slant = turned(vec2(SLANT));
-    vec2 g = p.xy + slant * p.z;
+    float up = p.z - u_span.w;
+    vec2 g = p.xy + slant * up;
     vec2 off = abs(g - u_light.xy - slant * FOG_TOP * 0.5);
-    if (max(off.x, off.y) > FOG_SIDE * 0.5 - 0.5 || p.z >= FOG_TOP) return c;
+    if (max(off.x, off.y) > FOG_SIDE * 0.5 - 0.5 || up >= FOG_TOP) return c;
     vec4 at = textureLod(u_fog, g / FOG_SIDE, 0.0);
-    float h = max(p.z, 0.0) / FOG_TOP * 4.0;
+    float h = max(up, 0.0) / FOG_TOP * 4.0;
     int i = int(h);
     float s = mix(at[i], i < 3 ? at[i + 1] : 0.0, h - float(i));
     // shortcut: all the mist before `p` takes the colour that the light has at `p`; sum it by colour if edges show.
@@ -614,9 +625,10 @@ vec3 lamplit(vec3 c, vec3 p) {
 // Two banks of ground mist drifting at different speeds; the low one passes in front of trunks' feet.
 vec3 mist(vec3 c, vec3 p) {
     float t = u_mood.x;
-    float low = bank(p.xy) * (1.0 - smoothstep(0.15, 1.1, p.z));
-    float high = smoothstep(0.50, 0.90, noise((p.xy - u_wind.zw * 0.4 + p.z * 0.7) * 0.11 - t * vec2(0.045, 0.02) + 31.0))
-               * (1.0 - smoothstep(1.0, 3.5, p.z));
+    float up = p.z - u_span.w;
+    float low = bank(p.xy) * (1.0 - smoothstep(0.15, 1.1, up));
+    float high = smoothstep(0.50, 0.90, noise((p.xy - u_wind.zw * 0.4 + up * 0.7) * 0.11 - t * vec2(0.045, 0.02) + 31.0))
+               * (1.0 - smoothstep(1.0, 3.5, up));
     // Indoors there is no moonlit mist.
     float under = u_tall.w > 0.5 ? probes(p + vec3(0, 0, 0.3), vec3(0, 0, 1)).a : 1.0;
     return c + vec3(0.055, 0.085, 0.125) * u_mood.y * (low + high * 0.55) * (1.0 + 1.6 * damp(p.xy)) * u_sky.rgb * u_lamp.w * under;

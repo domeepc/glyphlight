@@ -79,10 +79,12 @@ fn aim(d: &mut Drop, light: &Light) {
 /// Brings one kind of drop up to `time`: as many as `want`, each falling at `fall` and staying `linger` seconds where
 /// it lands.
 fn run(drops: &mut Vec<Drop>, rng: &mut Rng, light: &Light, within: Box2, kind: (usize, Vec3, f32), time: f32) {
+    // `Light::ground` is 0 but with `Look::heights`, where drops fall from over the player.
+    let ground = light.ground;
     let (want, fall, linger) = kind;
     let fresh = drops.is_empty();
     let reach = Vec2::splat(within.half);
-    let high = TALL.max(light.top_over(within.mid - reach, within.mid + reach) + 0.1);
+    let high = (ground + TALL).max(light.top_over(within.mid - reach, within.mid + reach) + 0.1);
     let make = |rng: &mut Rng, start: f32| {
         let from = within.mid + vec2(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * within.half;
         let fall = fall * rng.range(0.85, 1.15);
@@ -92,7 +94,7 @@ fn run(drops: &mut Vec<Drop>, rng: &mut Rng, light: &Light, within: Box2, kind: 
     };
     while drops.len() < want {
         // The first come already on their way; later ones start in their own time, not all together.
-        let whole = high / -fall.z;
+        let whole = (high - ground).min(2.0 * TALL) / -fall.z;
         let start = time + if fresh { -rng.unit() * whole } else { rng.unit() * whole };
         let d = make(rng, start);
         drops.push(d);
