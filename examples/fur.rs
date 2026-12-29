@@ -1,10 +1,11 @@
-//! Fur and hair: a woman with long hair, a man with curls and a furry beast with a mane and a tail, in the wind.
+//! Fur, scales and hair: a woman with long hair, a man with curls, a furry beast with a mane and a tail and a small
+//! scaled dragon, in the wind.
 //! `-- --shot <file.ppm> [WxH]` saves a frame and exits.
 use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
 use glyphlight::glam::{Quat, Vec3, vec3};
-use glyphlight::hair::{Fur, Hair, scalp};
-use glyphlight::mesh::{Batch, Material::*};
+use glyphlight::hair::{Coat, Fur, Hair, Kind, scalp};
+use glyphlight::mesh::{Batch, Material::*, Vertex};
 use glyphlight::miniquad::KeyCode;
 use glyphlight::rand::noise;
 use glyphlight::renderer::Scene;
@@ -37,12 +38,43 @@ fn person(b: &mut Batch, foot: Vec3, turn: Quat, coat: Vec3) -> [(Vec3, f32); 3]
     [(head, 0.17), (up(1.25), 0.24), (up(0.95), 0.27)]
 }
 
+/// Puts a coat on all that was added from `from` on, planted the first time round. The animals are built of the same
+/// parts in the same order every frame, so `next` counts them off.
+#[allow(clippy::too_many_arguments)]
+fn wear(
+    coats: &mut Vec<Coat>,
+    next: &mut usize,
+    b: &mut Batch,
+    from: usize,
+    fur: Fur,
+    kind: Kind,
+    dt: f32,
+    wind: Vec3,
+) {
+    if *next == coats.len() {
+        coats.push(Coat::new(b, from, fur, kind));
+    }
+    coats[*next].grow(b, from, dt, wind);
+    *next += 1;
+}
+
+/// One flat triangle, as of a wing.
+fn skin(b: &mut Batch, p: Vec3, q: Vec3, r: Vec3, color: Vec3) {
+    let normal = (q - p).cross(r - p).normalize_or(Vec3::Z);
+    // Towards the eye, to be lit from there.
+    let normal = if normal.dot((-AWAY).extend(0.5)) < 0.0 { -normal } else { normal };
+    let base = b.vertices.len() as u32;
+    b.vertices.extend([p, q, r].map(|pos| Vertex { pos, normal, color, material: Cloth as u8 as f32 }));
+    b.indices.extend([base, base + 1, base + 2]);
+}
+
 struct Show {
     ground: Batch,
     long: Hair,
     curls: Hair,
     mane: Hair,
     tail: Hair,
+    coats: Vec<Coat>,
 }
 
 impl Show {
@@ -65,18 +97,29 @@ impl Show {
         mane.stiffness = 0.4;
         let mut tail = Hair::new(&[(Vec3::ZERO, RIGHT.extend(0.3)); 6], 0.8);
         (tail.spread, tail.strands, tail.thick) = (0.08, 9, 0.06);
-        Self { ground, long: Hair::new(&head, 0.85), curls, mane, tail }
+        Self { ground, long: Hair::new(&head, 0.85), curls, mane, tail, coats: Vec::new() }
     }
 
-    fn beast(&mut self, b: &mut Batch, dt: f32, time: f32, wind: Vec3) {
+    fn beast(&mut self, b: &mut Batch, next: &mut usize, dt: f32, time: f32, wind: Vec3) {
         let hide = |x: f32| if x < -0.35 { vec3(0.36, 0.25, 0.17) } else { vec3(0.46, 0.30, 0.17) };
         let place = |x: f32, up: f32| at(1.55 + x, -0.2, up);
-        let (breath, from) = (1.0 + 0.02 * (time * 2.0).sin(), b.indices.len());
+        let breath = 1.0 + 0.02 * (time * 2.0).sin();
+        // Each part is combed its own way, and short where it is close to the bone.
+        let fur = |length: f32, lie: Vec3| Fur { length, lie, density: 900.0, ..Default::default() };
+        let mut coat = |b: &mut Batch, from: usize, fur: Fur| {
+            wear(&mut self.coats, next, b, from, fur, Kind::Hair, dt, wind * 0.12);
+        };
+
+        let from = b.indices.len();
         for (x, away) in [(-0.45, -0.14), (-0.4, 0.14), (0.45, -0.14), (0.5, 0.14)] {
             let leg = |up: f32| place(x, up) + (AWAY * away).extend(0.0);
             b.tube(&[(leg(0.75), 0.13), (leg(0.35), 0.07), (leg(0.04), 0.06)], hide(x) * 0.8, Cloth);
             b.blob(leg(0.02), vec3(0.13, 0.13, 0.012), 0.0, Vec3::ZERO, Glow);
         }
+        coat(b, from, fur(0.055, Vec3::NEG_Z * 3.0));
+
+        // Combed towards the tail and down.
+        let from = b.indices.len();
         b.tube(
             &[
                 (place(-0.6, 0.95), 0.2),
@@ -88,15 +131,18 @@ impl Show {
             Cloth,
         );
         b.tube(&[(place(-0.5, 0.95), 0.19), (place(-0.85, 1.28), 0.14)], hide(-1.0), Cloth);
+        coat(b, from, fur(0.12, RIGHT.extend(-0.8) * 1.6));
+
+        // From the nose back.
+        let from = b.indices.len();
         b.blob(place(-0.95, 1.36), Vec3::splat(0.16), 0.0, hide(-1.0), Cloth);
         b.tube(&[(place(-1.0, 1.33), 0.11), (place(-1.28, 1.26), 0.06)], hide(-1.0), Cloth);
         for away in [-0.09, 0.09] {
             let ear = place(-0.92, 1.46) + (AWAY * away).extend(0.0);
             b.tube(&[(ear, 0.05), (ear + Vec3::Z * 0.15, 0.01)], hide(-1.0), Cloth);
         }
-        // Combed towards the tail and down.
-        let lie = RIGHT.extend(-0.8) * 1.6;
-        b.fur(from, &Fur { lie, wind: wind * 0.12, time, length: 0.13, ..Default::default() });
+        coat(b, from, Fur { thick: 0.018, density: 1500.0, unkempt: 0.1, ..fur(0.045, RIGHT.extend(-0.3) * 3.0) });
+
         b.blob(place(-1.31, 1.28), Vec3::splat(0.045), 0.0, vec3(0.06, 0.05, 0.05), Cloth);
         b.blob(place(-1.05, 1.42) - (AWAY * 0.14).extend(0.0), Vec3::splat(0.025), 0.0, vec3(1.0, 0.8, 0.3), Glow);
         let slope = Quat::from_axis_angle(AWAY.extend(0.0), 0.75);
@@ -107,6 +153,108 @@ impl Show {
         let wag = Quat::from_rotation_z((time * 3.0).sin() * 0.5);
         self.tail.step(dt, place(0.72, 0.98), wag, wind, &[(place(0.55, 0.85), 0.18)]);
         self.tail.draw(b, vec3(0.26, 0.17, 0.10), vec3(0.62, 0.45, 0.28), Cloth);
+    }
+
+    /// A small dragon, its head to the left.
+    fn dragon(&mut self, b: &mut Batch, next: &mut usize, dt: f32, time: f32, wind: Vec3) {
+        let place = |x: f32, away: f32, up: f32| at(0.35 + x, -2.0 + away, up);
+        let (green, horn) = (vec3(0.16, 0.42, 0.22), vec3(0.75, 0.66, 0.45));
+        let breath = 1.0 + 0.03 * (time * 1.6).sin();
+        let mut coat = |b: &mut Batch, from: usize, lie: Vec3, long: f32| {
+            let fur = Fur {
+                length: long,
+                thick: long * 0.75,
+                lie,
+                root: Vec3::splat(0.3),
+                tip: Vec3::splat(1.4),
+                ..Default::default()
+            };
+            wear(&mut self.coats, next, b, from, fur, Kind::Scales, dt, wind);
+        };
+
+        let from = b.indices.len();
+        for (x, away) in [(-0.3, -0.22), (-0.3, 0.22), (0.35, -0.22), (0.35, 0.22)] {
+            let leg = |x: f32, up: f32| place(x, away, up);
+            b.tube(&[(leg(x, 0.5), 0.14), (leg(x + 0.08, 0.26), 0.09), (leg(x - 0.04, 0.05), 0.06)], green, Cloth);
+        }
+        coat(b, from, Vec3::NEG_Z, 0.12);
+
+        let from = b.indices.len();
+        b.tube(
+            &[
+                (place(-0.48, 0.0, 0.6), 0.18),
+                (place(-0.2, 0.0, 0.57), 0.3 * breath),
+                (place(0.25, 0.0, 0.55), 0.27),
+                (place(0.52, 0.0, 0.52), 0.16),
+            ],
+            green,
+            Cloth,
+        );
+        coat(b, from, RIGHT.extend(-0.15), 0.21);
+
+        let from = b.indices.len();
+        b.tube(
+            &[(place(-0.4, 0.0, 0.62), 0.17), (place(-0.66, 0.0, 0.9), 0.1), (place(-0.68, 0.0, 1.16), 0.09)],
+            green,
+            Cloth,
+        );
+        coat(b, from, vec3(0.0, 0.0, -1.0) + RIGHT.extend(0.0) * 0.4, 0.13);
+
+        let from = b.indices.len();
+        b.blob(place(-0.72, 0.0, 1.22), Vec3::splat(0.14), 0.0, green, Cloth);
+        b.tube(&[(place(-0.78, 0.0, 1.22), 0.1), (place(-1.08, 0.0, 1.13), 0.055)], green, Cloth);
+        coat(b, from, RIGHT.extend(-0.1), 0.08);
+
+        let wag = (time * 2.0).sin() * 0.12;
+        let from = b.indices.len();
+        let tail = [
+            (place(0.45, 0.0, 0.53), 0.18),
+            (place(0.85, wag * 0.4, 0.3), 0.11),
+            (place(1.2, wag, 0.2), 0.06),
+            (place(1.45, wag * 1.8, 0.34), 0.025),
+        ];
+        b.tube(&tail, green, Cloth);
+        coat(b, from, RIGHT.extend(-0.2), 0.12);
+
+        // Spines down its back, horns, eyes and the barb of its tail: all bare.
+        for (x, up) in [(-0.71, 1.05), (-0.62, 0.88), (-0.32, 0.86), (-0.08, 0.84), (0.17, 0.81), (0.41, 0.72)] {
+            b.tube(&[(place(x, 0.0, up), 0.05), (place(x + 0.12, 0.0, up + 0.17), 0.004)], horn, Cloth);
+        }
+        for s in [-1.0, 1.0] {
+            b.tube(&[(place(-0.68, s * 0.07, 1.33), 0.035), (place(-0.47, s * 0.13, 1.52), 0.006)], horn, Cloth);
+        }
+        b.blob(place(-0.82, -0.12, 1.26), Vec3::splat(0.033), 0.0, vec3(1.0, 0.75, 0.1), Glow);
+        b.blob(place(-1.12, 0.0, 1.13), Vec3::splat(0.04), 0.0, green * 0.5, Cloth);
+        let end = tail[3].0;
+        b.tube(
+            &[(end - Vec3::Z * 0.03, 0.01), (end + Vec3::Z * 0.06, 0.09), (end + Vec3::Z * 0.2, 0.004)],
+            horn,
+            Cloth,
+        );
+
+        // Its wings, half raised and slowly beating.
+        let beat = (time * 1.6).sin() * 0.06;
+        for s in [-1.0, 1.0] {
+            let shoulder = place(-0.18, s * 0.16, 0.8);
+            let elbow = place(0.0, s * 0.42, 1.4 + beat);
+            let tips = [(0.55, 0.7, 1.6), (0.75, 0.55, 1.28), (0.6, 0.38, 1.05), (0.34, 0.2, 0.9)]
+                .map(|(x, away, up)| place(x, s * away, up + beat));
+            b.tube(&[(shoulder, 0.06), (elbow, 0.035)], green * 0.8, Cloth);
+            for tip in &tips[..3] {
+                b.tube(&[(elbow, 0.025), (*tip, 0.006)], green * 0.8, Cloth);
+            }
+            let mut last = tips[0];
+            for &tip in &tips[1..] {
+                // The skin between two fingers, scalloped along its edge.
+                let hollow = (last + tip) * 0.5 + (elbow - (last + tip) * 0.5) * 0.2;
+                for [p, q, r] in [[elbow, last, hollow], [elbow, hollow, tip]] {
+                    skin(b, p, q, r, vec3(0.55, 0.22, 0.12));
+                }
+                last = tip;
+            }
+            skin(b, elbow, tips[3], shoulder, vec3(0.55, 0.22, 0.12));
+        }
+        b.blob(place(0.0, 0.0, 0.02), vec3(0.7, 0.4, 0.012), 0.0, Vec3::ZERO, Glow);
     }
 
     fn frame(&mut self, app: &mut App, shot: Option<&str>) -> Scene {
@@ -136,7 +284,9 @@ impl Show {
             hair.step(dt, body[0].0, turn, wind, &body);
             hair.draw(b, root, tip, Cloth);
         }
-        self.beast(b, dt, time, wind);
+        let mut next = 0;
+        self.beast(b, &mut next, dt, time, wind);
+        self.dragon(b, &mut next, dt, time, wind);
         let screen = app.screen;
         Scene {
             camera: Camera {
