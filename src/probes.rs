@@ -73,6 +73,8 @@ const DEEP: Shape = Shape {
     rise: DEEP_RISE,
     // To the roof of the highest hall, or the sky would be seen through it.
     reach: 100.0,
+    // shortcut: less than the reach, so a column farther than this from a chunk that comes or goes keeps the hits it
+    // had until it leaves the block; raise it if far light is seen to lag behind the world.
     near: 16.0,
     fresh: 2,
     again: 1,
