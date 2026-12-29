@@ -130,6 +130,8 @@ pub struct Probes {
     pub(super) texels: Vec<u8>,
     /// The GPU relights: no image is made here.
     pub(super) gpu: bool,
+    /// The height of the lowest layer: 0, or with `Look::heights` near what is looked at.
+    pub(super) floor: f32,
     /// What the last update went by, for the GPU.
     first: IVec2,
     ease: f32,
@@ -142,7 +144,7 @@ impl Default for Probes {
     fn default() -> Self {
         let (first, ease) = (IVec2::ZERO, 1.0);
         let (columns, texels, tiles) = Default::default();
-        Self { shape: &FINE, columns, time: 0.0, frame: 0, texels, gpu: false, first, ease, tiles }
+        Self { shape: &FINE, columns, time: 0.0, frame: 0, texels, gpu: false, floor: 0.0, first, ease, tiles }
     }
 }
 
@@ -159,34 +161,44 @@ fn ray(i: usize) -> Vec3 {
     vec3(turn.cos() * level, turn.sin() * level, if i < RAYS / 2 { z } else { -z })
 }
 
-fn trace(trees: &[&Bvh], from: Vec3, reach: f32) -> Probe {
+/// The ground is the plane at height 0, or with `land` its triangles.
+fn trace(trees: &[&Bvh], land: Option<&[&Bvh]>, from: Vec3, reach: f32) -> Probe {
     let mut probe = Probe { open: 1.0, ..Default::default() };
-    let mut close = 0;
+    let (mut close, mut under) = (0, 0);
     for i in 0..RAYS {
         let dir = ray(i);
-        // The ground is the plane at height 0.
-        let ground = if dir.z < 0.0 { from.z / -dir.z } else { f32::INFINITY };
+        let ground = if land.is_none() && dir.z < 0.0 { from.z / -dir.z } else { f32::INFINITY };
         let mut far = reach.min(ground);
         let mut met = None;
         for t in trees {
             met = t.hit(from, dir, 0.0, &mut far).or(met);
         }
-        let surface = match met {
-            Some(t) => {
+        let mut soil = None;
+        for t in land.into_iter().flatten() {
+            soil = t.hit(from, dir, 0.0, &mut far).or(soil);
+        }
+        let surface = match (soil, met) {
+            (Some(t), _) => {
+                let n = t.normal();
+                // Ground seen from below: the probe is in a hill.
+                under += (i < RAYS / 2 && n.z * dir.z > 0.0) as usize;
+                Some((if n.dot(dir) > 0.0 { -n } else { n }, SOIL))
+            }
+            (None, Some(t)) => {
                 let n = t.normal();
                 Some((if n.dot(dir) > 0.0 { -n } else { n }, t.color() * 1.5))
             }
-            None => (ground < reach).then_some((Vec3::Z, SOIL)),
+            (None, None) => (ground < reach).then_some((Vec3::Z, SOIL)),
         };
         probe.hits[i] = surface.map(|(normal, albedo)| {
-            close += (met.is_some() && far < 0.6) as usize;
+            close += (met.is_some() && soil.is_none() && far < 0.6) as usize;
             if i < RAYS / 2 {
                 probe.open -= 2.0 / RAYS as f32;
             }
             Hit { pos: from + dir * far + normal * 0.02, normal, albedo }
         });
     }
-    probe.buried = close >= RAYS * 3 / 4;
+    probe.buried = close >= RAYS * 3 / 4 || under >= RAYS / 2 * 3 / 4;
     probe
 }
 
@@ -255,7 +267,7 @@ impl Probes {
         lamp: (Vec3, f32, Vec3),
         time: f32,
     ) -> &[u8] {
-        self.update_with(trees, map, centre, lamp, Default::default(), time)
+        self.update_with(trees, map, centre, lamp, Default::default(), (None, time))
     }
 
     /// `update`, with what reaches the probes' hits from all but the lantern, and what glows.
@@ -266,7 +278,8 @@ impl Probes {
         centre: Vec2,
         lamp: (Vec3, f32, Vec3),
         (others, glow): (Option<Others>, Glow),
-        time: f32,
+        // With `Look::heights`: the height of what is looked at, and the ground's trees.
+        (land, time): (Option<(f32, &[&Bvh])>, f32),
     ) -> &[u8] {
         let shape = self.shape;
         let Shape { side, layers, across, .. } = *shape;
@@ -280,6 +293,11 @@ impl Probes {
         self.ease = if since.is_finite() { 1.0 - 0.8f32.powf(since.clamp(0.0, 0.25) * 60.0) } else { 1.0 };
         let frame = self.frame;
         self.columns.resize(side * side, Column::default());
+        let floor = land.map_or(0.0, |(height, _)| super::shade::floor_over(self.floor, height));
+        if floor != self.floor {
+            self.floor = floor;
+            self.columns.iter_mut().for_each(|c| c.cell = None);
+        }
         // With nothing held yet, or after `forget`, all is done in one go.
         let whole = !since.is_finite() || self.columns.iter().all(|c| c.cell.is_none());
         let width = side * across;
@@ -298,8 +316,12 @@ impl Probes {
                     new += fresh as usize;
                     again += !fresh as usize;
                     let near = reaching(&all, at - shape.reach, at + shape.reach);
+                    let land = land.map(|(_, ground)| reaching(ground, at - shape.reach, at + shape.reach));
                     let mut probes: Vec<Probe> = (0..layers)
-                        .map(|k| trace(&near, at.extend((k as f32 + 0.5) * shape.rise), shape.reach))
+                        .map(|k| {
+                            let from = at.extend(floor + (k as f32 + 0.5) * shape.rise);
+                            trace(&near, land.as_deref(), from, shape.reach)
+                        })
                         .collect();
                     // What was lit eases on to what the new rays find.
                     if !fresh {
@@ -367,7 +389,7 @@ impl Probes {
     /// What glows gives the probes past `dark`: worked out where the column is new or its tile's list is, then eased
     /// while the tile is restless.
     fn shine(&mut self, dark: &[&Bvh]) {
-        let Self { shape, ref tiles, ref mut columns, frame, .. } = *self;
+        let Self { shape, ref tiles, ref mut columns, frame, floor, .. } = *self;
         let Tiles { every, ease, .. } = *tiles;
         bands(columns, shape.side, |row, columns| {
             for (x, column) in columns.iter_mut().enumerate() {
@@ -384,7 +406,7 @@ impl Probes {
                 let near = if stale { reaching(dark, at - far, at + far) } else { Vec::new() };
                 for (k, probe) in column.probes.iter_mut().enumerate() {
                     if stale {
-                        let p = at.extend((k as f32 + 0.5) * shape.rise);
+                        let p = at.extend(floor + (k as f32 + 0.5) * shape.rise);
                         probe.aim = tile.list.iter().map(|e| e.given(p, &near)).sum();
                     }
                     let eases = !new && tile.restless > 0;
@@ -536,7 +558,7 @@ mod tests {
         let off = (Vec3::ZERO, 0.0, Vec3::ONE);
         let lit = |walls: &[Bvh], others: Option<Others>| {
             let mut probes = Probes::deep();
-            probes.update_with(walls, &[], Vec2::ZERO, off, (others, Default::default()), 0.0);
+            probes.update_with(walls, &[], Vec2::ZERO, off, (others, Default::default()), (None, 0.0));
             let at = |p: Vec2| {
                 let slot = (p / DEEP_STEP).floor().as_ivec2().rem_euclid(IVec2::splat(DEEP_SIDE as i32));
                 probes.columns[slot.y as usize * DEEP_SIDE + slot.x as usize].probes[1].light

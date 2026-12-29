@@ -18,7 +18,9 @@ use crate::particles::{self, Emitter, Meets};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
 use crate::plants::Plant;
 use crate::profile::STAGES;
-use crate::renderer::{Figures, GRAIN, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather};
+use crate::renderer::{
+    Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather,
+};
 use crate::rig::{Place, Pose, Rig, Transform};
 use crate::text::{self, Face};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
@@ -857,24 +859,29 @@ pub unsafe extern "C" fn gly_editing(app: *mut App) -> bool {
 
 // --- Drawing ---
 
-fn within_x_y(batch: &Batch, x_y: std::ops::RangeInclusive<f32>) -> bool {
-    let inside = |p: Vec3| x_y.contains(&p.x) && x_y.contains(&p.y) && p.z.abs() <= WORLD_HEIGHT;
+fn within_x_y(batch: &Batch, x_y: std::ops::RangeInclusive<f32>, range: Option<Heights>) -> bool {
+    let high = |z: f32| z.abs() <= WORLD_HEIGHT || range.is_some_and(|r| (r.low..=r.high).contains(&z));
+    let inside = |p: Vec3| x_y.contains(&p.x) && x_y.contains(&p.y) && high(p.z);
     let all = batch.vertices.iter().map(|v| v.pos).chain(batch.glyphs.iter().chain(&batch.water).map(|g| g.pos));
     all.into_iter().all(inside)
 }
 
-fn loadable(batch: &Batch) -> Checked {
-    let ok = within_x_y(batch, 0.0..=WORLD);
-    if ok { Ok(()) } else { Err("a world must lie in x and y 0 to 1024, z -1000 to 1000") }
+fn loadable(batch: &Batch, range: Option<Heights>) -> Checked {
+    let ok = within_x_y(batch, 0.0..=WORLD, range);
+    if ok { Ok(()) } else { Err("a world must lie in x and y 0 to 1024, z -1000 to 1000 or the map's heights") }
 }
 
-fn addable(batch: &Batch) -> Checked {
-    let ok = within_x_y(batch, -FAR_WORLD..=FAR_WORLD);
-    if ok { Ok(()) } else { Err("an added chunk must lie in x and y -5000 to 5000, z -1000 to 1000") }
+fn addable(batch: &Batch, range: Option<Heights>) -> Checked {
+    let ok = within_x_y(batch, -FAR_WORLD..=FAR_WORLD, range);
+    if ok {
+        Ok(())
+    } else {
+        Err("an added chunk must lie in x and y -5000 to 5000, z -1000 to 1000 or the map's heights")
+    }
 }
 
 /// A chunk as given, checked by `fits`, and copied.
-unsafe fn copied(chunk: &GlyChunk, fits: fn(&Batch) -> Checked) -> Checked<(Vec2, Batch)> {
+unsafe fn copied(chunk: &GlyChunk, fits: impl Fn(&Batch) -> Checked) -> Checked<(Vec2, Batch)> {
     let batch = unsafe { get(chunk.batch) }?;
     fits(batch)?;
     let centre = two(chunk.centre)?;
@@ -890,7 +897,9 @@ pub unsafe extern "C" fn gly_load_world(app: *mut App, chunks: *const GlyChunk, 
     done("gly_load_world", || {
         let app = some(app)?;
         let chunks = unsafe { slice(chunks, n) }?;
-        let copies = chunks.iter().map(|c| unsafe { copied(c, loadable) }).collect::<Checked<Vec<_>>>()?;
+        let range = unsafe { (*app).renderer.look.heights };
+        let fits = |b: &Batch| loadable(b, range);
+        let copies = chunks.iter().map(|c| unsafe { copied(c, fits) }).collect::<Checked<Vec<_>>>()?;
         unsafe { (*app).renderer.load_world(&copies) };
         Ok(())
     })
@@ -905,8 +914,11 @@ pub unsafe extern "C" fn gly_add_chunk(app: *mut App, chunk: *const GlyChunk, ke
     done("gly_add_chunk", || {
         let app = some(app)?;
         let key = unsafe { get_mut(key) }?;
-        let (centre, batch) = unsafe { copied(get(chunk)?, addable) }?;
-        *key = unsafe { (*app).renderer.add(Piece::new(centre, batch)) };
+        let range = unsafe { (*app).renderer.look.heights };
+        let (centre, batch) = unsafe { copied(get(chunk)?, |b| addable(b, range)) }?;
+        let piece = Piece::new(centre, batch);
+        let piece = if range.is_some() { piece.on_hills() } else { piece };
+        *key = unsafe { (*app).renderer.add(piece) };
         Ok(())
     })
 }
@@ -972,7 +984,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
         // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
         // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
         // `gly_set_glow_light`,
-        // `gly_set_open`, `gly_set_plants` and `gly_set_shadows`.
+        // `gly_set_open`, `gly_set_plants`, `gly_set_shadows` and `gly_set_heights`.
         let kept = Look {
             sky: old.sky,
             weather: old.weather,
@@ -988,6 +1000,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
             open: old.open,
             plants: old.plants,
             shadows: old.shadows,
+            heights: old.heights,
             ..new
         };
         unsafe { (*app).renderer.look = kept };
@@ -1168,6 +1181,27 @@ pub unsafe extern "C" fn gly_set_glow_light(app: *mut App, strength: f32) -> boo
         let app = some(app)?;
         let strength = glow_light(strength)?;
         unsafe { (*app).renderer.look.glow_light = strength };
+        Ok(())
+    })
+}
+
+fn heights(low: f32, high: f32) -> Checked<Heights> {
+    let near = |v: f32| within(v, -LIMIT, LIMIT, "the map's heights must be given in numbers");
+    let (low, high) = (near(low)?, near(high)?);
+    Heights { low, high }.held().ok_or("the lowest point of the map must lie below the highest")
+}
+
+/// Says that the game's map lies between the heights `low` and `high`, wherever they are: all of it is then lit,
+/// shaded and drawn right, its ground is what is of `GLY_MATERIAL_GROUND` instead of the plane at height 0, and the
+/// great light's map follows the camera. Set it before the world is loaded or added. Water stays at
+/// `GLY_WATER_LEVEL`. Chunks may then reach past z -1000 to 1000 as far as the range does. False, and nothing
+/// changed, unless both are finite numbers within a million and `low` is below `high`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_heights(app: *mut App, low: f32, high: f32) -> bool {
+    done("gly_set_heights", || {
+        let app = some(app)?;
+        let range = heights(low, high)?;
+        unsafe { (*app).renderer.look.heights = Some(range) };
         Ok(())
     })
 }
@@ -3115,12 +3149,12 @@ mod tests {
             assert!(!gly_set_font(9, [0u8; 4].as_ptr(), 4) && !gly_set_font(0, std::ptr::null(), 4));
             assert!(!gly_set_font(0, [0u8; 4].as_ptr(), 4) && !gly_set_font(0, std::ptr::null(), 0));
             assert!((*b).vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_finite()));
-            assert!(loadable(&*b).is_ok());
+            assert!(loadable(&*b, None).is_ok());
             assert!(gly_batch_glyph(b, GlyVec3 { x: -1.0, ..NONE }, 65, 1.0, 0.0, 0.0, ONE));
             // Too far from the origin for a whole world, not for a chunk of a streamed one.
-            assert!(loadable(&*b).is_err() && addable(&*b).is_ok());
+            assert!(loadable(&*b, None).is_err() && addable(&*b, None).is_ok());
             assert!(gly_batch_glyph(b, GlyVec3 { x: 6000.0, ..NONE }, 65, 1.0, 0.0, 0.0, ONE));
-            assert!(addable(&*b).is_err());
+            assert!(addable(&*b, None).is_err());
             gly_batch_free(b);
             // Twice, and a batch that is not ours to free.
             gly_batch_free(b);
@@ -3318,6 +3352,10 @@ mod tests {
         assert!(weather(&GlyWeather { wind: GlyVec2 { x: 0.0, y: f32::INFINITY }, ..calm }).is_err());
         assert!(shown_share(0.0).is_ok() && shown_share(1.1).is_err() && shown_share(f32::NAN).is_err());
         assert!(glow_light(8.0).is_ok() && glow_light(8.1).is_err() && glow_light(f32::NAN).is_err());
+        assert!(heights(-200.0, 300.0).is_ok());
+        for (low, high) in [(1.0, 1.0), (2.0, 1.0), (f32::NAN, 1.0), (0.0, f32::INFINITY), (-2e6, 0.0)] {
+            assert!(heights(low, high).is_err(), "{low} {high}");
+        }
         assert!(shafts(4.0).is_ok() && shafts(-0.1).is_err() && shafts(f32::NAN).is_err());
         assert!(opening(1.0, 2.0, 9.0, 4.0, 1.0).is_ok() && opening(1.0, 2.0, -1.0, 4.0, 1.0).is_err());
         assert!(opening(f32::NAN, 0.0, 1.0, 1.0, 0.0).is_err() && opening(0.0, 0.0, 1.0, 1.0, 1.5).is_err());
@@ -3334,6 +3372,7 @@ mod tests {
                 !gly_set_deep(null_mut(), true)
                     && !gly_set_shafts(null_mut(), 1.0)
                     && !gly_set_glow_light(null_mut(), 1.0)
+                    && !gly_set_heights(null_mut(), 0.0, 1.0)
             );
             assert!(!gly_set_open(null_mut(), 0.0, 0.0, 1.0, 1.0, 1.0));
             assert!(!gly_set_shadows(null_mut(), true));

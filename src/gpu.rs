@@ -10,7 +10,7 @@ use super::probes;
 use super::profile::{Profile, Stage};
 use super::renderer::{Uniforms, try_shader};
 use super::shade;
-use super::trace::{self, Bvh, Light};
+use super::trace::{self, Bvh, Light, Plane};
 use super::tracer::Work;
 use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2};
 use miniquad::*;
@@ -342,7 +342,7 @@ impl Gpu {
             let Some(part) = light.part(key) else { continue };
             let mut texels = Vec::new();
             let trees: Vec<Tree> = part
-                .trees()
+                .trees(light.range.is_some())
                 .into_iter()
                 .filter(|(tree, _)| !tree.is_empty())
                 .map(|(tree, kind)| {
@@ -465,8 +465,10 @@ impl Gpu {
         rings[3] = [sky.size.x as f32, sky.size.y as f32, sky.texel, sky.top];
         let world = if panes { trace::GLASS } else { trace::SOLID | trace::CROWN | trace::PAPER };
         let world = if sky.world { world } else { 0 };
-        rings[4] = [sky.span, world as f32, (sky.figures && !panes) as u8 as f32, panes as u8 as f32];
-        let uniforms = Uniforms { rings, toward: sky.toward.extend(0.0).to_array(), ..Default::default() };
+        rings[4] = [sky.plane.span, world as f32, (sky.figures && !panes) as u8 as f32, panes as u8 as f32];
+        let Plane { toward, low, base, .. } = sky.plane;
+        let span = [low, base, 0.0, 0.0];
+        let uniforms = Uniforms { rings, toward: toward.extend(0.0).to_array(), span, ..Default::default() };
         // In bands, so that no draw is long enough to be taken for a hang.
         let band = ((1 << 20) / size.x).max(1);
         for y in (0..size.y).step_by(band as usize) {
@@ -502,8 +504,7 @@ impl Gpu {
             size: light.size,
             texel: trace::MOON_TEXEL,
             top: light.top(),
-            span: light.span,
-            toward: light.toward,
+            plane: light.plane(),
             world: true,
             figures: false,
         };
@@ -524,8 +525,8 @@ impl Gpu {
                 }
             }
             let Some((_, pass, _)) = self.coming else { return };
-            let toward = if shading.turned { light.toward } else { light.coming_toward() };
-            let coming = Sky { toward, ..sky };
+            let plane = if shading.turned { light.plane() } else { light.coming_plane() };
+            let coming = Sky { plane, ..sky };
             ctx.begin_pass(Some(pass), PassAction::Nothing);
             if let Some((from, to)) = shading.rows {
                 let half = light.size.y as usize;
@@ -585,12 +586,11 @@ impl Gpu {
             let sky = Sky {
                 origin: uvec2(0, super::renderer::shade_rows()[0] as u32),
                 target: super::renderer::lantern_size(),
-                first: (frame.centre / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2,
+                first: (light.cast_centre(frame.centre) / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2,
                 size: UVec2::splat(side),
                 texel: shade::CAST_TEXEL,
                 top,
-                span: light.span.max(trace::MOON_SPAN),
-                toward: light.toward,
+                plane: light.plane(),
                 world: false,
                 figures: figures.is_some(),
             };
@@ -608,8 +608,7 @@ impl Gpu {
                 size: light.size,
                 texel: trace::MOON_TEXEL,
                 top: light.top().max(top),
-                span: light.span,
-                toward: light.toward,
+                plane: light.plane(),
                 world: true,
                 figures: true,
             };
@@ -640,7 +639,8 @@ impl Gpu {
             tall: [if light.span > 0.0 { light.span } else { trace::MOON_SPAN }, 0.0, 0.0, 0.0],
             air: [0.0, 0.0, used as f32, 0.0],
             lamps,
-            shade: [frame.shadows as u8 as f32, 0.0, 0.0, 0.0],
+            shade: [frame.shadows as u8 as f32, 0.0, light.floor(), light.deep.floor],
+            span: [light.low(), light.base, 1.0, light.ground],
             ..Default::default()
         };
 
@@ -656,7 +656,7 @@ impl Gpu {
             for panes in 0..1 + light.glazed as usize {
                 let mut rings = base.rings;
                 [rings[0], rings[1], rings[2]] = [top, figures, from.extend(radius).to_array()];
-                rings[3] = [scale, near, panes as f32, 0.0];
+                rings[3] = [scale, near, panes as f32, light.range.is_some() as u8 as f32];
                 let at = vec2(0.0, size.y * (slot + panes * (1 + MOST)) as f32);
                 let images = [self.world.id, self.moving.id];
                 self.quad(ctx, &self.maps, &images, (at, size, target), Uniforms { rings, ..base });
@@ -758,8 +758,7 @@ struct Sky {
     texel: f32,
     /// Where the rays start, and what the heights run over.
     top: f32,
-    span: f32,
-    toward: Vec3,
+    plane: Plane,
     /// Which of the two cast: the world's trees, and the figures'.
     world: bool,
     figures: bool,

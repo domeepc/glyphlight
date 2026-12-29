@@ -84,7 +84,7 @@ vec3 dust(vec3 p) {
     vec3 lit_air = vec3(0.0);
     for (int i = 0; i < steps; i++) {
         vec3 q = p + view * (float(i) + shift) * far;
-        float thin = 1.0 - smoothstep(20.0, 32.0, q.z);
+        float thin = 1.0 - smoothstep(20.0, 32.0, q.z - u_span.w);
         if (thin <= 0.0) break;
         vec4 pane = moon_stained(q);
         // What has come through a pane is seen wherever it is, and more strongly, for all that the pane has taken.
@@ -127,7 +127,7 @@ void main() {
     // A square of the world that is faded out dissolves.
     if (u_turn.z > 0.0 && bayer(gl_FragCoord.xy + u_grid.xy) < u_turn.z) discard;
     // Open whatever stands between the camera and the player.
-    if ((!actor || placed) && !mirror && u_fx.y > 0.5 && material != GROUND && material != WATER && v_pos.z > 0.25) {
+    if ((!actor || placed) && !mirror && u_fx.y > 0.5 && material != GROUND && material != WATER && v_pos.z - u_span.w > 0.25) {
         vec3 here = iso(v_pos), him = iso(u_player.xyz + vec3(0, 0, 0.8));
         vec2 off = (here.xy - him.xy) / u_player.w;
         float hole = 1.0 - smoothstep(1.2, 2.3, length(off * vec2(0.85, 0.8)) / u_fx.y);

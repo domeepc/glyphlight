@@ -59,12 +59,12 @@ impl Camera {
 
     /// Whether anything standing on the ground within `radius` of `p` can reach the window.
     pub fn sees(&self, p: Vec2, radius: f32) -> bool {
-        self.sees_up_to(p, radius, TALL)
+        self.sees_up_to(p, radius, (0.0, TALL))
     }
 
-    /// `sees`, for what stands `tall`.
-    pub(crate) fn sees_up_to(&self, p: Vec2, radius: f32, tall: f32) -> bool {
-        let px = self.project(p.extend(0.0));
+    /// `sees`, for what stands `tall` from the height `low` up.
+    pub(crate) fn sees_up_to(&self, p: Vec2, radius: f32, (low, tall): (f32, f32)) -> bool {
+        let px = self.project(p.extend(low));
         let r = radius * self.pixels_per_unit();
         // Tall trees below the window still reach up into it.
         let tall = tall * self.pixels_per_unit();

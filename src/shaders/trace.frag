@@ -142,8 +142,8 @@ void main() {
     vec3 inv = 1.0 / mix(dir, vec3(1e-9), lessThan(abs(dir), vec3(1e-9)));
     vec3 from = u_rings[2].xyz;
     float scale = u_rings[3].x;
-    // Nothing lies under the ground.
-    float far = z < 0.0 ? min(u_rings[2].w, (from.z + 0.3) / -z) : u_rings[2].w;
+    // Nothing lies under the ground, where that is the plane at height 0: with a range it is among the trees.
+    float far = z < 0.0 && u_rings[3].w < 0.5 ? min(u_rings[2].w, (from.z + 0.3) / -z) : u_rings[2].w;
     bool met = false;
     vec3 colour = vec3(0.0);
     if (u_rings[3].z > 0.5) {
@@ -173,9 +173,9 @@ void main() {
     // `trace::met_at`.
     vec3 to = normalize(u_toward.xyz);
     float top = u_rings[3].w;
-    vec3 from = vec3((vec2(at) + 0.5) * u_rings[3].z, 0.0) + to / to.z * top, dir = -to;
+    vec3 from = vec3((vec2(at) + 0.5) * u_rings[3].z, u_span.y) + to / to.z * (top - u_span.y), dir = -to;
     vec3 inv = 1.0 / mix(dir, vec3(1e-9), lessThan(abs(dir), vec3(1e-9)));
-    float far = (top - MOON_LOW) / to.z;
+    float far = (top - u_span.x) / to.z;
     bool met = false;
     vec3 colour = vec3(0.0);
     int mask = int(u_rings[4].y);
@@ -184,7 +184,7 @@ void main() {
     if (u_rings[4].z > 0.5 && enter(u_moving, figures.x, from, inv, 0.0, far) < NONE) {
         tree(u_moving, figures.x, figures.y, figures.z, figures.w, from, dir, inv, 0.0, far, met, colour);
     }
-    vec2 low = bytes((top - far * to.z - MOON_LOW) / u_rings[4].x);
+    vec2 low = bytes((top - far * to.z - u_span.x) / u_rings[4].x);
     if (u_rings[4].w > 0.5) {
         frag = met ? vec4(low, dyed(colour)) : vec4(0.0);
     } else {
@@ -242,7 +242,7 @@ void main() {
         vec2 p = ground - slant * z;
         vec2 off = p - from.xy;
         if (dot(off, off) < radius * radius) {
-            vec3 to = vec3(p, z) - from;
+            vec3 to = vec3(p, z + u_span.w) - from;
             float d = max(length(to), 0.01);
             float lit = pow(max(1.0 - d / radius, 0.0), 1.7) * seen_once(to / d, d, 0, LANTERN_FAR);
             sum += lit * (1.0 - z / FOG_TOP) * (1.0 + MIST_WET * damp_at(p)) * rise * 2.0;
@@ -303,13 +303,13 @@ vec3 given(vec3 p, vec3 n, vec3 at, float radius, int map, float far) {
 // `Light::sunlit` and `Light::stained`.
 vec3 sunned(vec3 p) {
     ivec2 from;
-    if (!mapped(p.xy - u_toward.xy / u_toward.z * p.z, from)) return vec3(1.0);
+    if (!mapped(slanted(p), from)) return vec3(1.0);
     ivec2 at = held(from);
-    float low = sixteen(texelFetch(u_moon, at, 0).rg) * u_tall.x + MOON_LOW;
+    float low = sixteen(texelFetch(u_moon, at, 0).rg) * u_tall.x + u_span.x;
     vec3 sun = vec3(clamp((p.z - low + 0.3) / 0.24, 0.0, 1.0));
     if (u_snow.z > 0.5) {
         vec4 t = texelFetch(u_moon, at + ivec2(0, moon_size().y), 0);
-        if (p.z < sixteen(t.rg) * u_tall.x + MOON_LOW - 0.18) sun *= dye(t.ba);
+        if (p.z < sixteen(t.rg) * u_tall.x + u_span.x - 0.18) sun *= dye(t.ba);
     }
     return sun;
 }
@@ -371,7 +371,8 @@ void main() {
         // Off its turn it waits; at rest it is as it was.
         return;
     }
-    vec3 p = vec3((vec2(cell) + 0.5) * u_rings[5].w, (float(probe.z) + 0.5) * u_rings[2].y);
+    float floor_ = u_rings[6].y > 0.5 ? u_shade.w : u_shade.z;
+    vec3 p = vec3((vec2(cell) + 0.5) * u_rings[5].w, floor_ + (float(probe.z) + 0.5) * u_rings[2].y);
     vec3 sum = vec3(0.0), colour = vec3(0.0);
     // `glow::Emitter::given`.
     for (int i = 0; i < min(list.y, MOST); i++) {

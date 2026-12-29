@@ -134,7 +134,7 @@ void main() {
     vec3 at = iso(p);
     at.xy += (across * shape.x + up * (shape.y - size * 0.5) * (size / style.y)) * u_player.w * (size / style.y);
     // Just clear of the sheet it floats on.
-    at.z -= 0.007;
+    at.z -= 0.007 * u_span.z;
     gl_Position = to_clip(at);
 #elif defined(UI)
     v_color = color;
@@ -168,7 +168,9 @@ void main() {
     // The same, as it lies to the usual view.
     vec2 lies = unturned(off);
     float near = max(1.0 - length(off) / 0.75, 0.0);
-    if (!plant && pos.z < 0.8 && style.w > 0.0) angle -= clamp((lies.x - lies.y) * 6.0, -1.0, 1.0) * near * 1.1;
+    // How high over the ground, which is taken to lie where `u_span.w` says.
+    float over = pos.z - u_span.w;
+    if (!plant && over < 0.8 && style.w > 0.0) angle -= clamp((lies.x - lies.y) * 6.0, -1.0, 1.0) * near * 1.1;
 
     float push = 0.0;
     if (plant) {
@@ -199,7 +201,7 @@ void main() {
     // Snow on the world's own loose characters, the upper ones and their tips first.
     float white = u_grid.w < 0.5 && u_grid.z < 0.5 && u_snow.x > 0.0 && style.w >= 0.0
                 ? u_snow.x * open_sky(pos, vec3(0, 0, 1)) : 0.0;
-    float snow = white * mix(0.25, 1.0, max(corner.y, smoothstep(0.2, 1.5, pos.z)))
+    float snow = white * mix(0.25, 1.0, max(corner.y, smoothstep(0.2, 1.5, over)))
                * smoothstep(-0.2, 0.3, u_snow.x * 1.3 - hash(pos.xy * 53.0));
     // A gust turns up the pale side of what it bends.
     vec3 own = mix(plant ? color * (1.0 + 0.45 * push) : color, vec3(0.62, 0.68, 0.78), clamp(snow, 0.0, 1.0));
@@ -209,7 +211,7 @@ void main() {
     // Cut a window through branches that hang between the camera and the player.
     vec2 from_player = (iso(pos).xy - iso(u_player.xyz + vec3(0, 0, 0.9)).xy) / u_player.w;
     float hole = 1.0 - smoothstep(2.0, 3.6, length(from_player * vec2(0.85, 1.0)) / max(u_fx.y, 1.0));
-    hole *= u_fx.y > 0.5 && style.w > -2.0 && u_grid.w < 2.5 && pos.z > 0.9 ? 1.0 - smoothstep(0.3, 0.7, lies.x + lies.y) : 0.0;
+    hole *= u_fx.y > 0.5 && style.w > -2.0 && u_grid.w < 2.5 && over > 0.9 ? 1.0 - smoothstep(0.3, 0.7, lies.x + lies.y) : 0.0;
     // Glyphs shrink away, into the hole or into the dark, rather than popping.
     float peak = max(v_color.r, max(v_color.g, v_color.b));
     float size = smoothstep(0.012, 0.03, peak) * smoothstep(hole * 1.25 - 0.25, hole * 1.25, hash(pos.xy * 91.0 + pos.z));
@@ -229,9 +231,9 @@ void main() {
     // `Look::stroke`: what bends in the wind is drawn narrower, so its strokes are finer.
     if (u_cell.x > 0.0 && style.w > 0.0) shape.x *= u_cell.x;
     // Snow weighs the grass down.
-    if (style.w > 0.0 && pos.z < 0.9) shape.y *= 1.0 - 0.35 * white;
+    if (style.w > 0.0 && over < 0.9) shape.y *= 1.0 - 0.35 * white;
     // Grass right in front of him is trodden low.
-    if (u_fx.y > 0.5 && style.w > 0.0 && pos.z < 0.9) {
+    if (u_fx.y > 0.5 && style.w > 0.0 && over < 0.9) {
         shape *= 1.0 - 0.6 * (1.0 - smoothstep(0.6, 1.6, length(off) / max(u_fx.y, 1.0))) * smoothstep(0.0, 0.3, -(lies.x + lies.y));
     }
     float s = sin(angle), c = cos(angle);

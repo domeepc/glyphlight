@@ -899,6 +899,15 @@ bool gly_set_deep(struct GlyApp *app,
 bool gly_set_glow_light(struct GlyApp *app,
                         float strength);
 
+// Says that the game's map lies between the heights `low` and `high`, wherever they are: all of it is then lit,
+// shaded and drawn right, its ground is what is of `GLY_MATERIAL_GROUND` instead of the plane at height 0, and the
+// great light's map follows the camera. Set it before the world is loaded or added. Water stays at
+// `GLY_WATER_LEVEL`. Chunks may then reach past z -1000 to 1000 as far as the range does. False, and nothing
+// changed, unless both are finite numbers within a million and `low` is below `high`.
+bool gly_set_heights(struct GlyApp *app,
+                     float low,
+                     float high);
+
 // Sets how strongly the great light is seen in the dust where it comes in, and lamps glow in the air, from now on:
 // 0 is none, as at the start, 1 usual, at most 4. False, and nothing changed, on bad input.
 bool gly_set_shafts(struct GlyApp *app,

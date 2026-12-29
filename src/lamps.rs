@@ -37,6 +37,8 @@ struct Slot {
 
 #[derive(Default)]
 pub struct Lamps {
+    /// The height the view is at, with `Look::heights`; `None` for the flat ground at 0.
+    pub(super) height: Option<f32>,
     /// `Look::shadows`: the maps, and the lantern's, are `FINER`.
     pub(super) fine: bool,
     /// The GPU casts the maps: only say which want it.
@@ -90,12 +92,15 @@ impl Lamps {
         let step = self.time.map_or(1.0, |last| ((time - last) / FADE).clamp(0.0, 1.0));
         self.time = Some(time);
         // How far outside its own light the middle of the view lies.
+        let height = self.height;
         let mut near: Vec<(f32, Lamp)> = lamps
             .iter()
             .filter_map(held)
             .map(|l| {
                 let lit = self.slots.iter().any(|s| s.lamp.is_some_and(|o| o.at.distance(l.at) < SAME));
-                (l.at.xy().distance(centre) - l.radius - if lit { KEPT } else { 0.0 }, l)
+                // With a range, height counts: a lamp far up a tower is far.
+                let off = height.map_or_else(|| l.at.xy().distance(centre), |z| l.at.distance(centre.extend(z)));
+                (off - l.radius - if lit { KEPT } else { 0.0 }, l)
             })
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -147,7 +152,7 @@ impl Lamps {
                     let (map, panes) = slot.bare.split_at_mut(size);
                     let map = if channel == PANES { panes } else { map };
                     if !self.gpu {
-                        cast(map, slot.from, slot.reach, slot.reach, &trees, channel);
+                        cast(map, height.is_none(), slot.from, slot.reach, slot.reach, &trees, channel);
                     }
                 }
             }
@@ -158,7 +163,15 @@ impl Lamps {
                     slot.shown.clone_from(&slot.bare);
                 }
                 if shaded && !self.gpu {
-                    cast(&mut slot.shown[..size], slot.from, slot.reach, slot.reach, &[(figures, CARRIED)], 0);
+                    cast(
+                        &mut slot.shown[..size],
+                        height.is_none(),
+                        slot.from,
+                        slot.reach,
+                        slot.reach,
+                        &[(figures, CARRIED)],
+                        0,
+                    );
                 }
                 (slot.shaded, slot.fresh) = (shaded, true);
             }
@@ -229,7 +242,7 @@ mod tests {
         let mut lamps = Lamps::default();
         lamps.update(&[lamp(0.0)], (&[&wall], &[], None), &figure, Vec2::ZERO, 0.0);
         let mut both = vec![255; lamps.slots[0].bare.len()];
-        cast(&mut both, lamp(0.0).at, 12.5, 12.5, &[(&wall, 0.4), (&figure, CARRIED)], 0);
+        cast(&mut both, true, lamp(0.0).at, 12.5, 12.5, &[(&wall, 0.4), (&figure, CARRIED)], 0);
         assert!(lamps.slots[0].shown == both && lamps.slots[0].bare != both);
         assert_eq!(lamps.changed().count(), 1);
         // The figure gone, the scenery alone is left; and nothing is traced or sent while nothing moves.
