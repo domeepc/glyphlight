@@ -89,7 +89,7 @@ pub struct Work {
     dark: Option<Bvh>,
     pub misted: Option<(IVec2, Vec2, f32)>,
     /// Rectangles of the moon's map the GPU redraws in place of `patches`: where figures stood, from the world alone,
-    /// and where they stand now.
+    /// and where they stand now. Set on the CPU too, where `patches` covers them.
     pub rects: [Option<(IVec2, UVec2)>; 2],
     /// A trace the GPU has yet to draw the light of.
     pub unlit: bool,
@@ -101,9 +101,7 @@ pub struct Work {
 impl Work {
     /// Forgets the last wood.
     pub fn load(&mut self, light: Light) {
-        let gpu = self.light.gpu;
         (self.light, self.frame, self.shaded, self.redrawn) = (light, None, None, false);
-        self.light.gpu = gpu;
         self.patches.clear();
         self.rects = [None; 2];
         self.drops.clear();
@@ -166,17 +164,15 @@ impl Work {
         let figures = Bvh::new(std::mem::take(&mut self.figures));
         lap(Stage::Figures);
         self.light.lamps.fine = frame.shadows;
+        self.misted = None;
         if radius > 0.0 {
-            if !self.light.gpu {
+            if self.light.gpu {
+                self.misted = Some(fog::begin(from.truncate(), &mut self.mist, time, turn));
+            } else {
                 self.light.trace_lantern(from, radius, &figures);
                 lap(Stage::Lantern);
-            }
-            if !self.light.gpu {
                 fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
             }
-        }
-        self.misted = (self.light.gpu && radius > 0.0).then(|| fog::begin(from.truncate(), &mut self.mist, time, turn));
-        if radius > 0.0 {
             lap(Stage::Mist);
         }
         self.light.trace_lamps(&self.lamps, &figures, centre.extend(frame.height), time);
@@ -193,10 +189,12 @@ impl Work {
             self.light.trace_shade(&figures, &self.smoke, centre.extend(frame.height), (from, radius), at_once);
             lap(Stage::Shade);
         }
-        self.rects = if self.light.gpu { [self.shaded, now] } else { [None; 2] };
-        for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
-            let Some(rect) = rect.filter(|_| !self.light.gpu) else { continue };
-            self.patches.extend(self.light.patches(rect, figures));
+        self.rects = [self.shaded, now];
+        if !self.light.gpu {
+            for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
+                let Some(rect) = rect else { continue };
+                self.patches.extend(self.light.patches(rect, figures));
+            }
         }
         self.shaded = now;
         lap(Stage::Figures);
