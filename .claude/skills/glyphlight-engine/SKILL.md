@@ -26,7 +26,8 @@ must serve any game, so nothing in it names one.
    `callers`, `affected`), then read "Things that must change together" in `CLAUDE.md` and go through each
    line that touches your change. The graph does not see GLSL or C.
 2. **Keep the promise.** `Look::default()` and `Scene` draw what they drew before. A new picture needs a new
-   switch, off by default. Light is traced in Rust, not faked in a shader.
+   switch, off by default. Light is ray traced, not faked: on the GPU by `shaders/trace.frag`, on the CPU in Rust
+   as the fallback. A change to one is a change to both.
 3. **Take a before picture** of the demo and any scene that shows the area.
 4. **Implement** the smallest change. New logic gets one small test; a known limit is marked `shortcut:`.
 5. **Regenerate**, as needed:
@@ -34,11 +35,15 @@ must serve any game, so nothing in it names one.
    - `cbindgen --config cbindgen.toml --output include/glyphlight.h` after `src/ffi.rs` or an exported type.
    - For other languages: `ffi.rs`, the header, `docs/C_API.md` and `examples/demo.cpp`.
 6. **Check.** `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, then the pictures below, then
-   `graphify update .`. A pass is all clean, defaults unchanged, the new effect seen.
+   `graphify update .`. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
+   light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card).
 
 ## Patterns
 
 ### Look at a change
+
+Only `GLYPHLIGHT_TRACE=cpu` gives the same bytes from run to run on every machine; compare before and after with it,
+then `gpu` against `cpu`.
 
 ```sh
 cargo run --example demo -- --shot /tmp/x/after.ppm
