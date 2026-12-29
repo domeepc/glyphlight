@@ -19,7 +19,7 @@ from C, C++ and any language that can call C.
   walks, rays, contacts.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
-- **Fur and hair** that hang, swing and blow.
+- **Fur, scales and hair**: locks of strands that hang, swing and blow, and overlapping rows of scales.
 - Water with reflections and rings from every step, text in four faces or your own fonts, a sound mixer, keyboard, mouse
   and gamepad.
 
@@ -29,7 +29,7 @@ from C, C++ and any language that can call C.
 cargo run --example demo
 ```
 
-Walk with WASD or the arrows, drop a ball with Space. `--example fur` shows fur and hair. Building needs Rust, a C compiler
+Walk with WASD or the arrows, drop a ball with Space. `--example fur` shows fur, scales and hair. Building needs Rust, a C compiler
 and libclang.
 
 ## Use it
