@@ -2,9 +2,11 @@
 //!
 //! Walk with WASD or the arrows, Space drops another ball, Escape leaves.
 //! P shows where each frame's time goes, O measures what each switch of the look costs.
+//! C opens the camera flight editor on `flight.txt`, V plays that file (and stops it).
 //! `cargo run --example demo -- --shot <file.ppm> [<width>x<height>]` saves one picture and exits.
 use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
+use glyphlight::film::Flight;
 use glyphlight::glam::{Quat, Vec2, Vec3, vec3};
 use glyphlight::mesh::{Batch, Material};
 use glyphlight::miniquad::KeyCode;
@@ -13,6 +15,7 @@ use glyphlight::rand::{Rng, noise};
 use glyphlight::renderer::Scene;
 use glyphlight::text::{self, Face};
 
+const FLIGHT: &str = "flight.txt";
 const MIDDLE: Vec2 = Vec2::new(64.0, 64.0);
 /// Frames before `--shot` saves: four seconds.
 const SHOT_FRAME: u64 = 240;
@@ -128,6 +131,8 @@ struct Demo {
     /// Seconds gone by, for the gusts.
     clock: f32,
     rng: Rng,
+    /// The flight being played, and how many seconds into it.
+    playing: Option<(Flight, f32)>,
 }
 
 impl Demo {
@@ -154,6 +159,7 @@ impl Demo {
             banner,
             clock: 0.0,
             rng: Rng::new(11),
+            playing: None,
         };
         // A tower of crates to walk into, and two that stand about.
         let crates = [(-0.9, 0.0), (-0.9, 0.73), (-0.9, 1.46), (-0.9, 2.19), (1.0, 0.0), (2.1, 0.0)];
@@ -294,6 +300,18 @@ impl Demo {
             app.renderer.profile.on = true;
             app.renderer.profile.compare();
         }
+        if app.key_pressed(KeyCode::C) {
+            self.playing = None;
+            if let Err(why) = app.edit_flight(FLIGHT) {
+                eprintln!("{why}");
+            }
+        }
+        if app.key_pressed(KeyCode::V) {
+            self.playing = match self.playing {
+                Some(_) => None,
+                None => Flight::load(FLIGHT).map_err(|why| eprintln!("{why}")).ok().map(|flight| (flight, 0.0)),
+            };
+        }
         if app.key_pressed(KeyCode::Escape) {
             app.quit();
         }
@@ -310,14 +328,23 @@ impl Demo {
             text::print_centred(&mut app.layers.ui, pos, Face::Title, size, vec3(0.85, 0.8, 0.68), line);
         }
 
+        let mut camera = Camera {
+            target: at(0.0, 0.8, 0.8),
+            screen,
+            // Stands further off in a narrow window, so that the lamps stay in view.
+            zoom: 1.25 * (screen.x / screen.y / 1.6).clamp(0.55, 1.0),
+            turn: 0.0,
+        };
+        if let Some((flight, time)) = &mut self.playing {
+            camera = flight.at(*time, screen);
+            *time += dt;
+            if *time > flight.duration() {
+                self.playing = None;
+            }
+        }
+
         Scene {
-            camera: Camera {
-                target: at(0.0, 0.8, 0.8),
-                screen,
-                // Stands further off in a narrow window, so that the lamps stay in view.
-                zoom: 1.25 * (screen.x / screen.y / 1.6).clamp(0.55, 1.0),
-                turn: 0.0,
-            },
+            camera,
             time,
             player: self.walker_at() - Vec3::Z * 0.9,
             lantern: (self.lantern(), 9.0),
