@@ -95,7 +95,7 @@ A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `puff`, `wate
 | `layers.close` | Large pictures near the eye, such as a face |
 | `layers.ui` | Text and marks on the screen, in window pixels with y up |
 
-`Material` sets which characters a surface is made of and how it takes light. `Glow` ignores the light and blooms. Pure
+`Material` sets which characters a surface is made of and how it takes light. `Glow` ignores the light, blooms and lights what is round it (see `glow_light`). Pure
 black is the contact shadow: put a flat black blob under a thing to ground it. With `look.shadows` such blobs are
 left out, as the traced shade takes their place.
 
@@ -202,6 +202,7 @@ give the same picture but for a letter here and there; only `cpu` gives the same
 | `weather` | none | Rain, snow, wet, lying snow and wind, see below |
 | `deep` | off | Bounced light in large spaces, see below |
 | `shafts` | 0.0 | The great light seen in dust, and lamps glowing in the air; 1 is usual, at most 4 |
+| `glow_light` | 1.0 | Light that every `Glow` surface gives off, 0 to 8; 0 is none, see below |
 | `open` | none | A hole looked through into a hall, see below |
 | `plants` | off | Plants answer the wind's direction and are trodden down, see below |
 | `shadows` | off | Shadows answer the light, softer the farther they fall, and corners are darker, see below |
@@ -316,6 +317,18 @@ what a surface right at it gets (the lantern's is 2.3, 1.38, 0.6). Set them anew
 matter most to the view are obeyed; one that gives way fades over a third of a second. A lamp that stays put is traced
 once; flicker it by its colour or radius, not its place. Figures throw shadows from the lamps near them, except from one
 they hold, within 0.7 of it. Do not shut a lamp inside a solid: its own model is ignored only within 0.4.
+
+Every surface of `Material::Glow` that is not black casts its own colour on what is round it, scenery, chunks and
+figures in `layers` alike; how strongly is `look.glow_light`. It is traced with the bounced light, so:
+
+- Its shadows are as coarse as the probes (0.5 units) and only the static world casts them; glowing surfaces, glass and
+  paper let it pass. It lights nothing above about 3.6 units, and with `deep`, coarsely, to 35.
+- Without `deep` it is seen within 11.5 units of what the camera looks at.
+- A surface's light goes by its area and colour and fades to nothing within 16 units at most: a small eye is faint.
+- Glowing surfaces within a cell of 1 unit are one light. Where more than 64 lights reach one patch of 4 units, those in
+  cells of 2 units (then 4) are one: none is left out.
+- A `Lamp` or the lantern inside a `Glow` ball lights twice; lower `glow_light` if that is too bright.
+- Particles that glow are characters, not surfaces: give a fire a lamp, as before.
 
 `look.shafts` shows the great light in the dust where it comes through doors, windows and broken roofs (with `deep`,
 indoors only), and lets lamps glow in the air.
