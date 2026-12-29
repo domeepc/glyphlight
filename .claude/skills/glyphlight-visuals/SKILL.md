@@ -111,8 +111,17 @@ maps take twice the memory from the first pane on. Shafts are summed only for th
 and glass makes that march take four times the steps. `antialias` costs four times the pixels. `Material::Paper`
 passes lamp light dimly and shows shadows of whoever stands behind.
 
+## What glows gives light
+
+Every `Material::Glow` surface that is not black lights what is round it, `look.glow_light` 0 to 8, 1 by default. Glowing
+mushrooms, windows and eyes need no `Lamp`. Its shadows are coarse (probes, 0.5 units, static world only), it needs
+`deep` beyond 11.5 units of the view's centre or above 3.6, and particles that glow give none. Where a lamp is needed to
+be sharp, far or shadowed by figures, use a `Lamp`, outside the glowing ball, or turn `glow_light` down.
+
 ## Gotchas
 
+- **A glowing thing washes out its surroundings** → a `Lamp` sits in it, so it lights twice, or it is large → lower
+  `glow_light` or the lamp.
 - **No shafts** → `look.shafts` is 0, nothing stands between sun and air to shape them, or with `deep` the air
   is outdoors → set it to 1 and put the window or broken roof between sun and view.
 - **A closed hall is lit like a field** → `look.deep` is off → turn it on; make walls and roofs a unit thick
@@ -143,6 +152,6 @@ passes lamp light dimly and shows shadows of whoever stands behind.
 
 Last verified 2026-12-28, glyphlight 0.3.0.
 
-- From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_lamps`,
+- From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_glow_light`, `gly_set_lamps`,
   `gly_set_plants`, `gly_set_shadows`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
   `docs/C_API.md`, "Functions".
