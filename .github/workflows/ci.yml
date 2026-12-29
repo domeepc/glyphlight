@@ -43,6 +43,8 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror -Iinclude examples/demo.cpp -o target/demo \
             -Ltarget/debug -lglyphlight -Wl,-rpath,"$PWD/target/debug"
           target/demo --shot shots/cpp.ppm
+          # The light traced by the graphics card, not yet the default here: to be looked at.
+          GLYPHLIGHT_TRACE=gpu cargo run --locked --example demo -- --shot shots/rust-gpu.ppm
           for shot in shots/*.ppm; do
             sips -s format png "$shot" --out "${shot%.ppm}.png" || true
           done
