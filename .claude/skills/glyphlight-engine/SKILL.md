@@ -97,7 +97,10 @@ fn main() -> Result<(), &'static str> {
 
 ### Measure cost
 
-There is no built-in profiler. Time a fixed number of frames of one scene with `std::time::Instant`, with
+`app.renderer.profile` has the time of each stage and `compare()` the cost of each `Look` switch (`src/profile.rs`;
+`docs/GUIDE.md`, "What a frame costs"). A new pass needs a `Stage`, its row in `STAGES` and a `profile.gpu` call.
+
+For what it does not cover, such as macOS GPU time or a change between two builds, time a fixed number of frames of one scene with `std::time::Instant`, with
 vsync off (`vblank_mode=0` on Mesa, `__GL_SYNC_TO_VBLANK=0` on NVIDIA), effect off and on, several runs
 each. The frame waits for the tracer thread, so tracing cost shows in frame time too; `perf record` tells
 Rust from driver time. A difference within the spread between runs is noise.
