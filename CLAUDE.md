@@ -25,6 +25,8 @@ every other language. It came out of The Counting Wood and must serve any game: 
   OpenGL. `shaders/translated.metal` is generated from the GLSL: never edit it by hand.
 - `mesh.rs`: `Batch` and `Layers`, the only things the renderer accepts. `camera.rs`: isometric projection. `text.rs`:
   font faces and text. `rand.rs`: seeded randomness.
+- `profile.rs`: where each frame's time goes, one row in `STAGES` per stage, and what each switch of `Look` costs
+  (`SWITCHES`). A new pass is a `Stage`, its row and, on the GPU, a `profile.gpu` call.
 - `trace.rs`: rays against triangles, in plain Rust: the lantern's shadow map each frame, the moon's when a world is
   loaded and again, a little each frame, when `Look::sky` moves the great light. For a world added chunk by chunk it
   keeps only a window of that map round the camera, traced a tile at a time. `probes.rs`: light that bounces.
