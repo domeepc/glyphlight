@@ -41,7 +41,8 @@ every other language. It came out of The Counting Wood and must serve any game: 
 - `rig.rs`: skeletons, clips, poses, two bone IK and CPU skinning into a `Batch`. `glb.rs`: the JSON reader and loader
   behind `Rig::load`, which trust nothing in a file. `tools/figure.py` makes `tests/figure.glb` with Blender.
 - `particles.rs`: `Emitter`, stepped and drawn by the game as `Physics` and `Hair` are, so it needs no window.
-- `hair.rs`: fur grown on a batch's solids, and hair that swings, both drawn as thin solids.
+- `hair.rs`: fur grown on a batch's solids, `Coat`s of strands or scales that are kept and follow a bent shape, and
+  hair that swings, all drawn as thin solids.
 - `physics.rs`: rapier3d behind a small `Physics`, bodies and cloth. `audio.rs`: the mixer and its device. `gamepad.rs`: evdev; a stub
   off Linux.
 - `ffi.rs`: the whole C interface, and the only file with `unsafe extern`. `include/glyphlight.h` is generated from it.
