@@ -6208,7 +6208,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ maps.frag 79463fe316808dbc
+//@ maps.frag 6cd4a1c39273fc8f
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -6292,16 +6292,16 @@ bool down(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread in
     {
         return false;
     }
-    bool _276;
+    bool _280;
     if (b)
     {
-        _276 = (!a) || (tr < tl);
+        _280 = (!a) || (tr < tl);
     }
     else
     {
-        _276 = b;
+        _280 = b;
     }
-    at = l + int(_276);
+    at = l + int(_280);
     left = (left << uint(1)) | uint(a && b);
     return true;
 }
@@ -6348,17 +6348,17 @@ void tree(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread co
                 float3 q = cross(o, ab.xyz);
                 float v = dot(dir, q) * over;
                 float d = dot(ac.xyz, q) * over;
-                bool _392 = (u >= 0.0) && (v >= 0.0);
-                bool _399;
-                if (_392)
+                bool _396 = (u >= 0.0) && (v >= 0.0);
+                bool _403;
+                if (_396)
                 {
-                    _399 = (u + v) <= 1.0;
+                    _403 = (u + v) <= 1.0;
                 }
                 else
                 {
-                    _399 = _392;
+                    _403 = _396;
                 }
-                if ((_399 && (d > near)) && (d < far))
+                if ((_403 && (d > near)) && (d < far))
                 {
                     far = d;
                     met = true;
@@ -6375,20 +6375,20 @@ void tree(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread co
             float3 param_7 = inv;
             float param_8 = near;
             float param_9 = far;
-            bool _436 = down(s, sSmplr, param_3, param_4, param_5, param_6, param_7, param_8, param_9);
+            bool _440 = down(s, sSmplr, param_3, param_4, param_5, param_6, param_7, param_8, param_9);
             at = param_4;
             left = param_5;
-            if (_436)
+            if (_440)
             {
                 continue;
             }
         }
         int param_10 = at;
         uint param_11 = left;
-        bool _446 = back(param_10, param_11);
+        bool _450 = back(param_10, param_11);
         at = param_10;
         left = param_11;
-        if (!_446)
+        if (!_450)
         {
             return;
         }
@@ -6396,25 +6396,25 @@ void tree(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread co
 }
 
 static inline __attribute__((always_inline))
-void world(thread const int& mask, thread const float3& from, thread const float3& dir, thread const float3& inv, thread const float& near, thread float& far, thread bool& met, thread float3& colour, constant Uniforms& _466, texture2d<float> u_moving, sampler u_movingSmplr, texture2d<float> u_world, sampler u_worldSmplr)
+void world(thread const int& mask, thread const float3& from, thread const float3& dir, thread const float3& inv, thread const float& near, thread float& far, thread bool& met, thread float3& colour, constant Uniforms& _470, texture2d<float> u_moving, sampler u_movingSmplr, texture2d<float> u_world, sampler u_worldSmplr)
 {
-    int4 top = int4(_466.u_rings[0]);
-    bool _474 = top.w == 0;
-    bool _492;
-    if (!_474)
+    int4 top = int4(_470.u_rings[0]);
+    bool _478 = top.w == 0;
+    bool _496;
+    if (!_478)
     {
         int param = top.x;
         float3 param_1 = from;
         float3 param_2 = inv;
         float param_3 = near;
         float param_4 = far;
-        _492 = enter(u_moving, u_movingSmplr, param, param_1, param_2, param_3, param_4) == 1000000015047466219876688855040.0;
+        _496 = enter(u_moving, u_movingSmplr, param, param_1, param_2, param_3, param_4) == 1000000015047466219876688855040.0;
     }
     else
     {
-        _492 = _474;
+        _496 = _478;
     }
-    if (_492)
+    if (_496)
     {
         return;
     }
@@ -6473,20 +6473,20 @@ void world(thread const int& mask, thread const float3& from, thread const float
             float3 param_28 = inv;
             float param_29 = near;
             float param_30 = far;
-            bool _638 = down(u_moving, u_movingSmplr, param_24, param_25, param_26, param_27, param_28, param_29, param_30);
+            bool _642 = down(u_moving, u_movingSmplr, param_24, param_25, param_26, param_27, param_28, param_29, param_30);
             at = param_25;
             left = param_26;
-            if (_638)
+            if (_642)
             {
                 continue;
             }
         }
         int param_31 = at;
         uint param_32 = left;
-        bool _648 = back(param_31, param_32);
+        bool _652 = back(param_31, param_32);
         at = param_31;
         left = param_32;
-        if (!_648)
+        if (!_652)
         {
             return;
         }
@@ -6500,32 +6500,40 @@ float2 bytes(thread const float& x)
     return float2(float(v >> 8), float(v & 255)) / float2(255.0);
 }
 
-fragment main0_out main0(constant Uniforms& _466 [[buffer(0)]], texture2d<float> u_world [[texture(0)]], texture2d<float> u_moving [[texture(1)]], sampler u_worldSmplr [[sampler(0)]], sampler u_movingSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+static inline __attribute__((always_inline))
+float2 dyed(thread const float3& colour)
+{
+    int3 c = int3((fast::clamp(colour, float3(0.0), float3(1.0)) * float3(31.0, 63.0, 31.0)) + float3(0.5));
+    int n = ((c.x << 11) | (c.y << 5)) | c.z;
+    return float2(float(n >> 8), float(n & 255)) / float2(255.0);
+}
+
+fragment main0_out main0(constant Uniforms& _470 [[buffer(0)]], texture2d<float> u_world [[texture(0)]], texture2d<float> u_moving [[texture(1)]], sampler u_worldSmplr [[sampler(0)]], sampler u_movingSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     bool loose = false;
-    int2 at = int2(gl_FragCoord.xy - _466.u_view.xy);
-    float2 size = _466.u_cell.xy;
+    int2 at = int2(gl_FragCoord.xy - _470.u_view.xy);
+    float2 size = _470.u_cell.xy;
     float s = (((float(at.y) + 0.5) / size.y) * 2.0) - 1.0;
     float z = s * abs(s);
     float turn = ((float(at.x) + 0.5) / size.x) * 6.283185482025146484375;
     float3 dir = float3(float2(cos(turn), sin(turn)) * sqrt(1.0 - (z * z)), z);
     float3 inv = float3(1.0) / select(dir, float3(9.999999717180685365747194737196e-10), abs(dir) < float3(9.999999717180685365747194737196e-10));
-    float3 from = _466.u_rings[2].xyz;
-    float scale = _466.u_rings[3].x;
-    float _737;
+    float3 from = _470.u_rings[2].xyz;
+    float scale = _470.u_rings[3].x;
+    float _778;
     if (z < 0.0)
     {
-        _737 = fast::min(_466.u_rings[2].w, (from.z + 0.300000011920928955078125) / (-z));
+        _778 = fast::min(_470.u_rings[2].w, (from.z + 0.300000011920928955078125) / (-z));
     }
     else
     {
-        _737 = _466.u_rings[2].w;
+        _778 = _470.u_rings[2].w;
     }
-    float far = _737;
+    float far = _778;
     bool met = false;
     float3 colour = float3(0.0);
-    if (_466.u_rings[3].z > 0.5)
+    if (_470.u_rings[3].z > 0.5)
     {
         int param = 16;
         float3 param_1 = from;
@@ -6535,106 +6543,696 @@ fragment main0_out main0(constant Uniforms& _466 [[buffer(0)]], texture2d<float>
         float param_5 = far;
         bool param_6 = met;
         float3 param_7 = colour;
-        world(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, _466, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+        world(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, _470, u_moving, u_movingSmplr, u_world, u_worldSmplr);
         far = param_5;
         met = param_6;
         colour = param_7;
-        int3 c = int3((fast::clamp(colour, float3(0.0), float3(1.0)) * float3(31.0, 63.0, 31.0)) + float3(0.5));
-        int n = ((c.x << 11) | (c.y << 5)) | c.z;
-        float4 _810;
+        float4 _825;
         if (met)
         {
             float param_8 = far / scale;
-            _810 = float4(bytes(param_8), float2(float(n >> 8), float(n & 255)) / float2(255.0));
+            float3 param_9 = colour;
+            _825 = float4(bytes(param_8), dyed(param_9));
         }
         else
         {
-            _810 = float4(1.0);
+            _825 = float4(1.0);
         }
-        out.frag = _810;
+        out.frag = _825;
         return out;
     }
     float paper = far;
-    int param_9 = 1;
-    float3 param_10 = from;
-    float3 param_11 = dir;
-    float3 param_12 = inv;
-    float param_13 = _466.u_rings[3].y;
-    float param_14 = far;
-    bool param_15 = met;
-    float3 param_16 = colour;
-    world(param_9, param_10, param_11, param_12, param_13, param_14, param_15, param_16, _466, u_moving, u_movingSmplr, u_world, u_worldSmplr);
-    far = param_14;
-    met = param_15;
-    colour = param_16;
-    int4 figures = int4(_466.u_rings[1]);
-    bool _864 = figures.w > 0;
-    bool _880;
-    if (_864)
+    int param_10 = 1;
+    float3 param_11 = from;
+    float3 param_12 = dir;
+    float3 param_13 = inv;
+    float param_14 = _470.u_rings[3].y;
+    float param_15 = far;
+    bool param_16 = met;
+    float3 param_17 = colour;
+    world(param_10, param_11, param_12, param_13, param_14, param_15, param_16, param_17, _470, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+    far = param_15;
+    met = param_16;
+    colour = param_17;
+    int4 figures = int4(_470.u_rings[1]);
+    bool _873 = figures.w > 0;
+    bool _889;
+    if (_873)
     {
-        int param_17 = figures.x;
-        float3 param_18 = from;
-        float3 param_19 = inv;
-        float param_20 = 0.699999988079071044921875;
-        float param_21 = far;
-        _880 = enter(u_moving, u_movingSmplr, param_17, param_18, param_19, param_20, param_21) < 1000000015047466219876688855040.0;
+        int param_18 = figures.x;
+        float3 param_19 = from;
+        float3 param_20 = inv;
+        float param_21 = 0.699999988079071044921875;
+        float param_22 = far;
+        _889 = enter(u_moving, u_movingSmplr, param_18, param_19, param_20, param_21, param_22) < 1000000015047466219876688855040.0;
     }
     else
     {
-        _880 = _864;
+        _889 = _873;
     }
-    if (_880)
+    if (_889)
     {
-        int param_22 = figures.x;
-        int param_23 = figures.y;
-        int param_24 = figures.z;
-        int param_25 = figures.w;
-        float3 param_26 = from;
-        float3 param_27 = dir;
-        float3 param_28 = inv;
-        float param_29 = 0.699999988079071044921875;
-        float param_30 = far;
-        bool param_31 = met;
-        float3 param_32 = colour;
-        tree(u_moving, u_movingSmplr, param_22, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32);
-        far = param_30;
-        met = param_31;
-        colour = param_32;
+        int param_23 = figures.x;
+        int param_24 = figures.y;
+        int param_25 = figures.z;
+        int param_26 = figures.w;
+        float3 param_27 = from;
+        float3 param_28 = dir;
+        float3 param_29 = inv;
+        float param_30 = 0.699999988079071044921875;
+        float param_31 = far;
+        bool param_32 = met;
+        float3 param_33 = colour;
+        tree(u_moving, u_movingSmplr, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32, param_33);
+        far = param_31;
+        met = param_32;
+        colour = param_33;
     }
     bool thin = false;
-    int param_33 = 8;
-    float3 param_34 = from;
-    float3 param_35 = dir;
-    float3 param_36 = inv;
-    float param_37 = 0.0500000007450580596923828125;
-    float param_38 = paper;
-    bool param_39 = thin;
-    float3 param_40 = colour;
-    world(param_33, param_34, param_35, param_36, param_37, param_38, param_39, param_40, _466, u_moving, u_movingSmplr, u_world, u_worldSmplr);
-    paper = param_38;
-    thin = param_39;
-    colour = param_40;
-    float2 _932;
+    int param_34 = 8;
+    float3 param_35 = from;
+    float3 param_36 = dir;
+    float3 param_37 = inv;
+    float param_38 = 0.0500000007450580596923828125;
+    float param_39 = paper;
+    bool param_40 = thin;
+    float3 param_41 = colour;
+    world(param_34, param_35, param_36, param_37, param_38, param_39, param_40, param_41, _470, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+    paper = param_39;
+    thin = param_40;
+    colour = param_41;
+    float2 _941;
     if (met)
     {
-        float param_41 = far / scale;
-        _932 = bytes(param_41);
+        float param_42 = far / scale;
+        _941 = bytes(param_42);
     }
     else
     {
-        _932 = float2(1.0);
+        _941 = float2(1.0);
     }
-    float2 _944;
+    float2 _953;
     if (thin)
     {
-        float param_42 = paper / scale;
-        _944 = bytes(param_42);
+        float param_43 = paper / scale;
+        _953 = bytes(param_43);
     }
     else
     {
-        _944 = float2(1.0);
+        _953 = float2(1.0);
     }
-    out.frag = float4(_932, _944);
+    out.frag = float4(_941, _953);
+    return out;
+}
+
+//@ heights.vert 785d9f2b6eac7088
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ heights.frag b68723da0b25b52b
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+int2 wrapped(thread const int2& a, thread const int2& n)
+{
+    int2 m = abs(a) % n;
+    bool _712 = a.x < 0;
+    bool _718;
+    if (_712)
+    {
+        _718 = m.x > 0;
+    }
+    else
+    {
+        _718 = _712;
+    }
+    int _719;
+    if (_718)
+    {
+        _719 = n.x - m.x;
+    }
+    else
+    {
+        _719 = m.x;
+    }
+    bool _733 = a.y < 0;
+    bool _739;
+    if (_733)
+    {
+        _739 = m.y > 0;
+    }
+    else
+    {
+        _739 = _733;
+    }
+    int _740;
+    if (_739)
+    {
+        _740 = n.y - m.y;
+    }
+    else
+    {
+        _740 = m.y;
+    }
+    return int2(_719, _740);
+}
+
+static inline __attribute__((always_inline))
+float4 texel(texture2d<float> s, sampler sSmplr, thread const int& i)
+{
+    return s.read(uint2(int2(i & 2047, i >> 11)), 0);
+}
+
+static inline __attribute__((always_inline))
+float enter(texture2d<float> s, sampler sSmplr, thread const int& node, thread const float3& from, thread const float3& inv, thread const float& near, thread const float& far)
+{
+    int param = node;
+    float3 lo = texel(s, sSmplr, param).xyz;
+    int param_1 = node + 1;
+    float3 hi = texel(s, sSmplr, param_1).xyz;
+    bool3 back = inv < float3(0.0);
+    float3 a = (select(lo, hi, back) - from) * inv;
+    float3 b = (select(hi, lo, back) - from) * inv;
+    float t0 = fast::max(fast::max(a.x, a.y), fast::max(a.z, near));
+    float t1 = fast::min(fast::min(b.x, b.y), fast::min(b.z, far));
+    return (t0 <= t1) ? t0 : 1000000015047466219876688855040.0;
+}
+
+static inline __attribute__((always_inline))
+bool down(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread int& at, thread uint& left, thread const float3& from, thread const float3& inv, thread const float& near, thread const float& far)
+{
+    int l = (2 * at) + 1;
+    int param = nodes + (2 * l);
+    float3 param_1 = from;
+    float3 param_2 = inv;
+    float param_3 = near;
+    float param_4 = far;
+    float tl = enter(s, sSmplr, param, param_1, param_2, param_3, param_4);
+    int param_5 = (nodes + (2 * l)) + 2;
+    float3 param_6 = from;
+    float3 param_7 = inv;
+    float param_8 = near;
+    float param_9 = far;
+    float tr = enter(s, sSmplr, param_5, param_6, param_7, param_8, param_9);
+    bool a = tl < 1000000015047466219876688855040.0;
+    bool b = tr < 1000000015047466219876688855040.0;
+    if ((!a) && (!b))
+    {
+        return false;
+    }
+    bool _286;
+    if (b)
+    {
+        _286 = (!a) || (tr < tl);
+    }
+    else
+    {
+        _286 = b;
+    }
+    at = l + int(_286);
+    left = (left << uint(1)) | uint(a && b);
+    return true;
+}
+
+static inline __attribute__((always_inline))
+bool back(thread int& at, thread uint& left)
+{
+    if (left == 0u)
+    {
+        return false;
+    }
+    while ((left & 1u) == 0u)
+    {
+        at = (at - 1) / 2;
+        left = left >> uint(1);
+    }
+    left ^= 1u;
+    at = ((at - 1) ^ 1) + 1;
+    return true;
+}
+
+static inline __attribute__((always_inline))
+void tree(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread const int& leaf, thread const int& tris, thread const int& count, thread const float3& from, thread const float3& dir, thread const float3& inv, thread const float& near, thread float& far, thread bool& met, thread float3& colour)
+{
+    int at = 0;
+    uint left = 0u;
+    for (int n = 0; n < 4096; n++)
+    {
+        if (at >= leaf)
+        {
+            int first = (at - leaf) * 4;
+            for (int k = first; k < min((first + 4), count); k++)
+            {
+                int param = tris + (3 * k);
+                float4 a = texel(s, sSmplr, param);
+                int param_1 = (tris + (3 * k)) + 1;
+                float4 ab = texel(s, sSmplr, param_1);
+                int param_2 = (tris + (3 * k)) + 2;
+                float4 ac = texel(s, sSmplr, param_2);
+                float3 p = cross(dir, ac.xyz);
+                float over = 1.0 / dot(ab.xyz, p);
+                float3 o = from - a.xyz;
+                float u = dot(o, p) * over;
+                float3 q = cross(o, ab.xyz);
+                float v = dot(dir, q) * over;
+                float d = dot(ac.xyz, q) * over;
+                bool _402 = (u >= 0.0) && (v >= 0.0);
+                bool _409;
+                if (_402)
+                {
+                    _409 = (u + v) <= 1.0;
+                }
+                else
+                {
+                    _409 = _402;
+                }
+                if ((_409 && (d > near)) && (d < far))
+                {
+                    far = d;
+                    met = true;
+                    colour = float3(a.w, ab.w, ac.w);
+                }
+            }
+        }
+        else
+        {
+            int param_3 = nodes;
+            int param_4 = at;
+            uint param_5 = left;
+            float3 param_6 = from;
+            float3 param_7 = inv;
+            float param_8 = near;
+            float param_9 = far;
+            bool _446 = down(s, sSmplr, param_3, param_4, param_5, param_6, param_7, param_8, param_9);
+            at = param_4;
+            left = param_5;
+            if (_446)
+            {
+                continue;
+            }
+        }
+        int param_10 = at;
+        uint param_11 = left;
+        bool _456 = back(param_10, param_11);
+        at = param_10;
+        left = param_11;
+        if (!_456)
+        {
+            return;
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+void world(thread const int& mask, thread const float3& from, thread const float3& dir, thread const float3& inv, thread const float& near, thread float& far, thread bool& met, thread float3& colour, constant Uniforms& _476, texture2d<float> u_moving, sampler u_movingSmplr, texture2d<float> u_world, sampler u_worldSmplr)
+{
+    int4 top = int4(_476.u_rings[0]);
+    bool _484 = top.w == 0;
+    bool _502;
+    if (!_484)
+    {
+        int param = top.x;
+        float3 param_1 = from;
+        float3 param_2 = inv;
+        float param_3 = near;
+        float param_4 = far;
+        _502 = enter(u_moving, u_movingSmplr, param, param_1, param_2, param_3, param_4) == 1000000015047466219876688855040.0;
+    }
+    else
+    {
+        _502 = _484;
+    }
+    if (_502)
+    {
+        return;
+    }
+    int at = 0;
+    uint left = 0u;
+    for (int n = 0; n < 4096; n++)
+    {
+        if (at >= top.y)
+        {
+            int first = (at - top.y) * 4;
+            for (int k = first; k < min((first + 4), top.w); k++)
+            {
+                int i = top.z + (3 * k);
+                int param_5 = i;
+                float4 a = texel(u_moving, u_movingSmplr, param_5);
+                if ((int(a.w) & mask) == 0)
+                {
+                    continue;
+                }
+                int param_6 = i + 1;
+                int base = int(texel(u_moving, u_movingSmplr, param_6).w) * 2048;
+                int param_7 = i + 2;
+                float4 c = texel(u_moving, u_movingSmplr, param_7);
+                int nodes = base + int(c.x);
+                int param_8 = nodes;
+                float3 param_9 = from;
+                float3 param_10 = inv;
+                float param_11 = near;
+                float param_12 = far;
+                if (enter(u_world, u_worldSmplr, param_8, param_9, param_10, param_11, param_12) < 1000000015047466219876688855040.0)
+                {
+                    int param_13 = nodes;
+                    int param_14 = int(c.y);
+                    int param_15 = base + int(c.z);
+                    int param_16 = int(c.w);
+                    float3 param_17 = from;
+                    float3 param_18 = dir;
+                    float3 param_19 = inv;
+                    float param_20 = near;
+                    float param_21 = far;
+                    bool param_22 = met;
+                    float3 param_23 = colour;
+                    tree(u_world, u_worldSmplr, param_13, param_14, param_15, param_16, param_17, param_18, param_19, param_20, param_21, param_22, param_23);
+                    far = param_21;
+                    met = param_22;
+                    colour = param_23;
+                }
+            }
+        }
+        else
+        {
+            int param_24 = top.x;
+            int param_25 = at;
+            uint param_26 = left;
+            float3 param_27 = from;
+            float3 param_28 = inv;
+            float param_29 = near;
+            float param_30 = far;
+            bool _648 = down(u_moving, u_movingSmplr, param_24, param_25, param_26, param_27, param_28, param_29, param_30);
+            at = param_25;
+            left = param_26;
+            if (_648)
+            {
+                continue;
+            }
+        }
+        int param_31 = at;
+        uint param_32 = left;
+        bool _658 = back(param_31, param_32);
+        at = param_31;
+        left = param_32;
+        if (!_658)
+        {
+            return;
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+float2 bytes(thread const float& x)
+{
+    int v = int(fast::clamp(x, 0.0, 1.0) * 65535.0);
+    return float2(float(v >> 8), float(v & 255)) / float2(255.0);
+}
+
+static inline __attribute__((always_inline))
+float2 dyed(thread const float3& colour)
+{
+    int3 c = int3((fast::clamp(colour, float3(0.0), float3(1.0)) * float3(31.0, 63.0, 31.0)) + float3(0.5));
+    int n = ((c.x << 11) | (c.y << 5)) | c.z;
+    return float2(float(n >> 8), float(n & 255)) / float2(255.0);
+}
+
+fragment main0_out main0(constant Uniforms& _476 [[buffer(0)]], texture2d<float> u_world [[texture(0)]], texture2d<float> u_moving [[texture(1)]], sampler u_worldSmplr [[sampler(0)]], sampler u_movingSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    int2 first = int2(_476.u_rings[2].zw);
+    int2 param = (int2(gl_FragCoord.xy) - int2(_476.u_rings[2].xy)) - first;
+    int2 param_1 = int2(_476.u_rings[3].xy);
+    int2 at = first + wrapped(param, param_1);
+    float3 to = fast::normalize(_476.u_toward.xyz);
+    float top = _476.u_rings[3].w;
+    float3 from = float3((float2(at) + float2(0.5)) * _476.u_rings[3].z, 0.0) + ((to / float3(to.z)) * top);
+    float3 dir = -to;
+    float3 inv = float3(1.0) / select(dir, float3(9.999999717180685365747194737196e-10), abs(dir) < float3(9.999999717180685365747194737196e-10));
+    float far = (top - (-2.0)) / to.z;
+    bool met = false;
+    float3 colour = float3(0.0);
+    int mask = int(_476.u_rings[4].y);
+    if (mask != 0)
+    {
+        int param_2 = mask;
+        float3 param_3 = from;
+        float3 param_4 = dir;
+        float3 param_5 = inv;
+        float param_6 = 0.0;
+        float param_7 = far;
+        bool param_8 = met;
+        float3 param_9 = colour;
+        world(param_2, param_3, param_4, param_5, param_6, param_7, param_8, param_9, _476, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+        far = param_7;
+        met = param_8;
+        colour = param_9;
+    }
+    int4 figures = int4(_476.u_rings[1]);
+    bool _866 = _476.u_rings[4].z > 0.5;
+    bool _881;
+    if (_866)
+    {
+        int param_10 = figures.x;
+        float3 param_11 = from;
+        float3 param_12 = inv;
+        float param_13 = 0.0;
+        float param_14 = far;
+        _881 = enter(u_moving, u_movingSmplr, param_10, param_11, param_12, param_13, param_14) < 1000000015047466219876688855040.0;
+    }
+    else
+    {
+        _881 = _866;
+    }
+    if (_881)
+    {
+        int param_15 = figures.x;
+        int param_16 = figures.y;
+        int param_17 = figures.z;
+        int param_18 = figures.w;
+        float3 param_19 = from;
+        float3 param_20 = dir;
+        float3 param_21 = inv;
+        float param_22 = 0.0;
+        float param_23 = far;
+        bool param_24 = met;
+        float3 param_25 = colour;
+        tree(u_moving, u_movingSmplr, param_15, param_16, param_17, param_18, param_19, param_20, param_21, param_22, param_23, param_24, param_25);
+        far = param_23;
+        met = param_24;
+        colour = param_25;
+    }
+    float param_26 = ((top - (far * to.z)) - (-2.0)) / _476.u_rings[4].x;
+    float2 low = bytes(param_26);
+    if (_476.u_rings[4].w > 0.5)
+    {
+        float4 _935;
+        if (met)
+        {
+            float3 param_27 = colour;
+            _935 = float4(low, dyed(param_27));
+        }
+        else
+        {
+            _935 = float4(0.0);
+        }
+        out.frag = _935;
+    }
+    else
+    {
+        out.frag = float4(low, 0.0, 0.0);
+    }
+    return out;
+}
+
+//@ turned.vert a6ea765ab9011aa2
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ turned.frag d8f6f39d7a5fb419
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+fragment main0_out main0(texture2d<float> u_previous [[texture(0)]], sampler u_previousSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    out.frag = u_previous.read(uint2(int2(gl_FragCoord.xy)), 0);
     return out;
 }
 
@@ -6693,7 +7291,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ mist.frag fb4ad2b8d5fdc3a8
+//@ mist.frag 415455e67ac386ce
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -6742,27 +7340,27 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-int2 wrapped(thread const int2& a, thread const int& n)
+int2 wrapped(thread const int2& a, thread const int2& n)
 {
-    int2 m = abs(a) % int2(n);
-    bool _199 = a.x < 0;
-    bool _205;
-    if (_199)
+    int2 m = abs(a) % n;
+    bool _198 = a.x < 0;
+    bool _204;
+    if (_198)
     {
-        _205 = m.x > 0;
+        _204 = m.x > 0;
     }
     else
     {
-        _205 = _199;
+        _204 = _198;
     }
-    int _206;
-    if (_205)
+    int _205;
+    if (_204)
     {
-        _206 = n - m.x;
+        _205 = n.x - m.x;
     }
     else
     {
-        _206 = m.x;
+        _205 = m.x;
     }
     bool _219 = a.y < 0;
     bool _225;
@@ -6777,13 +7375,13 @@ int2 wrapped(thread const int2& a, thread const int& n)
     int _226;
     if (_225)
     {
-        _226 = n - m.y;
+        _226 = n.y - m.y;
     }
     else
     {
         _226 = m.y;
     }
-    return int2(_206, _226);
+    return int2(_205, _226);
 }
 
 static inline __attribute__((always_inline))
@@ -6823,17 +7421,17 @@ float seen_once(thread const float3& dir, thread const float& d, thread const in
     float blocker = sixteen(param_3) * far;
     float2 param_4 = t.zw;
     float paper = sixteen(param_4);
-    bool _266 = paper < 1.0;
-    bool _276;
-    if (_266)
+    bool _267 = paper < 1.0;
+    bool _277;
+    if (_267)
     {
-        _276 = d > ((paper * far) + 0.0500000007450580596923828125);
+        _277 = d > ((paper * far) + 0.0500000007450580596923828125);
     }
     else
     {
-        _276 = _266;
+        _277 = _267;
     }
-    float through = _276 ? 0.4000000059604644775390625 : 1.0;
+    float through = _277 ? 0.4000000059604644775390625 : 1.0;
     return (1.0 - fast::clamp(((d - blocker) - 0.0500000007450580596923828125) / 0.25, 0.0, 1.0)) * through;
 }
 
@@ -6847,17 +7445,17 @@ static inline __attribute__((always_inline))
 bool mapped(thread const float2& p, thread int2& from, constant Uniforms& _91, texture2d<float> u_moon, sampler u_moonSmplr)
 {
     from = int2(floor(p / float2(0.125))) - int2(_91.u_window.xy);
-    bool _306 = all(from >= int2(0));
-    bool _313;
-    if (_306)
+    bool _307 = all(from >= int2(0));
+    bool _314;
+    if (_307)
     {
-        _313 = all(from < moon_size(_91, u_moon, u_moonSmplr));
+        _314 = all(from < moon_size(_91, u_moon, u_moonSmplr));
     }
     else
     {
-        _313 = _306;
+        _314 = _307;
     }
-    return _313;
+    return _314;
 }
 
 static inline __attribute__((always_inline))
@@ -6871,19 +7469,19 @@ float damp_at(thread const float2& p, constant Uniforms& _91, texture2d<float> u
 {
     float2 param = p;
     int2 param_1;
-    bool _320 = mapped(param, param_1, _91, u_moon, u_moonSmplr);
+    bool _321 = mapped(param, param_1, _91, u_moon, u_moonSmplr);
     int2 from = param_1;
-    float _322;
-    if (_320)
+    float _323;
+    if (_321)
     {
         int2 param_2 = from;
-        _322 = u_moon.read(uint2(held(param_2, _91, u_moon, u_moonSmplr)), 0).w;
+        _323 = u_moon.read(uint2(held(param_2, _91, u_moon, u_moonSmplr)), 0).w;
     }
     else
     {
-        _322 = 0.0;
+        _323 = 0.0;
     }
-    return _322;
+    return _323;
 }
 
 fragment main0_out main0(constant Uniforms& _91 [[buffer(0)]], texture2d<float> u_lantern [[texture(0)]], texture2d<float> u_moon [[texture(1)]], texture2d<float> u_previous [[texture(2)]], sampler u_lanternSmplr [[sampler(0)]], sampler u_moonSmplr [[sampler(1)]], sampler u_previousSmplr [[sampler(2)]], float4 gl_FragCoord [[position]])
@@ -6893,7 +7491,7 @@ fragment main0_out main0(constant Uniforms& _91 [[buffer(0)]], texture2d<float> 
     int2 slot = int2(gl_FragCoord.xy);
     int2 first = int2(_91.u_rings[3].xy);
     int2 param = slot - first;
-    int param_1 = 88;
+    int2 param_1 = int2(88);
     int2 cell = first + wrapped(param, param_1);
     float2 ground = (float2(cell) + float2(0.5)) * 0.300000011920928955078125;
     float2 slant = _91.u_rings[3].zw;
@@ -6925,16 +7523,16 @@ fragment main0_out main0(constant Uniforms& _91 [[buffer(0)]], texture2d<float> 
         }
     }
     float ease = _91.u_rings[4].x;
-    float4 _486;
+    float4 _488;
     if (ease < 1.0)
     {
-        _486 = mix(u_previous.read(uint2(slot), 0), kept, float4(ease));
+        _488 = mix(u_previous.read(uint2(slot), 0), kept, float4(ease));
     }
     else
     {
-        _486 = kept;
+        _488 = kept;
     }
-    out.frag = _486;
+    out.frag = _488;
     return out;
 }
 
@@ -6993,7 +7591,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ mist_out.frag 306b64cb93d10c16
+//@ mist_out.frag 6f9bbbd1e3417796
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -7095,7 +7693,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ relit.frag f5151a9eb68bbff2
+//@ relit.frag f58d6f4e9830d547
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -7154,27 +7752,27 @@ int3 standing(thread int2& origin, constant Uniforms& _123, thread float4& gl_Fr
 }
 
 static inline __attribute__((always_inline))
-int2 wrapped(thread const int2& a, thread const int& n)
+int2 wrapped(thread const int2& a, thread const int2& n)
 {
-    int2 m = abs(a) % int2(n);
-    bool _318 = a.x < 0;
-    bool _324;
-    if (_318)
+    int2 m = abs(a) % n;
+    bool _317 = a.x < 0;
+    bool _323;
+    if (_317)
     {
-        _324 = m.x > 0;
+        _323 = m.x > 0;
     }
     else
     {
-        _324 = _318;
+        _323 = _317;
     }
-    int _325;
-    if (_324)
+    int _324;
+    if (_323)
     {
-        _325 = n - m.x;
+        _324 = n.x - m.x;
     }
     else
     {
-        _325 = m.x;
+        _324 = m.x;
     }
     bool _338 = a.y < 0;
     bool _344;
@@ -7189,13 +7787,13 @@ int2 wrapped(thread const int2& a, thread const int& n)
     int _345;
     if (_344)
     {
-        _345 = n - m.y;
+        _345 = n.y - m.y;
     }
     else
     {
         _345 = m.y;
     }
-    return int2(_325, _345);
+    return int2(_324, _345);
 }
 
 static inline __attribute__((always_inline))
@@ -7285,17 +7883,17 @@ float seen_once(thread const float3& dir, thread const float& d, thread const in
     float blocker = sixteen(param_3) * far;
     float2 param_4 = t.zw;
     float paper = sixteen(param_4);
-    bool _384 = paper < 1.0;
-    bool _393;
-    if (_384)
+    bool _385 = paper < 1.0;
+    bool _394;
+    if (_385)
     {
-        _393 = d > ((paper * far) + 0.0500000007450580596923828125);
+        _394 = d > ((paper * far) + 0.0500000007450580596923828125);
     }
     else
     {
-        _393 = _384;
+        _394 = _385;
     }
-    float through = _393 ? 0.4000000059604644775390625 : 1.0;
+    float through = _394 ? 0.4000000059604644775390625 : 1.0;
     return (1.0 - fast::clamp(((d - blocker) - 0.0500000007450580596923828125) / 0.25, 0.0, 1.0)) * through;
 }
 
@@ -7305,17 +7903,17 @@ float3 given(thread const float3& p, thread const float3& n, thread const float3
     float3 to = at - p;
     float square = dot(n, to);
     float d2 = dot(to, to);
-    bool _522 = square <= 0.0;
-    bool _531;
-    if (!_522)
+    bool _523 = square <= 0.0;
+    bool _532;
+    if (!_523)
     {
-        _531 = d2 >= (radius * radius);
+        _532 = d2 >= (radius * radius);
     }
     else
     {
-        _531 = _522;
+        _532 = _523;
     }
-    if (_531)
+    if (_532)
     {
         return float3(0.0);
     }
@@ -7342,17 +7940,17 @@ static inline __attribute__((always_inline))
 bool mapped(thread const float2& p, thread int2& from, constant Uniforms& _123, texture2d<float> u_moon, sampler u_moonSmplr)
 {
     from = int2(floor(p / float2(0.125))) - int2(_123.u_window.xy);
-    bool _423 = all(from >= int2(0));
-    bool _430;
-    if (_423)
+    bool _424 = all(from >= int2(0));
+    bool _431;
+    if (_424)
     {
-        _430 = all(from < moon_size(_123, u_moon, u_moonSmplr));
+        _431 = all(from < moon_size(_123, u_moon, u_moonSmplr));
     }
     else
     {
-        _430 = _423;
+        _431 = _424;
     }
-    return _430;
+    return _431;
 }
 
 static inline __attribute__((always_inline))
@@ -7366,9 +7964,9 @@ float3 sunned(thread const float3& p, constant Uniforms& _123, texture2d<float> 
 {
     float2 param = p.xy - ((_123.u_toward.xy / float2(_123.u_toward.z)) * p.z);
     int2 param_1;
-    bool _596 = mapped(param, param_1, _123, u_moon, u_moonSmplr);
+    bool _597 = mapped(param, param_1, _123, u_moon, u_moonSmplr);
     int2 from = param_1;
-    if (!_596)
+    if (!_597)
     {
         return float3(1.0);
     }
@@ -7395,27 +7993,27 @@ fragment main0_out main0(constant Uniforms& _123 [[buffer(0)]], texture2d<float>
     main0_out out = {};
     bool loose = false;
     int2 param;
-    int3 _672 = standing(param, _123, gl_FragCoord);
+    int3 _673 = standing(param, _123, gl_FragCoord);
     int2 origin = param;
-    int3 probe = _672;
+    int3 probe = _673;
     int side = int(_123.u_rings[5].x);
     int2 first = int2(_123.u_rings[4].xy);
     int2 param_1 = probe.xy - first;
-    int param_2 = side;
+    int2 param_2 = int2(side);
     float2 column = (float2(first + wrapped(param_1, param_2)) + float2(0.5)) * _123.u_rings[5].w;
     float3 from = _123.u_rings[2].xyz;
     float radius = _123.u_rings[2].w;
-    bool _712 = radius > 0.0;
-    bool _724;
-    if (_712)
+    bool _714 = radius > 0.0;
+    bool _726;
+    if (_714)
     {
-        _724 = distance(column, from.xy) < (radius + _123.u_rings[6].x);
+        _726 = distance(column, from.xy) < (radius + _123.u_rings[6].x);
     }
     else
     {
-        _724 = _712;
+        _726 = _714;
     }
-    bool near = _724;
+    bool near = _726;
     float3 back_light = float3(0.0);
     float3 other = float3(0.0);
     for (int i = 0; i < 16; i++)
@@ -7472,26 +8070,26 @@ fragment main0_out main0(constant Uniforms& _123 [[buffer(0)]], texture2d<float>
     int param_24 = 2;
     float stamp = u_hits.read(uint2((ray_at(param_22, param_23, param_24, _123) + int2(1, 0))), 0).w;
     float ease = _123.u_rings[4].z;
-    bool _928 = ease < 1.0;
-    bool _935;
-    if (_928)
+    bool _930 = ease < 1.0;
+    bool _937;
+    if (_930)
     {
-        _935 = stamp != _123.u_rings[4].w;
+        _937 = stamp != _123.u_rings[4].w;
     }
     else
     {
-        _935 = _928;
+        _937 = _930;
     }
-    float4 _936;
-    if (_935)
+    float4 _938;
+    if (_937)
     {
-        _936 = mix(u_previous.read(uint2(int2(gl_FragCoord.xy)), 0), now, float4(ease));
+        _938 = mix(u_previous.read(uint2(int2(gl_FragCoord.xy)), 0), now, float4(ease));
     }
     else
     {
-        _936 = now;
+        _938 = now;
     }
-    out.frag = _936;
+    out.frag = _938;
     return out;
 }
 
@@ -7550,7 +8148,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer
     return out;
 }
 
-//@ relit_out.frag 28267318f80db953
+//@ relit_out.frag d9cea0aeb51ddccf
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -7592,53 +8190,53 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-int3 standing(thread int2& origin, thread float4& gl_FragCoord, constant Uniforms& _104)
+int3 standing(thread int2& origin, thread float4& gl_FragCoord, constant Uniforms& _105)
 {
-    int2 at = int2(gl_FragCoord.xy - _104.u_view.xy);
-    int side = int(_104.u_rings[5].x);
+    int2 at = int2(gl_FragCoord.xy - _105.u_view.xy);
+    int side = int(_105.u_rings[5].x);
     int2 block = at / int2(side);
-    origin = int2(_104.u_view.xy) + (block * int2(side));
-    return int3(at - (block * int2(side)), block.x + (block.y * int(_104.u_rings[5].z)));
+    origin = int2(_105.u_view.xy) + (block * int2(side));
+    return int3(at - (block * int2(side)), block.x + (block.y * int(_105.u_rings[5].z)));
 }
 
 static inline __attribute__((always_inline))
-int2 ray_at(thread const int2& slot, thread const int& k, thread const int& i, constant Uniforms& _104)
+int2 ray_at(thread const int2& slot, thread const int& k, thread const int& i, constant Uniforms& _105)
 {
-    int base = (_104.u_rings[6].y > 0.5) ? 288 : 0;
-    return int2(((slot.x * 16) + i) * 3, (base + (slot.y * int(_104.u_rings[5].y))) + k);
+    int base = (_105.u_rings[6].y > 0.5) ? 288 : 0;
+    return int2(((slot.x * 16) + i) * 3, (base + (slot.y * int(_105.u_rings[5].y))) + k);
 }
 
 static inline __attribute__((always_inline))
-bool buried(thread const int2& slot, thread const int& k, constant Uniforms& _104, texture2d<float> u_hits, sampler u_hitsSmplr)
+bool buried(thread const int2& slot, thread const int& k, constant Uniforms& _105, texture2d<float> u_hits, sampler u_hitsSmplr)
 {
     int2 param = slot;
     int param_1 = k;
     int param_2 = 1;
-    return u_hits.read(uint2((ray_at(param, param_1, param_2, _104) + int2(1, 0))), 0).w > 0.5;
+    return u_hits.read(uint2((ray_at(param, param_1, param_2, _105) + int2(1, 0))), 0).w > 0.5;
 }
 
 static inline __attribute__((always_inline))
-int2 wrapped(thread const int2& a, thread const int& n)
+int2 wrapped(thread const int2& a, thread const int2& n)
 {
-    int2 m = abs(a) % int2(n);
-    bool _46 = a.x < 0;
-    bool _52;
-    if (_46)
+    int2 m = abs(a) % n;
+    bool _45 = a.x < 0;
+    bool _51;
+    if (_45)
     {
-        _52 = m.x > 0;
+        _51 = m.x > 0;
     }
     else
     {
-        _52 = _46;
+        _51 = _45;
     }
-    int _53;
-    if (_52)
+    int _52;
+    if (_51)
     {
-        _53 = n - m.x;
+        _52 = n.x - m.x;
     }
     else
     {
-        _53 = m.x;
+        _52 = m.x;
     }
     bool _67 = a.y < 0;
     bool _73;
@@ -7653,49 +8251,49 @@ int2 wrapped(thread const int2& a, thread const int& n)
     int _74;
     if (_73)
     {
-        _74 = n - m.y;
+        _74 = n.y - m.y;
     }
     else
     {
         _74 = m.y;
     }
-    return int2(_53, _74);
+    return int2(_52, _74);
 }
 
-fragment main0_out main0(constant Uniforms& _104 [[buffer(0)]], texture2d<float> u_previous [[texture(0)]], texture2d<float> u_hits [[texture(1)]], sampler u_previousSmplr [[sampler(0)]], sampler u_hitsSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(constant Uniforms& _105 [[buffer(0)]], texture2d<float> u_previous [[texture(0)]], texture2d<float> u_hits [[texture(1)]], sampler u_previousSmplr [[sampler(0)]], sampler u_hitsSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     bool loose = false;
     int2 param;
-    int3 _207 = standing(param, gl_FragCoord, _104);
+    int3 _208 = standing(param, gl_FragCoord, _105);
     int2 origin = param;
-    int3 probe = _207;
-    int side = int(_104.u_rings[5].x);
+    int3 probe = _208;
+    int side = int(_105.u_rings[5].x);
     float4 light = u_previous.read(uint2(int2(gl_FragCoord.xy)), 0);
     int2 param_1 = probe.xy;
     int param_2 = probe.z;
-    if (buried(param_1, param_2, _104, u_hits, u_hitsSmplr))
+    if (buried(param_1, param_2, _105, u_hits, u_hitsSmplr))
     {
         float4 sum = float4(0.0);
         float clear = 0.0;
-        int2 _249;
+        int2 _250;
         for (int i = 0; i < 4; i++)
         {
             if (i < 2)
             {
-                _249 = int2((i * 2) - 1, 0);
+                _250 = int2((i * 2) - 1, 0);
             }
             else
             {
-                _249 = int2(0, (i * 2) - 5);
+                _250 = int2(0, (i * 2) - 5);
             }
-            int2 _step = _249;
+            int2 _step = _250;
             int2 param_3 = probe.xy + _step;
-            int param_4 = side;
+            int2 param_4 = int2(side);
             int2 by = wrapped(param_3, param_4);
             int2 param_5 = by;
             int param_6 = probe.z;
-            if (buried(param_5, param_6, _104, u_hits, u_hitsSmplr))
+            if (buried(param_5, param_6, _105, u_hits, u_hitsSmplr))
             {
                 continue;
             }

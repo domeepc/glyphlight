@@ -78,8 +78,9 @@ pub struct Work {
     /// The figures' tree of the last trace, and of its mist what `fog::begin` gave; `None` with the lantern out.
     pub stood: Option<Bvh>,
     pub misted: Option<(IVec2, Vec2, f32)>,
-    /// The patches before this one only put back the world.
-    pub figured: usize,
+    /// Rectangles of the moon's map the GPU redraws in place of `patches`: where figures stood, from the world alone,
+    /// and where they stand now.
+    pub rects: [Option<(IVec2, UVec2)>; 2],
     /// A trace the GPU has yet to draw the light of.
     pub unlit: bool,
     pub drops: Drops,
@@ -94,6 +95,7 @@ impl Work {
         (self.light, self.frame, self.shaded, self.redrawn) = (light, None, None, false);
         self.light.gpu = gpu;
         self.patches.clear();
+        self.rects = [None; 2];
         self.drops.clear();
     }
 
@@ -102,6 +104,7 @@ impl Work {
         self.light.stream();
         (self.frame, self.shaded, self.redrawn) = (None, None, false);
         self.patches.clear();
+        self.rects = [None; 2];
     }
 
     /// Lets go of the light so far, or after a cut the last picture's would fade out over the new one.
@@ -129,8 +132,8 @@ impl Work {
         self.redrawn |= self.light.turn_to(toward, at_once);
         touched.extend(self.light.trace_tiles(centre, at_once));
         self.patches.clear();
-        // Past this many tiles one upload of the whole map is the cheaper.
-        if touched.len() > 64 {
+        // Past this many tiles one upload of the whole map is the cheaper; the GPU would have to redraw all of it.
+        if touched.len() > if self.light.gpu { 256 } else { 64 } {
             self.redrawn = true;
         } else {
             self.patches.extend(touched.into_iter().flat_map(|slot| self.light.tile(slot)));
@@ -164,11 +167,9 @@ impl Work {
             self.light.trace_shade(&figures, &self.smoke, centre.extend(frame.height), (from, radius), at_once);
             lap(Stage::Shade);
         }
+        self.rects = if self.light.gpu { [self.shaded, now] } else { [None; 2] };
         for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
-            if figures.is_some() {
-                self.figured = self.patches.len();
-            }
-            let Some(rect) = rect else { continue };
+            let Some(rect) = rect.filter(|_| !self.light.gpu) else { continue };
             self.patches.extend(self.light.patches(rect, figures));
         }
         self.shaded = now;

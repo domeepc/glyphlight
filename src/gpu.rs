@@ -1,4 +1,4 @@
-//! The lantern's and the lamps' maps, the mist and the probes drawn by the graphics card, with `shaders/trace.frag`,
+//! The lantern's, the lamps', the moon's and the figures' maps, the mist and the probes drawn by the graphics card, with `shaders/trace.frag`,
 //! into the images the CPU would otherwise upload, in the same packing. The CPU still builds the trees, casts the
 //! probes' rays and decides what wants drawing, and traces all of it itself where there is no GPU to do it.
 use super::fog;
@@ -8,6 +8,7 @@ use super::metal::{Bindings, BufferId, Context, Pipeline, PipelineParams, Render
 use super::probes;
 use super::profile::{Profile, Stage};
 use super::renderer::{Uniforms, try_shader};
+use super::shade;
 use super::trace::{self, Bvh, Light};
 use super::tracer::Work;
 use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2};
@@ -224,6 +225,15 @@ pub(super) struct Gpu {
     maps: Pipeline,
     mist: [Pipeline; 2],
     relit: [Pipeline; 2],
+    /// The moon's and the figures' maps: one writes RG and leaves what the CPU put in B and A, one all four for panes.
+    heights: [Pipeline; 2],
+    turned: [Pipeline; 2],
+    /// The pass into the renderer's `u_moon`, made when first drawn into.
+    moon: Option<RenderPass>,
+    /// The map for the light on its way.
+    coming: Option<(TextureId, RenderPass, UVec2)>,
+    /// How this trace's trees are found, see `stand`.
+    found: [[f32; 4]; 2],
     /// The renderer's `u_lantern`, `u_fog` and `u_probes`, and the passes that draw into them.
     images: [TextureId; 3],
     lantern: RenderPass,
@@ -248,18 +258,21 @@ impl Gpu {
             }
             most as u32
         };
-        let mut pipeline = |name: &str| -> Result<Pipeline, String> {
+        let mut pipeline = |name: &str, color_write| -> Result<Pipeline, String> {
             let shader = try_shader(ctx, name)?;
             Ok(ctx.new_pipeline(
                 &[BufferLayout::default()],
                 &[VertexAttribute::new("corner", VertexFormat::Float2)],
                 shader,
-                PipelineParams::default(),
+                PipelineParams { color_write, ..Default::default() },
             ))
         };
-        let maps = pipeline("maps")?;
-        let mist = [pipeline("mist")?, pipeline("mist_out")?];
-        let relit = [pipeline("relit")?, pipeline("relit_out")?];
+        let (all, rg) = ((true, true, true, true), (true, true, false, false));
+        let maps = pipeline("maps", all)?;
+        let mist = [pipeline("mist", all)?, pipeline("mist_out", all)?];
+        let relit = [pipeline("relit", all)?, pipeline("relit_out", all)?];
+        let heights = [pipeline("heights", rg)?, pipeline("heights", all)?];
+        let turned = [pipeline("turned", rg)?, pipeline("turned", all)?];
         let [lantern, fog, probes] = targets.map(|image| ctx.new_render_pass(image, None));
         let image = |ctx: &mut Context, size: UVec2| Floats::new(ctx, size);
         let new = Self {
@@ -272,6 +285,11 @@ impl Gpu {
             maps,
             mist,
             relit,
+            heights,
+            turned,
+            moon: None,
+            coming: None,
+            found: [[0.0; 4]; 2],
             images: targets,
             lantern,
             fog,
@@ -398,17 +416,190 @@ impl Gpu {
         ctx.draw(0, 6, 1);
     }
 
-    /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
-    pub(super) fn draw(
-        &mut self,
-        ctx: &mut Context,
-        profile: &mut Profile,
-        work: &mut Work,
-        moon: TextureId,
-    ) -> Result<(), String> {
-        let Some(frame) = work.frame else { return Ok(()) };
+    /// Brings the trees' images to what `work` holds, before any of the draws.
+    pub(super) fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;
-        let [top, figures] = self.stand(ctx, work.stood.as_ref())?;
+        self.found = self.stand(ctx, work.stood.as_ref())?;
+        Ok(())
+    }
+
+    /// Lets go of the pass into the moon's map, with that map, before the renderer makes another. False if there is
+    /// none, and the map is the renderer's to delete.
+    pub(super) fn release_moon(&mut self, ctx: &mut Context) -> bool {
+        self.moon.take().map(|pass| ctx.delete_render_pass(pass)).is_some()
+    }
+
+    /// The heights of a rectangle of a map that starts at the world texel `first` and lies at `origin` in the target:
+    /// what `trace::shade` writes, or for `panes` its second half.
+    fn height_quad(&self, ctx: &mut Context, sky: &Sky, (at, size): (UVec2, UVec2), panes: bool) {
+        let mut rings = [[0.0; 4]; super::ripples::MOST];
+        [rings[0], rings[1]] = self.found;
+        let origin = sky.origin + uvec2(0, if panes { sky.size.y } else { 0 });
+        rings[2] = origin.as_vec2().extend(sky.first.x as f32).extend(sky.first.y as f32).to_array();
+        rings[3] = [sky.size.x as f32, sky.size.y as f32, sky.texel, sky.top];
+        let world = if panes { trace::GLASS } else { trace::SOLID | trace::CROWN | trace::PAPER };
+        let world = if sky.world { world } else { 0 };
+        rings[4] = [sky.span, world as f32, (sky.figures && !panes) as u8 as f32, panes as u8 as f32];
+        let uniforms = Uniforms { rings, toward: sky.toward.extend(0.0).to_array(), ..Default::default() };
+        // In bands, so that no draw is long enough to be taken for a hang.
+        let band = ((1 << 20) / size.x).max(1);
+        for y in (0..size.y).step_by(band as usize) {
+            let at = (origin + at + uvec2(0, y)).as_vec2();
+            let size = uvec2(size.x, band.min(size.y - y)).as_vec2();
+            let images = [self.world.id, self.moving.id];
+            self.quad(ctx, &self.heights[panes as usize], &images, (at, size, sky.target.as_vec2()), uniforms);
+        }
+    }
+
+    /// A slot's or a whole map's heights, and its panes'.
+    fn height_both(&self, ctx: &mut Context, sky: &Sky, rect: (UVec2, UVec2), glazed: bool) {
+        for panes in 0..1 + glazed as usize {
+            self.height_quad(ctx, sky, rect, panes == 1);
+        }
+    }
+
+    /// Draws what of the moon's map the CPU has left to be drawn, from the world alone.
+    pub(super) fn draw_moon(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId) {
+        let shading = std::mem::take(&mut work.light.shading);
+        let old = work.rects[0];
+        if !shading.any() && old.is_none() {
+            return;
+        }
+        profile.gpu(Stage::LightSky);
+        let light = &work.light;
+        let (glazed, halves) = (light.glazed, 1 + light.glazed as u32);
+        let target = light.size * uvec2(1, halves);
+        let sky = Sky {
+            origin: UVec2::ZERO,
+            target,
+            first: light.first,
+            size: light.size,
+            texel: trace::MOON_TEXEL,
+            top: light.top(),
+            span: light.span,
+            toward: light.toward,
+            world: true,
+            figures: false,
+        };
+        let whole = (UVec2::ZERO, light.size);
+
+        if shading.rows.is_some() || !shading.coming.is_empty() {
+            if self.coming.is_none_or(|(.., size)| size != target) {
+                let image = ctx.new_render_texture(TextureParams {
+                    width: target.x,
+                    height: target.y,
+                    min_filter: FilterMode::Nearest,
+                    mag_filter: FilterMode::Nearest,
+                    ..Default::default()
+                });
+                // The new one first, or miniquad would think the old one still bound.
+                if let Some((_, pass, _)) = self.coming.replace((image, ctx.new_render_pass(image, None), target)) {
+                    ctx.delete_render_pass(pass);
+                }
+            }
+            let Some((_, pass, _)) = self.coming else { return };
+            let toward = if shading.turned { light.toward } else { light.coming_toward() };
+            let coming = Sky { toward, ..sky };
+            ctx.begin_pass(Some(pass), PassAction::Nothing);
+            if let Some((from, to)) = shading.rows {
+                let half = light.size.y as usize;
+                for panes in 0..halves as usize {
+                    let (a, b) = (from.max(panes * half), to.min((panes + 1) * half));
+                    if a < b {
+                        let rect = (uvec2(0, (a - panes * half) as u32), uvec2(light.size.x, (b - a) as u32));
+                        self.height_quad(ctx, &coming, rect, panes == 1);
+                    }
+                }
+            }
+            for &slot in &shading.coming {
+                self.height_both(ctx, &coming, Light::slot_rect(slot), glazed);
+            }
+            ctx.apply_pipeline(&self.maps);
+            ctx.end_render_pass();
+        }
+
+        let pass = *self.moon.get_or_insert_with(|| ctx.new_render_pass(moon, None));
+        ctx.begin_pass(Some(pass), PassAction::Nothing);
+        if let Some((image, ..)) = self.coming.filter(|_| shading.turned) {
+            for half in 0..halves as usize {
+                let at = vec2(0.0, (half as u32 * light.size.y) as f32);
+                let rect = (at, light.size.as_vec2(), target.as_vec2());
+                self.quad(ctx, &self.turned[half], &[image], rect, Uniforms::default());
+            }
+        }
+        let filled = shading.all.then(|| light.filled());
+        match &filled {
+            Some(None) => self.height_both(ctx, &sky, whole, glazed),
+            _ => {
+                let slots = filled.as_ref().and_then(Option::as_ref).unwrap_or(&shading.tiles);
+                for &slot in slots {
+                    self.height_both(ctx, &sky, Light::slot_rect(slot), glazed);
+                }
+            }
+        }
+        for (_, at, size) in old.into_iter().flat_map(|rect| light.parts_of(rect)) {
+            self.height_quad(ctx, &sky, (at, size), false);
+        }
+        // Or what is cleared next keeps its B and A.
+        ctx.apply_pipeline(&self.maps);
+        ctx.end_render_pass();
+    }
+
+    /// Lays the figures' shadows on the moon's map, or with `Look::shadows` draws their own, whose rows the CPU has
+    /// just uploaded.
+    pub(super) fn draw_figures(&mut self, ctx: &mut Context, profile: &mut Profile, work: &Work) {
+        let Some(frame) = work.frame else { return };
+        let light = &work.light;
+        let figures = work.stood.as_ref().filter(|f| !f.is_empty());
+        let top = figures.map_or(0.0, |f| f.hi().z + 0.1);
+        if frame.shadows {
+            profile.gpu(Stage::LightShade);
+            let side = shade::CAST_SIDE as u32;
+            let tile = side / shade::TILES as u32;
+            let sky = Sky {
+                origin: uvec2(0, super::renderer::shade_rows()[0] as u32),
+                target: super::renderer::lantern_size(),
+                first: (frame.centre / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2,
+                size: UVec2::splat(side),
+                texel: shade::CAST_TEXEL,
+                top,
+                span: light.span.max(trace::MOON_SPAN),
+                toward: light.toward,
+                world: false,
+                figures: figures.is_some(),
+            };
+            ctx.begin_pass(Some(self.lantern), PassAction::Nothing);
+            for &row in &light.shade.sent {
+                self.height_quad(ctx, &sky, (uvec2(0, row as u32 * tile), uvec2(side, tile)), false);
+            }
+        } else {
+            let (Some(rect), Some(pass), Some(_)) = (work.rects[1], self.moon, figures) else { return };
+            profile.gpu(Stage::LightShade);
+            let sky = Sky {
+                origin: UVec2::ZERO,
+                target: light.size * uvec2(1, 1 + light.glazed as u32),
+                first: light.first,
+                size: light.size,
+                texel: trace::MOON_TEXEL,
+                top: light.top().max(top),
+                span: light.span,
+                toward: light.toward,
+                world: true,
+                figures: true,
+            };
+            ctx.begin_pass(Some(pass), PassAction::Nothing);
+            for (_, at, size) in light.parts_of(rect) {
+                self.height_quad(ctx, &sky, (at, size), false);
+            }
+        }
+        ctx.apply_pipeline(&self.maps);
+        ctx.end_render_pass();
+    }
+
+    /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
+    pub(super) fn draw(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId) {
+        let Some(frame) = work.frame else { return };
+        let [top, figures] = self.found;
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
         let light = &work.light;
         let (lamps, used) = light.lamps.uniforms();
@@ -498,8 +689,26 @@ impl Gpu {
             self.quad(ctx, &self.relit[1], &[now, self.hits.id], rect, uniforms);
         }
         ctx.end_render_pass();
-        Ok(())
     }
+}
+
+/// A map of how low the great light reaches, as `height_quad` draws into it.
+#[derive(Clone, Copy)]
+struct Sky {
+    /// Where the map lies in the target, and the target's size.
+    origin: UVec2,
+    target: UVec2,
+    /// The world texel it starts at, its size and ground units to a texel.
+    first: IVec2,
+    size: UVec2,
+    texel: f32,
+    /// Where the rays start, and what the heights run over.
+    top: f32,
+    span: f32,
+    toward: Vec3,
+    /// Which of the two cast: the world's trees, and the figures'.
+    world: bool,
+    figures: bool,
 }
 
 #[cfg(test)]

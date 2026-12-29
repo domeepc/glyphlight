@@ -584,7 +584,7 @@ struct Program {
 
 /// Every program there is. For Metal they are translated beforehand, see `tests::shaders_for_metal_are_up_to_date`.
 #[cfg(any(test, not(target_os = "macos")))]
-fn programs() -> [Program; 14] {
+fn programs() -> [Program; 16] {
     const LIGHT: &[&str] = &["u_lantern", "u_moon", "u_probes", "u_fog"];
     const LIT_ATLAS: &[&str] = &["tex0", "u_lantern", "u_moon", "u_probes", "u_fog"];
     const TEXTURES: &[&str] = &["tex0", "tex1", "tex2", "tex3", "tex4"];
@@ -601,6 +601,7 @@ fn programs() -> [Program; 14] {
         trace::GLASS
     );
     let maps = format!("#define MAPS\n{kinds}");
+    let heights = "#define HEIGHTS".to_string();
     let mist = format!(
         "#define MIST\nconst int MIST_SIDE = {};\nconst float MIST_STEP = {:?};\nconst int MIST_FINE = {};\n\
          const float MIST_WET = {:?};",
@@ -632,6 +633,8 @@ fn programs() -> [Program; 14] {
         ("floating", glyph, LIT_ATLAS, "#define FLOATING"),
         ("ui", glyph, LIT_ATLAS, "#define UI"),
         ("maps", trace, &["u_world", "u_moving"], &maps),
+        ("heights", trace, &["u_world", "u_moving"], &heights),
+        ("turned", trace, &["u_previous"], "#define TURNED"),
         ("mist", trace, &["u_lantern", "u_moon", "u_previous"], &mist),
         ("mist_out", trace, &["u_previous"], &mist_out),
         ("relit", trace, &["u_hits", "u_previous", "u_lantern", "u_moon"], &relit),
@@ -857,7 +860,7 @@ pub(super) fn lantern_size() -> UVec2 {
 }
 
 /// Where in that image the figures' map, the veils and the air begin.
-fn shade_rows() -> [i32; 3] {
+pub(super) fn shade_rows() -> [i32; 3] {
     let cast = trace::LANTERN_SIZE.y * trace::FINER as u32 * 2 * MAPS;
     let veils = cast + shade::CAST_SIDE as u32;
     [cast, veils, veils + shade::VEIL.y].map(|row| row as i32)
@@ -1195,17 +1198,18 @@ impl Renderer {
         self.streamed = false;
         // Waited for first: `Light::new` traces too, on the same threads.
         let work = self.tracer.work();
-        work.load(Light::lit_from(chunks, held_toward(self.look.sky.toward)));
+        work.load(Light::lit_from(chunks, held_toward(self.look.sky.toward), self.gpu.is_some()));
         if let Some(gpu) = &mut self.gpu {
             gpu.clear();
             // At once, so that a world too large for it is traced on the CPU from the start.
             if let Err(why) = gpu.sync(&mut self.ctx, &mut work.light) {
                 on_cpu(why);
-                (self.gpu, work.light.gpu) = (None, false);
+                self.gpu = None;
+                work.light.fall_back();
             }
         }
-        let old = std::mem::replace(&mut self.moon, moon_map(&mut self.ctx, &work.light));
-        self.ctx.delete_texture(old);
+        self.new_moon();
+        let work = self.tracer.work();
         self.glazed = work.light.glazed;
         let damp = |g: &&Glyph| work.light.damp(g.pos.truncate()) > EDGE;
         let reeds: Vec<Vec<Glyph>> =
@@ -1282,12 +1286,22 @@ impl Renderer {
         self.rebind_moon();
     }
 
+    /// Puts the moon's map as the tracer has it in a new image.
+    fn new_moon(&mut self) {
+        // The new one first: given the old one's name, miniquad would think it still bound, and bind nothing.
+        let new = moon_map(&mut self.ctx, &self.tracer.work().light);
+        let old = std::mem::replace(&mut self.moon, new);
+        if !self.gpu.as_mut().is_some_and(|gpu| gpu.release_moon(&mut self.ctx)) {
+            self.ctx.delete_texture(old);
+        }
+    }
+
     /// Makes the image of the moon's map anew, for one of another size.
     fn rebind_moon(&mut self) {
-        let light = &self.tracer.work().light;
-        // The new one first: given the old one's name, miniquad would think it still bound, and bind nothing.
-        let old = std::mem::replace(&mut self.moon, moon_map(&mut self.ctx, light));
-        self.ctx.delete_texture(old);
+        self.new_moon();
+        let light = &mut self.tracer.work().light;
+        // The heights the GPU drew went with the old one.
+        light.shading.all = light.gpu;
         self.glazed = light.glazed;
         for chunk in self.chunks.iter_mut().flatten() {
             chunk.solids.images[1] = self.moon;
@@ -1390,22 +1404,29 @@ impl Renderer {
         let Some(frame) = work.frame else { return };
         if std::mem::take(&mut work.redrawn) {
             self.ctx.texture_update(self.moon, &work.light.moon);
+            work.light.shading.all = work.light.gpu;
         }
-        // With the GPU, the light it draws is drawn between putting back the world and laying the figures on it.
+        for ((first, size), texels) in &work.patches {
+            let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
+            self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
+        }
+        // What the GPU draws: the moon's map from the world, then the light that reads it, then the figures on it.
         let drawn = std::mem::take(&mut work.unlit) && self.gpu.is_some();
-        if let Some(gpu) = self.gpu.as_mut().filter(|_| drawn) {
-            for ((first, size), texels) in &work.patches[..work.figured] {
-                let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
-                self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
-            }
-            if let Err(why) = gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon) {
+        let stale = drawn || frame.shadows || work.light.shading.any();
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| stale) {
+            if let Err(why) = gpu.ready(&mut self.ctx, work) {
                 on_cpu(why);
                 self.gpu = None;
                 // The frame is forgotten, so that `relight` traces it again, all of it, on the CPU.
-                (work.light.gpu, work.frame) = (false, None);
+                work.light.fall_back();
+                (work.frame, work.redrawn) = (None, true);
                 work.forget();
                 work.light.lamps.stale(Vec3::NEG_INFINITY, Vec3::INFINITY);
                 return;
+            }
+            gpu.draw_moon(&mut self.ctx, &mut self.profile, work, self.moon);
+            if drawn {
+                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon);
             }
         }
         let gpu = self.gpu.is_some();
@@ -1449,9 +1470,9 @@ impl Renderer {
             let deep = probe_size().y as i32 - fine;
             self.ctx.texture_update_part(self.probes, 0, fine, across, deep, &work.light.deep.texels);
         }
-        for ((first, size), texels) in &work.patches[if drawn { work.figured } else { 0 }..] {
-            let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
-            self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
+        // Over the figures' map as just uploaded.
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| stale) {
+            gpu.draw_figures(&mut self.ctx, &mut self.profile, work);
         }
     }
 
@@ -2122,6 +2143,69 @@ mod tests {
         (within, off.iter().copied().max().unwrap_or(0))
     }
 
+    /// The least share, of any square of 32 texels a side, that agrees: a tile left undrawn or drawn late shows.
+    /// Heights in RG are compared to 0.02 units, B and A to the byte.
+    fn maps_alike(gpu: &[u8], cpu: &[u8], wide: usize, span: f32, settled: &[bool]) -> f32 {
+        let read = |t: &[u8]| u16::from_be_bytes([t[0], t[1]]) as f32 / 65535.0 * span;
+        let mut bad = std::collections::HashMap::new();
+        for (i, (g, c)) in gpu.as_chunks::<4>().0.iter().zip(cpu.as_chunks::<4>().0).enumerate() {
+            if settled[i % settled.len()] && ((read(g) - read(c)).abs() > 0.02 || g[2..] != c[2..]) {
+                *bad.entry((i % wide / 32, i / wide / 32)).or_insert(0u32) += 1;
+            }
+        }
+        1.0 - bad.values().copied().max().unwrap_or(0) as f32 / 1024.0
+    }
+
+    /// The moon's map the renderer holds against one traced here for the same light, the figures' shadows on it
+    /// without `Look::shadows`, and with it their own map.
+    /// `stale`: a chunk has changed under a whole map, which only a window traces again.
+    fn sky_alike(r: &mut Renderer, frame: Frame, stale: bool, what: &str) -> Vec<u8> {
+        let work = r.tracer.work();
+        let (mut expected, settled) = work.light.traced_here();
+        let wide = work.light.size.x as usize;
+        if !frame.shadows {
+            let rect = work.rects[1].expect("the figures shade the ground");
+            let own = std::mem::replace(&mut work.light.moon, expected);
+            let parts = work.light.patches(rect, work.stood.as_ref());
+            expected = std::mem::replace(&mut work.light.moon, own);
+            for ((at, size), texels) in parts {
+                for (y, row) in texels.chunks(size.x as usize * 4).enumerate() {
+                    let start = ((at.y as usize + y) * wide + at.x as usize) * 4;
+                    expected[start..][..row.len()].copy_from_slice(row);
+                }
+            }
+        }
+        let span = work.light.span;
+        let mut moon = vec![0u8; expected.len()];
+        r.ctx.texture_read_pixels(r.moon, &mut moon);
+        let least = maps_alike(&moon, &expected, wide, span, &settled);
+        assert!(stale || least >= 0.95, "{what}: moon's map, {least} of its worst tile");
+        assert!(expected.as_chunks::<4>().0.iter().any(|t| t[0] > 0), "{what}: nothing shades the ground");
+        if frame.shadows {
+            let work = r.tracer.work();
+            let (toward, figures) = (work.light.toward, work.stood.as_ref().unwrap());
+            let (side, top) = (shade::CAST_SIDE, figures.hi().z + 0.1);
+            let first = (frame.centre / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2;
+            let span = work.light.span.max(trace::MOON_SPAN);
+            let mut expected = work.light.shade.cast.clone();
+            for (i, texel) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let p = IVec2::new((i % side) as i32, (i / side) as i32);
+                let at = first + (p - first).rem_euclid(IVec2::splat(side as i32));
+                let low = trace::height(&[figures], (at.as_vec2() + 0.5) * shade::CAST_TEXEL, top, toward);
+                texel[..2].copy_from_slice(&trace::sixteen((low - trace::MOON_LOW) / span));
+            }
+            let size = lantern_size();
+            let mut maps = vec![0u8; size.element_product() as usize * 4];
+            r.ctx.texture_read_pixels(r.lantern, &mut maps);
+            let rows = maps[shade_rows()[0] as usize * size.x as usize * 4..].chunks(size.x as usize * 4).take(side);
+            let cast: Vec<u8> = rows.flat_map(|row| &row[..side * 4]).copied().collect();
+            let least = maps_alike(&cast, &expected, side, span, &[true]);
+            assert!(least >= 0.95, "{what}: figures' map, {least} of its worst tile");
+            assert!(expected.as_chunks::<4>().0.iter().any(|t| t[0] > 0), "{what}: figures cast nothing");
+        }
+        moon
+    }
+
     fn both_ways() {
         use crate::tracer::Work;
         let mut chunks = yard();
@@ -2130,8 +2214,14 @@ mod tests {
         r.load_world(&chunks);
         let mut cpu = Work::default();
         cpu.load(Light::new(&chunks));
-        let mut figure = Batch::default();
-        figure.block(vec3(7.5, 8.5, 0.6), vec3(0.2, 0.2, 0.6), 0.4, Vec3::ONE, crate::mesh::Material::Wood);
+        let figure = |x: f32| {
+            let mut b = Batch::default();
+            b.block(vec3(x, 8.5, 0.6), vec3(0.2, 0.2, 0.6), 0.4, Vec3::ONE, crate::mesh::Material::Wood);
+            trace::solids(&b)
+        };
+        let smoke = vec![(vec3(6.5, 8.0, 1.2), 0.8, 0.9)];
+        // The moon's map as the CPU path's renderer would hold it.
+        let mut seen = cpu.light.moon.clone();
         let lamps = vec![
             Lamp { at: vec3(9.0, 6.0, 1.5), radius: 6.0, color: vec3(0.2, 0.8, 1.0) },
             Lamp { at: vec3(4.0, 10.0, 1.2), radius: 5.0, color: vec3(1.0, 0.3, 0.3) },
@@ -2146,6 +2236,7 @@ mod tests {
                     r.remove(1);
                     cpu.stream();
                     cpu.light.put(1, None);
+                    seen = cpu.light.moon.clone();
                 } else {
                     let wall = || {
                         let mut b = Batch::default();
@@ -2168,7 +2259,8 @@ mod tests {
                 cpu.light.put(1, other);
                 r.tracer.work().light.put(1, part);
             }
-            for _ in 0..90 {
+            let mut last = None;
+            for step in 0..90 {
                 time += 1.0 / 60.0;
                 let frame = Frame {
                     lamp: (vec3(8.0, 8.0, 1.0), 7.0),
@@ -2180,13 +2272,34 @@ mod tests {
                     sun: Some(vec3(0.3, 0.4, 0.7)),
                     ..Default::default()
                 };
+                // Walking, and then still for the light to settle.
+                let x = 7.5 + ((60 - step.min(60)) as f32 * 0.1).sin();
                 for work in [&mut cpu, r.tracer.work()] {
                     work.frame = Some(frame);
                     work.lamps.clone_from(&lamps);
-                    work.figures = trace::solids(&figure);
+                    work.figures = figure(x);
+                    work.smoke.clone_from(&smoke);
                     work.run();
                 }
+                if std::mem::take(&mut cpu.redrawn) {
+                    seen = cpu.light.moon.clone();
+                }
+                for ((at, size), texels) in &cpu.patches {
+                    for (y, row) in texels.chunks(size.x as usize * 4).enumerate() {
+                        let start = ((at.y as usize + y) * cpu.light.size.x as usize + at.x as usize) * 4;
+                        seen[start..][..row.len()].copy_from_slice(row);
+                    }
+                }
                 r.upload();
+                last = Some(frame);
+            }
+            let moon = sky_alike(&mut r, last.unwrap(), phase == 2 || phase == 3, &format!("phase {phase}"));
+            // A window of the CPU's may still be on its way; a whole map is not.
+            if phase < 4 {
+                let settled = [true];
+                let least = maps_alike(&moon, &seen, cpu.light.size.x as usize, cpu.light.span, &settled);
+                println!("phase {phase} moon: {:.3}% of its worst tile alike with the CPU's", least * 100.0);
+                assert!(least >= 0.95, "phase {phase} moon against the CPU's: {least}");
             }
             let size = lantern_size();
             let mut maps = vec![0u8; size.element_product() as usize * 4];
@@ -2232,6 +2345,53 @@ mod tests {
                 assert!(share >= 0.995 && gpu.iter().step_by(4).any(|&b| b > 8), "{name} probes {share}");
             }
         }
+        // The streamed world now walked over, under a turning light, with chunks coming and going, and a leap: every
+        // frame must hold what tracing here would, or something flashes.
+        let (mut key, mut turns, mut was) = (None, 0, trace::MOON);
+        let mut angle = 0.0;
+        for step in 0..90 {
+            time += 1.0 / 60.0;
+            if step == 20 {
+                let mut b = Batch::default();
+                b.block(vec3(14.0, 9.0, 2.0), vec3(0.5, 0.5, 2.0), 0.0, Vec3::ONE, crate::mesh::Material::Wood);
+                b.block(
+                    vec3(12.0, 10.0, 1.0),
+                    vec3(0.05, 1.0, 1.0),
+                    0.0,
+                    vec3(1.0, 0.5, 0.2),
+                    crate::mesh::Material::Glass,
+                );
+                key = Some(r.add(Piece::new(vec2(13.0, 9.0), b)));
+            } else if step == 55 {
+                r.remove(key.unwrap());
+            }
+            let changes = std::mem::take(&mut r.changes);
+            changes.into_iter().for_each(|(key, part)| r.tracer.work().light.put(key, part));
+            angle += if step == 70 { 0.5 } else { 0.01 };
+            let turn = glam::Quat::from_rotation_z(angle);
+            let centre = vec2(8.0 + step as f32 * 0.3, 8.0 + step as f32 * 0.1);
+            let frame = Frame {
+                lamp: (centre.extend(1.0), 7.0),
+                colour: LAMP,
+                centre,
+                time,
+                toward: turn * trace::MOON,
+                shadows: (40..65).contains(&step),
+                sun: Some(vec3(0.3, 0.4, 0.7)),
+                ..Default::default()
+            };
+            let work = r.tracer.work();
+            work.frame = Some(frame);
+            work.figures = figure(centre.x);
+            work.smoke.clone_from(&smoke);
+            work.run();
+            r.upload();
+            let toward = r.tracer.work().light.toward;
+            turns += (toward != was) as u32;
+            was = toward;
+            sky_alike(&mut r, frame, false, &format!("turning, frame {step}"));
+        }
+        assert!(turns > 5, "the light was to come round, it turned {turns} times");
     }
 
     #[test]

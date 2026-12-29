@@ -72,6 +72,8 @@ struct Column {
 
 #[derive(Default)]
 pub struct Shade {
+    /// `cast`'s RG is drawn by the graphics card, and left 0 here.
+    pub gpu: bool,
     /// RG: how low the great light reaches past the figures, as in the world's map; 0 where none stands in its way.
     /// B: how much smoke takes of it, A: how high that is.
     pub cast: Vec<u8>,
@@ -298,7 +300,7 @@ impl Shade {
                 (ground, r, dense, at.z)
             })
             .collect();
-        let marked = &self.marked;
+        let (marked, gpu) = (&self.marked, self.gpu);
         let top = figures.hi().z + 0.1;
         bands(&mut self.cast, CAST_SIDE * 4, |y, texels| {
             // What the smoke takes along this row, and that times how high it is.
@@ -330,7 +332,7 @@ impl Shade {
                 let from = cell_in(ivec2((x * TILE) as i32, y as i32), first, CAST_SIDE);
                 for (i, texel) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let g = ((from + ivec2(i as i32, 0)).as_vec2() + 0.5) * CAST_TEXEL;
-                    let low = if figures.is_empty() { MOON_LOW } else { height(&[figures], g, top, toward) };
+                    let low = if gpu || figures.is_empty() { MOON_LOW } else { height(&[figures], g, top, toward) };
                     texel[..2].copy_from_slice(&sixteen((low - MOON_LOW) / span));
                     let of = taken.get(x * TILE + i).copied().unwrap_or(Vec2::ZERO);
                     let high = if of.x > 0.0 { (of.y / of.x - MOON_LOW) / span } else { 0.0 };
