@@ -418,6 +418,26 @@ b.fur(from, &Fur { length: 0.13, lie: vec3(1.0, 0.0, -1.0), time, ..Default::def
 with the same shapes in the same order, and every tuft keeps its place. `lie` is the way it is combed: the longer,
 the flatter, and the quieter the picture. In the static world, grow it on moss or a pelt with `Batch::fine` set.
 
+An animal's own fur, or its scales, is a `Coat`: planted once on the shape at rest and kept.
+
+```rust,ignore
+let from = b.indices.len();                                  // each frame: the shape, modelled anew
+b.tube(&body, brown, Material::Cloth);
+let coat = self.coat.get_or_insert_with(|| {
+    Coat::new(b, from, Fur { length: 0.12, lie: vec3(1.0, 0.0, -1.0), ..Default::default() }, Kind::Hair)
+});
+coat.grow(b, from, app.dt, wind);
+```
+
+Strands keep their place however the shape is bent or turned, a rig's parts included (grow it on what
+`Rig::draw` added), so `lie` is given once, for the shape at rest. `Kind::Hair` is locks of strands with longer guard
+hairs, drawn together at the tips (`coat.clump`, 0 to 1), over a darkened skin; the tips swing behind as the animal
+moves and blow in the wind (`Fur::wind` and `Fur::time` are not used). `Kind::Scales` is rows of stiff scales for a
+fish or a dragon, `length` long and `thick` wide, tips towards `lie`; about 0.22 by 0.15 reads well at zoom 2.4. Give
+each limb its own coat, combed its own way and shorter on head and legs. Where a surface faces along `lie`, as at a
+snout, rows of scales spread out. Keep to 10000 strands an animal and 20000 on screen (area times `density`): 9000
+take about 2 ms a frame.
+
 ```rust,ignore
 let roots = scalp(vec3(0.16, 0.16, 0.2), face, 90);          // or your own: (place, way it grows)
 let mut hair = Hair::new(&roots, 0.85);                      // kept, one for each head
@@ -428,8 +448,8 @@ hair.draw(&mut app.layers.actors, dark_red, red, Material::Cloth);
 `Hair` hangs, swings as the head moves and blows in the wind. A mane is a row of roots, a tail a few at one place.
 `stiffness`, `curl`, `thick`, `spread` and `strands` are its fields. Over a coat, add the fur's length to the balls.
 
-Both are thin solids: a tuft is 12 triangles, a strand of straight hair 42. Hair throws shadows, fur leaves that to
-what it grows on. `cargo run --example fur` shows them.
+All are thin solids: a tuft or strand of fur is 12 triangles, a scale 18, a strand of straight hair 42. Hair throws
+shadows, fur and scales leave that to what they grow on. `cargo run --example fur` shows them.
 
 ## Particles
 
