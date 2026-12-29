@@ -31,6 +31,7 @@ every other language. It came out of The Counting Wood and must serve any game: 
   loaded and again, a little each frame, when `Look::sky` moves the great light. For a world added chunk by chunk it
   keeps only a window of that map round the camera, traced a tile at a time. `probes.rs`: light that bounces.
   `fog.rs`: the lantern's light on the mist, summed along the view. `weather.rs`: the drops of rain and snow.
+  `glow.rs`: the light that `Glow` surfaces give the probes, listed by tile.
   `ripples.rs`: steps in water. `plants.rs`: what `Batch::plant` grows, and the wind and feet as plants follow them.
   `lamps.rs`: the lights besides the lantern, each with a map like the lantern's.
   `shade.rs`: what `Look::shadows` adds, the figures' fine map, smoke before the lamps and how open the air is.
@@ -111,6 +112,8 @@ The graph does not see GLSL or C, so check these by hand:
   `map_seen`, `fog::fill` and the relighting in `probes.rs`. `Bvh::texels` is the layout it reads, `Probes::unsent`
   and `Probes::pass` what it is told of the probes; `Gpu::draw` fills `u_rings`, which these passes use as they like.
   A new product of light is skipped on the CPU where `Light::gpu` is set.
+- `glow::Emitter::given` and the `SHINE` part of `trace.frag` are twins; `Gpu::stand` packs `glow::Tiles` for it, and
+  `Probes::shine` decides which columns are worked out, as that part does.
 - On the GPU the CPU writes only B and A of `u_moon` and of the figures' map, with RG 0: every upload of them must be
   followed, in the same frame, by drawing the heights again. `Light::shading` says which, `Window::blank` which slots
   hold none, and `trace::met_at` / `shade` / `shade::fill_cast` have their twin in the `HEIGHTS` part of `trace.frag`.
