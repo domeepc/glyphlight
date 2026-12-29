@@ -277,7 +277,7 @@ is nothing to place by hand, and the painted black blobs are left out.
 
 It costs time on the thread that traces, about 1.3 ms a frame with one figure and 4 ms with twenty near four lamps, and
 some on the graphics card. The first frame after it is turned on takes longer. Its limits: darker corners reach 12 units
-round the camera and 6 up; the ground is taken to be at height 0; bushes and grass darken the ground under them
+round the camera and 6 up; without `look.heights` the ground is taken to be at height 0; bushes and grass darken the ground under them
 but throw no shadow; loose glyphs lie in shadow, but with hard edges.
 
 ### Steps in water
@@ -301,9 +301,30 @@ the main thread's work, the tracing and the graphics card's time. Your `look` is
 meanwhile: what you change in it counts against whichever switch is off. A few hundredths of a millisecond, either
 sign, is noise. Passes run also at strength 0, so `bloom` and `fog` honestly show about nothing.
 
-## Halls and caves
+## A map of any height
 
-Things may stand up to 61 units high. Above 14 the heights of the great light's map are kept a fourth as finely, and the
+```rust,ignore
+app.renderer.look.heights = Some(Heights { low: -40.0, high: 400.0 }); // before the world is loaded or added
+```
+
+`look.heights` (`gly_set_heights`) gives the lowest and highest point of the game's map, wherever they are. Everything
+between is then lit, shaded and drawn right, and:
+
+- The ground is the triangles of `Material::Ground`: hills and valleys throw shadows, stop the light, and drops and
+  particles land on them. Where there is no ground there is nothing to land on.
+- The great light's map is a window round the camera, as with `Renderer::add`, whichever way the world is loaded.
+- Bounced light, sky, glow, mist and the air's shadows are taken at the height of what the camera looks at: the probes
+  hold some 3.6 units from there (35 with `deep`), and what lies far above or below takes the light of the nearest.
+  Mist, dust and the plants near the player go by the height of `Scene::player`.
+- Set it before the world goes in, so that leaves are told from tufts by their height over the ground; a chunk for
+  `Renderer::add` takes `Piece::on_hills` (the C interface does this itself). It may be changed while playing, which
+  traces all the light anew; setting the same range every frame costs nothing. None, the default, keeps every rule below
+  and above; taking a range away leaves the window until the next `load_world`.
+- Water stays at `mesh::WATER_LEVEL`, and lies only there.
+- The map holds heights in 65536 steps of the range: 0.01 units over 600, 0.15 over 10000. Keep the range as tight as
+  the map.
+
+Without a range, things may stand up to 61 units high. Above 14 the heights of the great light's map are kept a fourth as finely, and the
 view reaches farther in depth; a world with nothing so tall is drawn as before. A tall world loaded whole should start
 some 40 units or more from the origin, or the high parts near its edge are taken to be in the light.
 
@@ -321,6 +342,7 @@ they hold, within 0.7 of it. Do not shut a lamp inside a solid: its own model is
 Every surface of `Material::Glow` that is not black casts its own colour on what is round it, scenery, chunks and
 figures in `layers` alike; how strongly is `look.glow_light`. It is traced with the bounced light, so:
 
+- With `look.heights` the heights below count from that of what the camera looks at, not from 0.
 - Its shadows are as coarse as the probes (0.5 units) and only the static world casts them; glowing surfaces, glass and
   paper let it pass. It lights nothing above about 3.6 units, and with `deep`, coarsely, to 35.
 - Without `deep` it is seen within 11.5 units of what the camera looks at.
@@ -496,7 +518,7 @@ start for one of your own: `shape`, `rate`, `life`, `velocity`, `spread`, `lift`
 - `lamp` is one light for the whole emitter, that flickers with it and stays put while it does. Six lamps are obeyed at
   a time: give `light` to the fire, not to its sparks.
 - `meets` says what becomes of one that meets something: `Dies`, `Lies` or `Bounces`. `Renderer::meets` knows the static
-  world, the ground at height 0 and water, not figures or bodies.
+  world, the ground at height 0 (with `look.heights`, its triangles) and water, not figures or bodies.
 - An emitter holds `most` particles, at most 5000. Step it for a few seconds before it is first seen, or the smoke has
   yet to rise.
 
