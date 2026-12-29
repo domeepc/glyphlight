@@ -77,7 +77,11 @@ The graph does not see GLSL or C, so check these by hand:
   `mesh::FINE` is added to a vertex's material for `Batch::fine`: `solid.frag` and `solid.vert` take it off again, and
   `u_grid.w` = 2 marks the pass that lays the world's fine solids on the still grid.
 - A streamed world's map (`Renderer::add`) is a window: `Light::first` / `size`, `Uniforms::window` and `held()` in
-  `common.glsl` say where a world texel lies in it. Nothing may stand higher than `MOON_LOW + TALL_SPAN`.
+  `common.glsl` say where a world texel lies in it. Without `Look::heights` nothing may stand
+  higher than `MOON_LOW + TALL_SPAN`; with it every world has the window.
+- `Light::low` / `span` / `base` (`trace::Plane`) are `u_span.xy` and `u_tall.x`: project along the great light only
+  with `Plane::at` or `slanted()`; `Light::cast_centre` matches `cast_at`. `u_span.z` scales fixed depth steps,
+  `u_span.w` is the ground's height, `u_shade.zw` the probes' floors.
 - `Light::span` and `Uniforms::tall` are one: the map's heights are decoded by it. A tall world also stretches the
   depth range (`iso()`), which every use of a depth in the shaders (`grade`, `UNIT`, the cut-away) must undo.
 - `u_lantern` holds the lantern's map and under it one per lamp slot; `lamps::Lamps::uniforms` and `u_lamps` go by
