@@ -226,6 +226,30 @@ impl Bvh {
         &self.tris
     }
 
+    /// The tree as `shaders/trace.frag` reads it, added to `out`: two texels a node, its box, then three a triangle,
+    /// its colour in their w. Gives where the nodes begin, the first leaf, and where the triangles begin.
+    pub(super) fn texels(&self, out: &mut Vec<[f32; 4]>) -> [usize; 3] {
+        let nodes = out.len();
+        let bound = |v: Vec3A| v.clamp(Vec3A::splat(-1e30), Vec3A::splat(1e30)).extend(0.0).to_array();
+        out.extend(self.nodes.iter().flat_map(|n| [bound(n.lo), bound(n.hi)]));
+        let tris = out.len();
+        let three =
+            |t: &Tri| [(t.a, t.color.x), (t.ab, t.color.y), (t.ac, t.color.z)].map(|(v, c)| v.extend(c).to_array());
+        out.extend(self.tris.iter().flat_map(three));
+        [nodes, self.first_leaf, tris]
+    }
+
+    /// A tree over boxes. Each stands in it as a triangle from `lo` to `hi`, its place in `boxes` as its colour's x.
+    pub(super) fn over(boxes: impl Iterator<Item = (Vec3, Vec3)>) -> Self {
+        let stand = |(i, (lo, hi)): (usize, (Vec3, Vec3))| Tri {
+            a: lo,
+            ab: hi - lo,
+            ac: Vec3::ZERO,
+            color: vec3(i as f32, 0.0, 0.0),
+        };
+        Self::sorted(boxes.enumerate().map(stand).collect())
+    }
+
     /// Pulls `far` in to the first triangle met between `near` and `far`, and gives that triangle.
     pub(super) fn hit(&self, from: Vec3, dir: Vec3, near: f32, far: &mut f32) -> Option<&Tri> {
         let inv = Vec3A::from(dir).recip();
@@ -376,7 +400,18 @@ pub(super) struct Part {
     pub(super) hi: Vec3,
 }
 
+/// What a tree is made of, a bit each for the GPU's rays to pick by.
+pub(super) const SOLID: u32 = 1;
+pub(super) const CROWN: u32 = 2;
+pub(super) const BUSH: u32 = 4;
+pub(super) const PAPER: u32 = 8;
+pub(super) const GLASS: u32 = 16;
+
 impl Part {
+    pub(super) fn trees(&self) -> [(&Bvh, u32); 5] {
+        [(&self.solids, SOLID), (&self.crowns, CROWN), (&self.bushes, BUSH), (&self.paper, PAPER), (&self.glass, GLASS)]
+    }
+
     pub(super) fn new(b: &Batch) -> Self {
         let of = |m: Material| b.vertices.iter().filter(move |v| v.material == m as u8 as f32);
         let water = of(Material::Water).map(|v| (v.pos, v.pos)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
@@ -441,6 +476,10 @@ fn put_tile(map: &mut [u8], slot: usize, tile: &[u8], channels: std::ops::Range<
 pub struct Light {
     /// By chunk, empty where one has been taken away.
     parts: Vec<Option<Part>>,
+    /// The maps, mist and probes are drawn by `gpu`, so no rays are cast for them here.
+    pub(super) gpu: bool,
+    /// Keys of the parts changed since the GPU last took them.
+    pub(super) fresh: Vec<usize>,
     probes: Probes,
     /// The coarse block round the fine one, see `Look::deep`.
     pub(super) deep: Probes,
@@ -482,7 +521,8 @@ impl Light {
         let far = chunks.iter().flat_map(|c| &c.1.vertices).fold(Vec2::ZERO, |m, v| m.max(v.pos.truncate()));
         let size = (far / (MOON_TEXEL * TILE as f32)).ceil().max(Vec2::ONE).as_uvec2() * TILE as u32;
         let lantern = vec![255; (LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize];
-        let mut light = Self { parts, lantern, size, toward, deep: Probes::deep(), ..Default::default() };
+        let fresh = (0..parts.len()).collect();
+        let mut light = Self { parts, fresh, lantern, size, toward, deep: Probes::deep(), ..Default::default() };
         let top = light.top() - 0.1;
         light.span = span_for(top);
         // What stands tall throws its shadow past the last vertex, and the map must hold where it falls.
@@ -510,6 +550,14 @@ impl Light {
             light.moon.append(&mut panes);
         }
         light
+    }
+
+    pub(super) fn part(&self, key: usize) -> Option<&Part> {
+        self.parts.get(key)?.as_ref()
+    }
+
+    pub(super) fn keys(&self) -> std::ops::Range<usize> {
+        0..self.parts.len()
     }
 
     /// Gives the maps the panes' rows, empty.
@@ -580,6 +628,7 @@ impl Light {
             self.glaze();
         }
         let old = std::mem::replace(&mut self.parts[key], part);
+        self.fresh.push(key);
         let boxes: Vec<(Vec3, Vec3)> =
             old.iter().chain(&self.parts[key]).filter(|p| p.lo.x <= p.hi.x).map(|p| (p.lo, p.hi)).collect();
         for (lo, hi) in boxes {
@@ -905,6 +954,7 @@ impl Light {
         let solid: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).collect();
         let paper: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.paper).collect();
         let glass: Option<Vec<&Bvh>> = self.glazed.then_some(self.parts.iter().flatten().map(|p| &p.glass).collect());
+        self.lamps.gpu = self.gpu;
         self.lamps.update(lamps, (&solid, &paper, glass.as_deref()), figures, centre, time);
     }
 
@@ -1019,6 +1069,9 @@ impl Light {
     ) -> &[u8] {
         let mut probes = std::mem::take(&mut self.probes);
         let mut deep = std::mem::replace(&mut self.deep, Probes::deep());
+        (probes.gpu, deep.gpu) = (self.gpu, self.gpu);
+        // The GPU relights from the hits; here only the open sky is eased.
+        let (lamp, sun) = if self.gpu { ((lamp.0, 0.0, lamp.2), sun.map(|_| Vec3::ZERO)) } else { (lamp, sun) };
         let trees = self.solid_trees();
         let lamps = self.lamps.lit();
         // What reaches one hit from all but the lantern.
@@ -1032,7 +1085,7 @@ impl Light {
             }
             sum
         };
-        let others = (sun.is_some() || !lamps.is_empty()).then_some(&others as probes::Others);
+        let others = (!self.gpu && (sun.is_some() || !lamps.is_empty())).then_some(&others as probes::Others);
         probes.update_with(&trees, &self.lantern, centre, lamp, others, time);
         if sun.is_some() {
             deep.update_with(&trees, &self.lantern, centre, lamp, others, time);
@@ -1040,6 +1093,11 @@ impl Light {
         drop(trees);
         (self.probes, self.deep) = (probes, deep);
         &self.probes.texels
+    }
+
+    /// The fine block and the coarse.
+    pub(super) fn blocks(&mut self) -> [&mut Probes; 2] {
+        [&mut self.probes, &mut self.deep]
     }
 
     /// The probes' image as last traced.

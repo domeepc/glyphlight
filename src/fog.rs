@@ -9,11 +9,11 @@ pub const STEP: f32 = 0.3;
 /// Height of the lantern's mist.
 pub const TOP: f32 = 2.0;
 /// Heights kept of it, one to a channel, and steps of the sum from one to the next.
-const KEPT: usize = 4;
-const FINE: usize = 2;
+pub(super) const KEPT: usize = 4;
+pub(super) const FINE: usize = 2;
 /// What of a sum goes into a texel, and how much thicker the mist is by water.
-const THICK: f32 = 0.14;
-const WET: f32 = 1.4;
+pub(super) const THICK: f32 = 0.14;
+pub(super) const WET: f32 = 1.4;
 
 /// Columns lie by world cell modulo `SIDE`, as the probes do.
 #[derive(Default)]
@@ -32,9 +32,9 @@ impl Fog {
     }
 }
 
-/// Sums the light of the lantern at `from` as its map was last traced.
-pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32, turn: f32) {
-    let lamp = from.truncate();
+/// What a sum starts from: the grid's first cell, the way the view slants over the ground, and how far the light
+/// eases toward the new sum this time.
+pub(super) fn begin(lamp: Vec2, fog: &mut Fog, time: f32, turn: f32) -> (IVec2, Vec2, f32) {
     // The view turns with the camera.
     let slant = Vec2::from_angle(turn).rotate(SLANT);
     let first = ((lamp + slant * TOP * 0.5) / STEP).floor().as_ivec2() - SIDE as i32 / 2;
@@ -44,6 +44,13 @@ pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32
     let ease = if fresh { 1.0 } else { 1.0 - 0.8f32.powf(since * 60.0) };
     (fog.first, fog.time) = (first, time);
     fog.sums.resize(SIDE * SIDE, [0.0; KEPT]);
+    (first, slant, ease)
+}
+
+/// Sums the light of the lantern at `from` as its map was last traced. `trace.frag` has a twin of it.
+pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32, turn: f32) {
+    let lamp = from.truncate();
+    let (first, slant, ease) = begin(lamp, fog, time, turn);
     let rise = TOP / (KEPT * FINE) as f32;
     bands(&mut fog.sums, SIDE * 4, |band, sums| {
         for (i, texel) in sums.iter_mut().enumerate() {

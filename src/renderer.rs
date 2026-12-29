@@ -3,6 +3,7 @@
 //! depth buffer.
 use super::camera::{Camera, TALL};
 use super::fog;
+use super::gpu::{self, Gpu};
 use super::lamps;
 pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
 use super::mesh::{Batch, FINE, Glyph, Layers, Vertex};
@@ -392,46 +393,53 @@ fn faded([cos, sin, _, wash]: [f32; 4], shown: f32) -> [f32; 4] {
 /// Field order is the order uniforms are declared to miniquad.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Uniforms {
-    view: [f32; 4],
-    light: [f32; 4],
-    player: [f32; 4],
-    mood: [f32; 4],
-    cell: [f32; 4],
-    grid: [f32; 4],
-    fx: [f32; 4],
-    lamp: [f32; 4],
-    sky: [f32; 4],
+pub(super) struct Uniforms {
+    pub(super) view: [f32; 4],
+    pub(super) light: [f32; 4],
+    pub(super) player: [f32; 4],
+    pub(super) mood: [f32; 4],
+    pub(super) cell: [f32; 4],
+    pub(super) grid: [f32; 4],
+    pub(super) fx: [f32; 4],
+    pub(super) lamp: [f32; 4],
+    pub(super) sky: [f32; 4],
     /// Cosine and sine of the camera's turn, how far the square being drawn has faded out, and `Look::wash`.
-    turn: [f32; 4],
+    pub(super) turn: [f32; 4],
     /// The way to the great light as the moon's map was traced, and `Sky::clouds`.
-    toward: [f32; 4],
+    pub(super) toward: [f32; 4],
     /// `Sky::direct` and `Sky::face`.
-    direct: [f32; 4],
+    pub(super) direct: [f32; 4],
     /// `Sky::open` and `Weather::wet`.
-    open: [f32; 4],
+    pub(super) open: [f32; 4],
     /// `Weather::wind`, and how far the wind has carried things since the first frame.
-    wind: [f32; 4],
+    pub(super) wind: [f32; 4],
     /// `Weather::white`, `Figures::shade`, whether the maps have rows for glass, and how many `rings` there are.
-    snow: [f32; 4],
+    pub(super) snow: [f32; 4],
     /// The world texel the moon's map starts at, and where in it that lies.
-    window: [f32; 4],
+    pub(super) window: [f32; 4],
     /// The moon map's span, how far the depth range is stretched and one over that, and `Look::deep`.
-    tall: [f32; 4],
+    pub(super) tall: [f32; 4],
     /// `Open::at`, `radius` and `height`.
-    hole: [f32; 4],
+    pub(super) hole: [f32; 4],
     /// `Open::amount`, `Look::shafts`, how many lamp slots, and how much the far haze adds.
-    air: [f32; 4],
+    pub(super) air: [f32; 4],
     /// Two to a lamp, see `Lamps::uniforms`.
-    lamps: [[f32; 4]; 2 * lamps::MOST],
+    pub(super) lamps: [[f32; 4]; 2 * lamps::MOST],
     /// See `Rings::uniforms`.
-    rings: [[f32; 4]; ripples::MOST],
+    pub(super) rings: [[f32; 4]; ripples::MOST],
     /// The wind as `Bent` follows it, `Look::plants`, and how many `treads` there are.
-    plants: [f32; 4],
+    pub(super) plants: [f32; 4],
     /// Where plants are pressed down, and how far.
-    treads: [[f32; 4]; TREADS],
+    pub(super) treads: [[f32; 4]; TREADS],
     /// `Look::shadows`, and the height of the lowest layer of air.
-    shade: [f32; 4],
+    pub(super) shade: [f32; 4],
+}
+
+impl Default for Uniforms {
+    fn default() -> Self {
+        // SAFETY: nothing but arrays of floats.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 // The most that Metal takes without a buffer.
@@ -518,6 +526,8 @@ pub struct Renderer {
     /// Where each frame's time goes.
     pub profile: Profile,
     ctx: Context,
+    /// Draws the light's maps, mist and probes. `None` where the CPU traces them.
+    gpu: Option<Gpu>,
     solid: Pipeline,
     cells: Pipeline,
     letters: Pipeline,
@@ -574,7 +584,7 @@ struct Program {
 
 /// Every program there is. For Metal they are translated beforehand, see `tests::shaders_for_metal_are_up_to_date`.
 #[cfg(any(test, not(target_os = "macos")))]
-fn programs() -> [Program; 9] {
+fn programs() -> [Program; 14] {
     const LIGHT: &[&str] = &["u_lantern", "u_moon", "u_probes", "u_fog"];
     const LIT_ATLAS: &[&str] = &["tex0", "u_lantern", "u_moon", "u_probes", "u_fog"];
     const TEXTURES: &[&str] = &["tex0", "tex1", "tex2", "tex3", "tex4"];
@@ -583,6 +593,30 @@ fn programs() -> [Program; 9] {
     let letters = (cells.0, include_str!("shaders/letters.frag"));
     let bloom = (cells.0, include_str!("shaders/bloom.frag"));
     let glyph = (include_str!("shaders/glyph.vert"), include_str!("shaders/glyph.frag"));
+    let trace = (include_str!("shaders/trace.vert"), include_str!("shaders/trace.frag"));
+    let kinds = format!(
+        "const int SOLID = {};\nconst int PAPER = {};\nconst int GLASS = {};\n",
+        trace::SOLID,
+        trace::PAPER,
+        trace::GLASS
+    );
+    let maps = format!("#define MAPS\n{kinds}");
+    let mist = format!(
+        "#define MIST\nconst int MIST_SIDE = {};\nconst float MIST_STEP = {:?};\nconst int MIST_FINE = {};\n\
+         const float MIST_WET = {:?};",
+        fog::SIDE,
+        fog::STEP,
+        fog::FINE,
+        fog::WET
+    );
+    let mist_out = format!("#define MIST_OUT\nconst float MIST_THICK = {:?};", fog::THICK);
+    let relit = format!(
+        "#define RELIT\nconst int RAYS = {};\nconst int HIT = {};\nconst int DEEP_ROW = {};",
+        probes::RAYS,
+        probes::HIT,
+        probes::SIDE
+    );
+    let relit_out = relit.replacen("RELIT", "RELIT_OUT", 1);
     let texels = format!(
         "const vec2 TEXELS = vec2({}.0, {}.0);\nconst vec2 WORLD_CELL = vec2({}.0, {}.0);",
         LETTER_TEXELS.x, LETTER_TEXELS.y, WORLD_CELL.x, WORLD_CELL.y
@@ -597,6 +631,11 @@ fn programs() -> [Program; 9] {
         ("glyph", glyph, LIT_ATLAS, ""),
         ("floating", glyph, LIT_ATLAS, "#define FLOATING"),
         ("ui", glyph, LIT_ATLAS, "#define UI"),
+        ("maps", trace, &["u_world", "u_moving"], &maps),
+        ("mist", trace, &["u_lantern", "u_moon", "u_previous"], &mist),
+        ("mist_out", trace, &["u_previous"], &mist_out),
+        ("relit", trace, &["u_hits", "u_previous", "u_lantern", "u_moon"], &relit),
+        ("relit_out", trace, &["u_previous", "u_hits"], &relit_out),
     ]
     .map(|(name, (vert, frag), images, define)| Program { name, vert, frag, images, define: define.into() })
 }
@@ -674,13 +713,23 @@ fn translated(stage: &str) -> (&'static str, &'static str) {
 }
 
 #[cfg(target_os = "macos")]
-fn shader(ctx: &mut Context, name: &str) -> ShaderId {
+pub(super) fn shader(ctx: &mut Context, name: &str) -> ShaderId {
     let [vertex, fragment] = ["vert", "frag"].map(|kind| translated(&format!("{name}.{kind}")).1);
     ctx.new_shader(vertex, fragment)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn shader(ctx: &mut Context, name: &str) -> ShaderId {
+pub(super) fn shader(ctx: &mut Context, name: &str) -> ShaderId {
+    try_shader(ctx, name).unwrap_or_else(|e| panic!("shader failed to compile (OpenGL 3.3 is required): {e}"))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn try_shader(ctx: &mut Context, name: &str) -> Result<ShaderId, String> {
+    Ok(shader(ctx, name))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn try_shader(ctx: &mut Context, name: &str) -> Result<ShaderId, String> {
     let program = programs().into_iter().find(|p| p.name == name).expect("a program in `programs`");
     let uniforms = [
         "u_view", "u_light", "u_player", "u_mood", "u_cell", "u_grid", "u_fx", "u_lamp", "u_sky", "u_turn", "u_toward",
@@ -702,8 +751,12 @@ fn shader(ctx: &mut Context, name: &str) -> ShaderId {
         uniforms: UniformBlockLayout { uniforms },
     };
     let (vertex, fragment) = (source(program.vert, &program.define), source(program.frag, &program.define));
-    ctx.new_shader(ShaderSource::Glsl { vertex: &vertex, fragment: &fragment }, meta)
-        .unwrap_or_else(|e| panic!("shader failed to compile (OpenGL 3.3 is required): {e}"))
+    let built = ctx.new_shader(ShaderSource::Glsl { vertex: &vertex, fragment: &fragment }, meta);
+    built.map_err(|e| e.to_string())
+}
+
+fn on_cpu(why: String) {
+    eprintln!("glyphlight: the light is traced on the CPU: {why}");
 }
 
 /// Atlas rows taken by the text faces; the ramps follow.
@@ -788,7 +841,7 @@ fn shapes() -> Vec<u8> {
 }
 
 /// The probes' image: the fine block's layers side by side, and below them the coarse block's.
-fn probe_size() -> UVec2 {
+pub(super) fn probe_size() -> UVec2 {
     let deep = probes::DEEP_LAYERS.div_ceil(probes::DEEP_ACROSS) * probes::DEEP_SIDE;
     uvec2((probes::SIDE * probes::LAYERS) as u32, (probes::SIDE + deep) as u32)
 }
@@ -798,7 +851,7 @@ const MAPS: u32 = 1 + lamps::MOST as u32;
 
 /// The lantern's map, below it one for each lamp, and as many for their panes. There is room for all of them
 /// `trace::FINER`, and under that for what `shade` makes, see `shade_rows`.
-fn lantern_size() -> UVec2 {
+pub(super) fn lantern_size() -> UVec2 {
     let [.., air] = shade_rows();
     uvec2(trace::LANTERN_SIZE.x * trace::FINER as u32, air as u32 + shade::air_size().y)
 }
@@ -817,16 +870,22 @@ fn moon_map(ctx: &mut Context, light: &Light) -> TextureId {
 
 /// An image of light made by `trace`, read texel by texel.
 fn light_map(ctx: &mut Context, size: UVec2, pixels: &[u8]) -> TextureId {
-    ctx.new_texture_from_data_and_format(
-        pixels,
-        TextureParams {
-            width: size.x,
-            height: size.y,
-            min_filter: FilterMode::Nearest,
-            mag_filter: FilterMode::Nearest,
-            ..Default::default()
-        },
-    )
+    let nearest = (FilterMode::Nearest, TextureWrap::Clamp);
+    drawable(ctx, size, nearest, pixels)
+}
+
+/// An image with `pixels` in it that can be drawn into too.
+fn drawable(ctx: &mut Context, size: UVec2, (filter, wrap): (FilterMode, TextureWrap), pixels: &[u8]) -> TextureId {
+    let texture = ctx.new_render_texture(TextureParams {
+        width: size.x,
+        height: size.y,
+        wrap,
+        min_filter: filter,
+        mag_filter: filter,
+        ..Default::default()
+    });
+    ctx.texture_update(texture, pixels);
+    texture
 }
 
 /// On GL miniquad tests depth only for what also writes it: this turns the one on without the other, and back. Metal's
@@ -931,17 +990,9 @@ impl Renderer {
         // Until a wood is loaded, open sky.
         let moon = light_map(&mut ctx, UVec2::ONE, &[0; 4]);
         let probes = light_map(&mut ctx, probe_size(), &vec![0; probe_size().element_product() as usize * 4]);
-        let fog = ctx.new_texture_from_data_and_format(
-            &vec![0; fog::SIDE * fog::SIDE * 4],
-            TextureParams {
-                width: fog::SIDE as u32,
-                height: fog::SIDE as u32,
-                wrap: TextureWrap::Repeat,
-                min_filter: FilterMode::Linear,
-                mag_filter: FilterMode::Linear,
-                ..Default::default()
-            },
-        );
+        let size = UVec2::splat(fog::SIDE as u32);
+        let fog =
+            drawable(&mut ctx, size, (FilterMode::Linear, TextureWrap::Repeat), &vec![0; fog::SIDE * fog::SIDE * 4]);
         let corners = [vec2(-0.5, 0.0), vec2(0.5, 0.0), vec2(0.5, 1.0), vec2(-0.5, 1.0)];
         let quad = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&corners));
         let quad_indices = ctx.new_buffer(
@@ -1065,7 +1116,13 @@ impl Renderer {
         // Window pixels like the UI, but depth-tested: something held up close still covers the foreground.
         let fore = glyph_pipeline("ui", PipelineParams { color_blend: blend, alpha_blend: unmarked, ..depth });
 
+        let gpu = gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [lantern, fog, probes]));
+        let gpu = gpu.and_then(|made| made.map_err(on_cpu).ok());
+        let mut tracer = Tracer::new();
+        tracer.work().light.gpu = gpu.is_some();
+
         Self {
+            gpu,
             look: Look::default(),
             lamps: Vec::new(),
             walkers: Vec::new(),
@@ -1081,7 +1138,7 @@ impl Renderer {
             ui,
             fore,
             atlas,
-            tracer: Tracer::new(),
+            tracer,
             drift: (Vec2::ZERO, 0.0),
             rings: Rings::default(),
             bent: Bent::default(),
@@ -1139,8 +1196,16 @@ impl Renderer {
         // Waited for first: `Light::new` traces too, on the same threads.
         let work = self.tracer.work();
         work.load(Light::lit_from(chunks, held_toward(self.look.sky.toward)));
-        self.ctx.delete_texture(self.moon);
-        self.moon = moon_map(&mut self.ctx, &work.light);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.clear();
+            // At once, so that a world too large for it is traced on the CPU from the start.
+            if let Err(why) = gpu.sync(&mut self.ctx, &mut work.light) {
+                on_cpu(why);
+                (self.gpu, work.light.gpu) = (None, false);
+            }
+        }
+        let old = std::mem::replace(&mut self.moon, moon_map(&mut self.ctx, &work.light));
+        self.ctx.delete_texture(old);
         self.glazed = work.light.glazed;
         let damp = |g: &&Glyph| work.light.damp(g.pos.truncate()) > EDGE;
         let reeds: Vec<Vec<Glyph>> =
@@ -1220,8 +1285,9 @@ impl Renderer {
     /// Makes the image of the moon's map anew, for one of another size.
     fn rebind_moon(&mut self) {
         let light = &self.tracer.work().light;
-        self.ctx.delete_texture(self.moon);
-        self.moon = moon_map(&mut self.ctx, light);
+        // The new one first: given the old one's name, miniquad would think it still bound, and bind nothing.
+        let old = std::mem::replace(&mut self.moon, moon_map(&mut self.ctx, light));
+        self.ctx.delete_texture(old);
         self.glazed = light.glazed;
         for chunk in self.chunks.iter_mut().flatten() {
             chunk.solids.images[1] = self.moon;
@@ -1325,6 +1391,24 @@ impl Renderer {
         if std::mem::take(&mut work.redrawn) {
             self.ctx.texture_update(self.moon, &work.light.moon);
         }
+        // With the GPU, the light it draws is drawn between putting back the world and laying the figures on it.
+        let drawn = std::mem::take(&mut work.unlit) && self.gpu.is_some();
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| drawn) {
+            for ((first, size), texels) in &work.patches[..work.figured] {
+                let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
+                self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
+            }
+            if let Err(why) = gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon) {
+                on_cpu(why);
+                self.gpu = None;
+                // The frame is forgotten, so that `relight` traces it again, all of it, on the CPU.
+                (work.light.gpu, work.frame) = (false, None);
+                work.forget();
+                work.light.lamps.stale(Vec3::NEG_INFINITY, Vec3::INFINITY);
+                return;
+            }
+        }
+        let gpu = self.gpu.is_some();
         let finer = if frame.shadows { trace::FINER } else { 1 };
         let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32 * finer as i32);
         // A lantern's map, and under all of them its panes.
@@ -1334,11 +1418,11 @@ impl Renderer {
                 ctx.texture_update_part(image, 0, h * (slot + below), w, h, map);
             }
         };
-        if frame.lamp.1 > 0.0 {
+        if frame.lamp.1 > 0.0 && !gpu {
             put(&mut self.ctx, 0, &work.light.lantern);
             self.ctx.texture_update(self.fog, &work.mist.texels);
         }
-        for (slot, map) in work.light.lamps.changed() {
+        for (slot, map) in work.light.lamps.changed().filter(|_| !gpu) {
             put(&mut self.ctx, 1 + slot as i32, map);
         }
         if frame.shadows {
@@ -1358,12 +1442,14 @@ impl Renderer {
         }
         let fine = probes::SIDE as i32;
         let across = probe_size().x as i32;
-        self.ctx.texture_update_part(self.probes, 0, 0, across, fine, work.light.probe_texels());
-        if frame.sun.is_some() {
+        if !gpu {
+            self.ctx.texture_update_part(self.probes, 0, 0, across, fine, work.light.probe_texels());
+        }
+        if frame.sun.is_some() && !gpu {
             let deep = probe_size().y as i32 - fine;
             self.ctx.texture_update_part(self.probes, 0, fine, across, deep, &work.light.deep.texels);
         }
-        for ((first, size), texels) in &work.patches {
+        for ((first, size), texels) in &work.patches[if drawn { work.figured } else { 0 }..] {
             let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
             self.ctx.texture_update_part(self.moon, x, y, w, h, texels);
         }
@@ -1993,5 +2079,173 @@ mod tests {
             let end = top as usize + pixels.len() / width;
             assert!(top as usize >= ink_top() && end <= ink_top() + INK_ROWS, "{} is clipped", ch as char);
         }
+    }
+
+    #[test]
+    fn no_program_reads_more_images_than_a_pipeline_is_sure_of() {
+        assert!(programs().iter().all(|p| p.images.len() <= 5));
+    }
+
+    /// Blocks of every kind of stuff round (8, 8), in three chunks, the last so large that the trees' image must grow.
+    fn yard() -> Vec<(Vec2, Batch)> {
+        use crate::mesh::Material;
+        let mut near = Batch::default();
+        near.sheet(Vec2::ZERO, 16.0, 16, Material::Ground, |p| (if p.x > 11.0 { -0.3 } else { 0.0 }, Vec3::ONE));
+        near.sheet(vec2(11.0, 0.0), 5.0, 1, Material::Water, |_| (-0.1, Vec3::ONE));
+        near.block(vec3(10.0, 8.0, 1.0), vec3(0.3, 1.0, 1.0), 0.3, vec3(0.8, 0.2, 0.1), Material::Stone);
+        near.block(vec3(6.0, 6.0, 0.8), Vec3::splat(0.5), 0.7, vec3(0.3, 0.6, 0.2), Material::Wood);
+        near.block(vec3(8.0, 11.0, 1.0), vec3(1.0, 0.05, 1.0), 0.0, vec3(0.9, 0.9, 0.8), Material::Paper);
+        near.block(vec3(5.0, 9.0, 1.0), vec3(0.05, 1.0, 1.0), 0.0, vec3(0.2, 0.5, 1.0), Material::Glass);
+        let mut roof = Batch::default();
+        roof.block(vec3(8.0, 4.0, 2.4), vec3(2.0, 1.5, 0.1), 0.0, vec3(0.7, 0.7, 0.7), Material::Wood);
+        let mut many = Batch::default();
+        let mut rng = Rng::new(5);
+        for _ in 0..3000 {
+            let at = vec3(rng.range(0.0, 16.0), rng.range(13.0, 16.0), rng.range(0.1, 2.0));
+            many.block(at, Vec3::splat(0.08), rng.range(0.0, 3.0), Vec3::splat(0.5), Material::Stone);
+        }
+        vec![(vec2(8.0, 8.0), near), (vec2(8.0, 4.0), roof), (vec2(8.0, 14.0), many)]
+    }
+
+    /// The share of a map's texels whose two distances agree to 0.02 units.
+    fn near_alike(gpu: &[u8], cpu: &[u8], scale: f32) -> f32 {
+        let read = |t: &[u8], at: usize| u16::from_be_bytes([t[at], t[at + 1]]) as f32 / 65535.0 * scale;
+        let alike = gpu.as_chunks::<4>().0.iter().zip(cpu.as_chunks::<4>().0);
+        let count = alike.filter(|(g, c)| [0, 2].iter().all(|&at| (read(*g, at) - read(*c, at)).abs() <= 0.02)).count();
+        count as f32 * 4.0 / cpu.len() as f32
+    }
+
+    /// The share of bytes within 3 of each other, and the farthest apart.
+    fn alike(gpu: &[u8], cpu: &[u8]) -> (f32, u8) {
+        let off: Vec<u8> = gpu.iter().zip(cpu).map(|(g, c)| g.abs_diff(*c)).collect();
+        let within = off.iter().filter(|&&d| d <= 3).count() as f32 / cpu.len() as f32;
+        (within, off.iter().copied().max().unwrap_or(0))
+    }
+
+    fn both_ways() {
+        use crate::tracer::Work;
+        let mut chunks = yard();
+        let mut r = Renderer::new();
+        assert!(r.gpu.is_some(), "no GPU to compare with");
+        r.load_world(&chunks);
+        let mut cpu = Work::default();
+        cpu.load(Light::new(&chunks));
+        let mut figure = Batch::default();
+        figure.block(vec3(7.5, 8.5, 0.6), vec3(0.2, 0.2, 0.6), 0.4, Vec3::ONE, crate::mesh::Material::Wood);
+        let lamps = vec![
+            Lamp { at: vec3(9.0, 6.0, 1.5), radius: 6.0, color: vec3(0.2, 0.8, 1.0) },
+            Lamp { at: vec3(4.0, 10.0, 1.2), radius: 5.0, color: vec3(1.0, 0.3, 0.3) },
+        ];
+        let mut time = 0.0;
+        // As loaded, with the finer maps, without the roof, with another in its place, and then streamed: a chunk
+        // taken away and one added, which makes the great light's map a window that wraps round.
+        for phase in 0..6 {
+            let shadows = phase == 1;
+            if phase >= 4 {
+                if phase == 4 {
+                    r.remove(1);
+                    cpu.stream();
+                    cpu.light.put(1, None);
+                } else {
+                    let wall = || {
+                        let mut b = Batch::default();
+                        b.block(vec3(10.0, 5.0, 1.0), vec3(0.2, 1.0, 1.0), 0.0, Vec3::ONE, crate::mesh::Material::Wood);
+                        b
+                    };
+                    let key = r.add(Piece::new(vec2(10.0, 5.0), wall()));
+                    cpu.light.put(key, Some(Part::new(&wall())));
+                }
+                let changes = std::mem::take(&mut r.changes);
+                changes.into_iter().for_each(|(key, part)| r.tracer.work().light.put(key, part));
+            } else if phase >= 2 {
+                let other = (phase == 3).then(|| {
+                    let mut b = Batch::default();
+                    b.block(vec3(9.0, 9.0, 2.0), vec3(1.0, 1.0, 0.1), 0.0, Vec3::ONE, crate::mesh::Material::Wood);
+                    chunks[1].1 = b;
+                    Part::new(&chunks[1].1)
+                });
+                let part = (phase == 3).then(|| Part::new(&chunks[1].1));
+                cpu.light.put(1, other);
+                r.tracer.work().light.put(1, part);
+            }
+            for _ in 0..90 {
+                time += 1.0 / 60.0;
+                let frame = Frame {
+                    lamp: (vec3(8.0, 8.0, 1.0), 7.0),
+                    colour: LAMP,
+                    centre: vec2(8.0, 8.0),
+                    time,
+                    toward: trace::MOON,
+                    shadows,
+                    sun: Some(vec3(0.3, 0.4, 0.7)),
+                    ..Default::default()
+                };
+                for work in [&mut cpu, r.tracer.work()] {
+                    work.frame = Some(frame);
+                    work.lamps.clone_from(&lamps);
+                    work.figures = trace::solids(&figure);
+                    work.run();
+                }
+                r.upload();
+            }
+            let size = lantern_size();
+            let mut maps = vec![0u8; size.element_product() as usize * 4];
+            r.ctx.texture_read_pixels(r.lantern, &mut maps);
+            let finer = if shadows { trace::FINER } else { 1 };
+            let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as usize * finer);
+            let slot = |slot: usize| {
+                let rows = maps[slot * h * size.x as usize * 4..].chunks(size.x as usize * 4).take(h);
+                rows.flat_map(|row| &row[..w * 4]).copied().collect::<Vec<u8>>()
+            };
+            let held = |map: &[u8], panes: usize| map[panes * w * h * 4..][..w * h * 4].to_vec();
+            let stood: Vec<(usize, f32)> = cpu.light.lamps.stand().map(|(slot, _, reach)| (slot, reach)).collect();
+            let lit = cpu.light.lamps.lit();
+            assert_eq!(lit.len(), 2);
+            let mut all = vec![(0, trace::LANTERN_FAR, cpu.light.lantern.as_slice())];
+            all.extend(stood.iter().zip(&lit).map(|(&(at, reach), lamp)| (at, reach, lamp.map)));
+            for (at, scale, map) in all {
+                for panes in 0..2 {
+                    let (gpu, cpu) = (slot(at + panes * MAPS as usize), held(map, panes));
+                    let share = near_alike(&gpu, &cpu, scale);
+                    // Of the panes' rows BA is a colour, so it must be the same to the byte.
+                    println!("phase {phase} map {at} panes {panes}: {:.3}% of texels alike", share * 100.0);
+                    assert!(share >= 0.995, "phase {phase} map {at} panes {panes}: {share}");
+                    // Or two empty maps would pass for alike.
+                    assert!(panes == 1 || cpu.iter().any(|&b| b != 255), "nothing is in map {at}");
+                }
+            }
+            let mut mist = vec![0u8; fog::SIDE * fog::SIDE * 4];
+            r.ctx.texture_read_pixels(r.fog, &mut mist);
+            let (share, worst) = alike(&mist, &cpu.mist.texels);
+            println!("phase {phase} mist: {:.3}% within 3, worst {worst}", share * 100.0);
+            assert!(share >= 0.995 && mist.iter().any(|&b| b > 8), "mist {share}");
+            let size = probe_size();
+            let mut probes = vec![0u8; size.element_product() as usize * 4];
+            r.ctx.texture_read_pixels(r.probes, &mut probes);
+            let fine = probes::SIDE * size.x as usize * 4;
+            for (name, gpu, cpu) in [
+                ("fine", &probes[..fine], cpu.light.probe_texels()),
+                ("coarse", &probes[fine..], &cpu.light.deep.texels),
+            ] {
+                let (share, worst) = alike(gpu, cpu);
+                println!("phase {phase} {name} probes: {:.3}% within 3, worst {worst}", share * 100.0);
+                assert!(share >= 0.995 && gpu.iter().step_by(4).any(|&b| b > 8), "{name} probes {share}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a window and a graphics card"]
+    fn the_gpu_draws_the_light_the_cpu_traces() {
+        struct Idle;
+        impl EventHandler for Idle {
+            fn update(&mut self) {}
+            fn draw(&mut self) {}
+        }
+        start(conf::Conf::default(), || {
+            both_ways();
+            window::order_quit();
+            Box::new(Idle)
+        });
     }
 }
