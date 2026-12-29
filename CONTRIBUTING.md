@@ -17,8 +17,8 @@ the few lines that show it. Say whether it also happens with `GLYPHLIGHT_TRACE=c
 - After a shader change, run `cargo test translate_shaders -- --ignored` (needs podman).
 - After a change to the C interface, run `cbindgen --config cbindgen.toml --output include/glyphlight.h`.
 
-[CLAUDE.md](CLAUDE.md) has the layout of the code, its rules, what must change together, and the steps for a new
-dependency.
+[CLAUDE.md](CLAUDE.md) has the layout of the code and its rules. What must change together is in
+[.claude/pairs.md](.claude/pairs.md), the steps for a new dependency in [.claude/dependencies.md](.claude/dependencies.md).
 
 ## License
 

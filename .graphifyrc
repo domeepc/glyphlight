@@ -1,0 +1,2 @@
+# Tokens a `graphify query` may print. The default is 2000.
+query_budget=600
