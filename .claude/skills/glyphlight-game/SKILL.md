@@ -77,6 +77,13 @@ fn hear(app: &App, camera: &Camera, sound: &Arc<[f32]>, at: Vec3) {
 Walk along `camera.right()` and `camera.away()` (times the steer), so that a turned view still steers as the
 screen shows. `camera.project(point)` gives window pixels with y up, the same as `app.mouse`.
 
+### Cutscenes
+
+`app.edit_flight(path)` (`gly_edit_flight`) opens the in-engine camera editor; bind it to a debug key. Play what it
+saved with `scene.camera = flight.at(time, app.screen)` from `film::Flight::load` (`gly_flight_load`,
+`gly_flight_at`), counting `time` yourself. The game runs on under it: pause what must wait while `app.editing()` or
+while a flight plays, and stream a large world round the flight's target. See the guide, "Camera flights".
+
 ### The C route
 
 `cargo build --release` makes the library; `include/glyphlight.h` is the whole interface. The frame is a
