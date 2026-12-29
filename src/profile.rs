@@ -182,7 +182,7 @@ impl Profile {
             lines.push(title.to_string());
             for &(stage, name, _) in STAGES.iter().filter(|row| row.2 == part) {
                 let ms = self.get(stage).map_or("-".into(), |ms| format!("{ms:.2}"));
-                lines.push(format!("  {:<10}{ms:>7}", name.to_string_lossy()));
+                lines.push(format!("  {:<12}{ms:>7}", name.to_string_lossy()));
             }
         }
         if self.comparing() {
