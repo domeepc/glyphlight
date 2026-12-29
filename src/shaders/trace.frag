@@ -204,7 +204,7 @@ void main() {
 #if defined(MIST) || defined(RELIT)
 // `trace::map_seen`: one tap, unlike `map_seen` of the pictures.
 float seen_once(vec3 dir, float d, int map, float far) {
-    vec4 t = map_at(floor(toward_at(dir) + 0.5), map);
+    vec4 t = map_at(floor(toward_at(dir) + 0.5), map, 0);
     float blocker = sixteen(t.rg) * far, paper = sixteen(t.ba);
     float through = paper < 1.0 && d > paper * far + 0.05 ? PAPER_LETS : 1.0;
     return (1.0 - clamp((d - blocker - 0.05) / 0.25, 0.0, 1.0)) * through;
@@ -331,7 +331,7 @@ void main() {
         vec3 n = texelFetch(u_hits, q + ivec2(1, 0), 0).xyz, albedo = texelFetch(u_hits, q + ivec2(2, 0), 0).xyz;
         if (near) back_light += albedo * given(hit.xyz, n, from, radius, 0, LANTERN_FAR);
         vec3 got = vec3(0.0);
-        for (int l = 0; l < int(u_air.z); l++) {
+        for (int l = 0; l < LAMPS; l++) {
             vec4 at = u_lamps[2 * l], colour = u_lamps[2 * l + 1];
             got += colour.rgb * given(hit.xyz, n, at.xyz, at.w, l + 1, colour.w);
         }

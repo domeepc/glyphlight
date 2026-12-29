@@ -536,7 +536,7 @@ struct Lit {
     /// `Light::toward`.
     toward: Vec3,
     /// `Lamps::uniforms` and `Ripples::uniforms`.
-    lamps: ([[f32; 4]; 2 * lamps::MOST], usize),
+    lamps: [[f32; 4]; 2 * lamps::MOST],
     rings: ([[f32; 4]; ripples::MOST], usize),
     /// Heights the moon's map holds.
     span: f32,
@@ -586,6 +586,7 @@ pub struct Renderer {
     /// `Scene::cut` of the last frame.
     cut: u32,
     lantern: TextureId,
+    sheet: Sheet,
     moon: TextureId,
     probes: TextureId,
     fog: TextureId,
@@ -899,21 +900,36 @@ pub(super) fn probe_size() -> UVec2 {
     uvec2((probes::SIDE * probes::LAYERS) as u32, (probes::SIDE + deep) as u32)
 }
 
-/// Maps of a lantern's kind: its own and one for each lamp.
-const MAPS: u32 = 1 + lamps::MOST as u32;
-
-/// The lantern's map, below it one for each lamp, and as many for their panes. There is room for all of them
-/// `trace::FINER`, and under that for what `shade` makes, see `shade_rows`.
-pub(super) fn lantern_size() -> UVec2 {
-    let [.., air] = shade_rows();
-    uvec2(trace::LANTERN_SIZE.x * trace::FINER as u32, air as u32 + shade::air_size().y)
+/// Where `u_lantern` holds what. From row 0 the figures' map and the air of `shade`, then from row `top` a block for the
+/// lantern's light and each of `most` lamps, `across` to a row: the map, under it that of the panes, under that the
+/// veil. There is room for the maps `trace::FINER`; plain ones start where those would.
+#[derive(Clone, Copy)]
+pub(super) struct Sheet {
+    pub most: u32,
+    pub across: u32,
+    pub top: u32,
 }
 
-/// Where in that image the figures' map, the veils and the air begin.
-pub(super) fn shade_rows() -> [i32; 3] {
-    let cast = trace::LANTERN_SIZE.y * trace::FINER as u32 * 2 * MAPS;
-    let veils = cast + shade::CAST_SIDE as u32;
-    [cast, veils, veils + shade::VEIL.y].map(|row| row as i32)
+impl Sheet {
+    /// Room for a map; the panes' starts that far down, and the veil twice that.
+    pub(super) const MAP: UVec2 =
+        uvec2(trace::LANTERN_SIZE.x * trace::FINER as u32, trace::LANTERN_SIZE.y * trace::FINER as u32);
+    pub(super) const VEIL_AT: u32 = 2 * Self::MAP.y;
+    const BLOCK: UVec2 = uvec2(Self::MAP.x, Self::VEIL_AT + shade::VEIL.y);
+    pub(super) const AIR_AT: u32 = shade::CAST_SIDE as u32;
+
+    fn new(most: u32) -> Self {
+        Self { most, across: 1, top: Self::AIR_AT + shade::air_size().y }
+    }
+
+    pub fn size(&self) -> UVec2 {
+        uvec2(self.across * Self::BLOCK.x, self.top + (self.most + 1).div_ceil(self.across) * Self::BLOCK.y)
+    }
+
+    /// Where the block of the lantern, 0, or of a lamp's slot and one begins.
+    pub fn block(&self, n: u32) -> UVec2 {
+        uvec2(n % self.across, n / self.across) * Self::BLOCK + uvec2(0, self.top)
+    }
 }
 
 /// The moon's map, with the panes' rows if there are any.
@@ -1039,7 +1055,8 @@ impl Renderer {
         #[cfg(not(target_os = "macos"))]
         let mut ctx = window::new_rendering_backend();
         let atlas = bake_atlas(&mut ctx);
-        let lantern = light_map(&mut ctx, lantern_size(), &vec![255; lantern_size().element_product() as usize * 4]);
+        let sheet = Sheet::new(lamps::MOST as u32);
+        let lantern = light_map(&mut ctx, sheet.size(), &vec![255; sheet.size().element_product() as usize * 4]);
         // Until a wood is loaded, open sky.
         let moon = light_map(&mut ctx, UVec2::ONE, &[0; 4]);
         let probes = light_map(&mut ctx, probe_size(), &vec![0; probe_size().element_product() as usize * 4]);
@@ -1169,7 +1186,7 @@ impl Renderer {
         // Window pixels like the UI, but depth-tested: something held up close still covers the foreground.
         let fore = glyph_pipeline("ui", PipelineParams { color_blend: blend, alpha_blend: unmarked, ..depth });
 
-        let gpu = gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [lantern, fog, probes]));
+        let gpu = gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [lantern, fog, probes], sheet));
         let gpu = gpu.and_then(|made| made.map_err(on_cpu).ok());
         let mut tracer = Tracer::new();
         tracer.work().light.gpu = gpu.is_some();
@@ -1197,6 +1214,7 @@ impl Renderer {
             bent: Bent::default(),
             cut: 0,
             lantern,
+            sheet,
             moon,
             probes,
             fog,
@@ -1507,11 +1525,12 @@ impl Renderer {
         let gpu = self.gpu.is_some();
         let finer = if frame.shadows { trace::FINER } else { 1 };
         let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32 * finer as i32);
-        // A lantern's map, and under all of them its panes.
-        let image = self.lantern;
-        let put = |ctx: &mut Context, slot: i32, maps: &[u8]| {
-            for (map, below) in maps.chunks(trace::MAP * finer * finer).zip([0, MAPS as i32]) {
-                ctx.texture_update_part(image, 0, h * (slot + below), w, h, map);
+        // A light's map, and under it its panes'.
+        let (image, sheet) = (self.lantern, self.sheet);
+        let put = |ctx: &mut Context, slot: u32, maps: &[u8]| {
+            let at = sheet.block(slot).as_ivec2();
+            for (map, below) in maps.chunks(trace::MAP * finer * finer).zip([0, Sheet::MAP.y as i32]) {
+                ctx.texture_update_part(image, at.x, at.y + below, w, h, map);
             }
         };
         if frame.lamp.1 > 0.0 && !gpu {
@@ -1519,22 +1538,25 @@ impl Renderer {
             self.ctx.texture_update(self.fog, &work.mist.texels);
         }
         for (slot, map) in work.light.lamps.changed().filter(|_| !gpu) {
-            put(&mut self.ctx, 1 + slot as i32, map);
+            put(&mut self.ctx, 1 + slot as u32, map);
         }
         if frame.shadows {
-            let [cast, veils, air] = shade_rows();
             let shade = &mut work.light.shade;
             let (side, tile) = (shade::CAST_SIDE as i32, (shade::CAST_SIDE / shade::TILES) as i32);
             let rows = shade.cast.chunks(shade::CAST_SIDE * tile as usize * 4);
             for (row, texels) in rows.enumerate().filter(|(row, _)| shade.sent.contains(row)) {
-                self.ctx.texture_update_part(image, 0, cast + row as i32 * tile, side, tile, texels);
+                self.ctx.texture_update_part(image, 0, row as i32 * tile, side, tile, texels);
             }
-            if std::mem::take(&mut shade.fresh) {
-                let size = shade::VEIL.as_ivec2();
-                self.ctx.texture_update_part(image, 0, veils, size.x * MAPS as i32, size.y, &shade.veils);
+            let size = shade::VEIL.as_ivec2();
+            let veils = shade.veils.chunks((size.x * size.y) as usize * 4).zip(&mut shade.fresh);
+            for (slot, (texels, fresh)) in veils.enumerate() {
+                if std::mem::take(fresh) {
+                    let at = (sheet.block(slot as u32) + uvec2(0, Sheet::VEIL_AT)).as_ivec2();
+                    self.ctx.texture_update_part(image, at.x, at.y, size.x, size.y, texels);
+                }
             }
             let size = shade::air_size().as_ivec2();
-            self.ctx.texture_update_part(image, 0, air, size.x, size.y, &shade.air);
+            self.ctx.texture_update_part(image, 0, Sheet::AIR_AT as i32, size.x, size.y, &shade.air);
         }
         let fine = probes::SIDE as i32;
         let across = probe_size().x as i32;
@@ -1710,7 +1732,7 @@ impl Renderer {
         let Lit {
             traced,
             toward,
-            lamps: (lamps, lamps_used),
+            lamps,
             rings: (rings, ringing),
             span,
             haze,
@@ -1761,7 +1783,7 @@ impl Renderer {
             window: first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [*span, stretch, 1.0 / stretch, traced.sun.is_some() as u8 as f32],
             hole: [open.at.x, open.at.y, open.radius, open.height],
-            air: [open.amount, held_amount(look.shafts, 4.0, 0.0), *lamps_used as f32, *haze],
+            air: [open.amount, held_amount(look.shafts, 4.0, 0.0), self.sheet.top as f32, *haze],
             lamps: *lamps,
             rings: *rings,
             plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
@@ -2304,10 +2326,10 @@ mod tests {
                 let low = trace::height(&[figures], (at.as_vec2() + 0.5) * shade::CAST_TEXEL, top, plane);
                 texel[..2].copy_from_slice(&trace::sixteen((low - plane.low) / span));
             }
-            let size = lantern_size();
+            let size = r.sheet.size();
             let mut maps = vec![0u8; size.element_product() as usize * 4];
             r.ctx.texture_read_pixels(r.lantern, &mut maps);
-            let rows = maps[shade_rows()[0] as usize * size.x as usize * 4..].chunks(size.x as usize * 4).take(side);
+            let rows = maps.chunks(size.x as usize * 4).take(side);
             let cast: Vec<u8> = rows.flat_map(|row| &row[..side * 4]).copied().collect();
             let least = maps_alike(&cast, &expected, side, span, &[true]);
             assert!(least >= 0.95, "{what}: figures' map, {least} of its worst tile");
@@ -2422,14 +2444,15 @@ mod tests {
                 println!("phase {phase} moon: {:.3}% of its worst tile alike with the CPU's", least * 100.0);
                 assert!(least >= 0.95, "phase {phase} moon against the CPU's: {least}");
             }
-            let size = lantern_size();
+            let size = r.sheet.size();
             let mut maps = vec![0u8; size.element_product() as usize * 4];
             r.ctx.texture_read_pixels(r.lantern, &mut maps);
             let finer = if shadows { trace::FINER } else { 1 };
             let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as usize * finer);
-            let slot = |slot: usize| {
-                let rows = maps[slot * h * size.x as usize * 4..].chunks(size.x as usize * 4).take(h);
-                rows.flat_map(|row| &row[..w * 4]).copied().collect::<Vec<u8>>()
+            let slot = |slot: usize, panes: usize| {
+                let at = (r.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_usizevec2();
+                let rows = maps.chunks(size.x as usize * 4).skip(at.y).take(h);
+                rows.flat_map(|row| &row[at.x * 4..][..w * 4]).copied().collect::<Vec<u8>>()
             };
             let held = |map: &[u8], panes: usize| map[panes * w * h * 4..][..w * h * 4].to_vec();
             let stood: Vec<(usize, f32)> = cpu.light.lamps.stand().map(|(slot, _, reach)| (slot, reach)).collect();
@@ -2439,7 +2462,7 @@ mod tests {
             all.extend(stood.iter().zip(&lit).map(|(&(at, reach), lamp)| (at, reach, lamp.map)));
             for (at, scale, map) in all {
                 for panes in 0..2 {
-                    let (gpu, cpu) = (slot(at + panes * MAPS as usize), held(map, panes));
+                    let (gpu, cpu) = (slot(at, panes), held(map, panes));
                     let share = near_alike(&gpu, &cpu, scale);
                     // Of the panes' rows BA is a colour, so it must be the same to the byte.
                     println!("phase {phase} map {at} panes {panes}: {:.3}% of texels alike", share * 100.0);

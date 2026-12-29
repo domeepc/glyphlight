@@ -3,12 +3,11 @@
 //! probes' rays and decides what wants drawing, and traces all of it itself where there is no GPU to do it.
 use super::fog;
 use super::glow::Tiles;
-use super::lamps::MOST;
 #[cfg(target_os = "macos")]
 use super::metal::{Bindings, BufferId, Context, Pipeline, PipelineParams, RenderPass, TextureId, UniformsSource};
 use super::probes;
 use super::profile::{Profile, Stage};
-use super::renderer::{Uniforms, try_shader};
+use super::renderer::{Sheet, Uniforms, try_shader};
 use super::shade;
 use super::trace::{self, Bvh, Light, Plane};
 use super::tracer::Work;
@@ -237,6 +236,7 @@ pub(super) struct Gpu {
     found: [[f32; 4]; 2],
     /// The renderer's `u_lantern`, `u_fog` and `u_probes`, and the passes that draw into them.
     images: [TextureId; 3],
+    sheet: Sheet,
     lantern: RenderPass,
     fog: RenderPass,
     probes: RenderPass,
@@ -253,7 +253,12 @@ pub(super) struct Gpu {
 impl Gpu {
     /// `targets` are the renderer's images of the maps, the mist and the probes. An error is why this graphics card
     /// cannot.
-    pub(super) fn new(ctx: &mut Context, quad: (BufferId, BufferId), targets: [TextureId; 3]) -> Result<Self, String> {
+    pub(super) fn new(
+        ctx: &mut Context,
+        quad: (BufferId, BufferId),
+        targets: [TextureId; 3],
+        sheet: Sheet,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         let most_rows: u32 = 16384;
         #[cfg(not(target_os = "macos"))]
@@ -299,6 +304,7 @@ impl Gpu {
             coming: None,
             found: [[0.0; 4]; 2],
             images: targets,
+            sheet,
             lantern,
             fog,
             probes,
@@ -584,8 +590,8 @@ impl Gpu {
             let side = shade::CAST_SIDE as u32;
             let tile = side / shade::TILES as u32;
             let sky = Sky {
-                origin: uvec2(0, super::renderer::shade_rows()[0] as u32),
-                target: super::renderer::lantern_size(),
+                origin: UVec2::ZERO,
+                target: self.sheet.size(),
                 first: (light.cast_centre(frame.centre) / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2,
                 size: UVec2::splat(side),
                 texel: shade::CAST_TEXEL,
@@ -627,7 +633,7 @@ impl Gpu {
         let [top, figures] = self.found;
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
         let light = &work.light;
-        let (lamps, used) = light.lamps.uniforms();
+        let lamps = light.lamps.uniforms();
         let (from, radius) = frame.lamp;
         let radius = radius.min(trace::LANTERN_FAR);
         let wrap = light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE));
@@ -637,7 +643,7 @@ impl Gpu {
             snow: [0.0, 0.0, light.glazed as u8 as f32, 0.0],
             window: light.first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [if light.span > 0.0 { light.span } else { trace::MOON_SPAN }, 0.0, 0.0, 0.0],
-            air: [0.0, 0.0, used as f32, 0.0],
+            air: [0.0, 0.0, self.sheet.top as f32, 0.0],
             lamps,
             shade: [frame.shadows as u8 as f32, 0.0, light.floor(), light.deep.floor],
             span: [light.low(), light.base, 1.0, light.ground],
@@ -648,7 +654,7 @@ impl Gpu {
         profile.gpu(Stage::LightMaps);
         let finer = if frame.shadows { trace::FINER } else { 1 };
         let size = (trace::LANTERN_SIZE * finer as u32).as_vec2();
-        let target = super::renderer::lantern_size().as_vec2();
+        let target = self.sheet.size().as_vec2();
         let lantern = (radius > 0.0).then_some((0, from, radius, trace::LANTERN_FAR, 0.2));
         let stood = light.lamps.stand().filter(|(slot, ..)| changed.contains(slot));
         ctx.begin_pass(Some(self.lantern), PassAction::Nothing);
@@ -657,7 +663,7 @@ impl Gpu {
                 let mut rings = base.rings;
                 [rings[0], rings[1], rings[2]] = [top, figures, from.extend(radius).to_array()];
                 rings[3] = [scale, near, panes as f32, light.range.is_some() as u8 as f32];
-                let at = vec2(0.0, size.y * (slot + panes * (1 + MOST)) as f32);
+                let at = (self.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_vec2();
                 let images = [self.world.id, self.moving.id];
                 self.quad(ctx, &self.maps, &images, (at, size, target), Uniforms { rings, ..base });
             }

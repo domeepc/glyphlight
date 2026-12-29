@@ -197,17 +197,15 @@ impl Lamps {
         slots.map(|(i, s)| (i + 1, s.from, s.reach))
     }
 
-    /// For the shaders, by slot: where and how far, then colour and the map's reach. And how many slots to look at.
-    pub fn uniforms(&self) -> ([[f32; 4]; 2 * MOST], usize) {
+    /// For the shaders, by slot: where and how far, then colour and the map's reach.
+    pub fn uniforms(&self) -> [[f32; 4]; 2 * MOST] {
         let mut out = [[0.0; 4]; 2 * MOST];
-        let mut used = 0;
         for (i, slot) in self.slots.iter().enumerate() {
             let Some(lamp) = slot.lamp.filter(|_| slot.strength > 0.0 && slot.reach > 0.0) else { continue };
             out[2 * i] = slot.from.extend(lamp.radius).to_array();
             out[2 * i + 1] = (lamp.color * slot.strength).extend(slot.reach).to_array();
-            used = i + 1;
         }
-        (out, used)
+        out
     }
 
     /// The maps that have changed since last asked, each with its slot.

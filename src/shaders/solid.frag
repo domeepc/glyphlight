@@ -94,8 +94,9 @@ vec3 dust(vec3 p) {
     }
     if (u_snow.z > 0.5) lit_air *= 12.0 / float(steps);
     vec3 c = vec3(0.30, 0.42, 0.72) * u_mood.y * u_direct.rgb * u_sky.rgb * lit_air * 0.035;
-    for (int i = 0; i < int(u_air.z); i++) {
+    for (int i = 0; i < LAMPS; i++) {
         vec4 at = u_lamps[2 * i], colour = u_lamps[2 * i + 1];
+        if (at.w <= 0.0) continue;
         // The point of the view nearest the lamp.
         vec3 off = p + view * max(dot(at.xyz - p, view), 0.0) - at.xyz;
         float d = length(off), glow = max(1.0 - d / (at.w * 0.45), 0.0);
