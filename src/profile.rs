@@ -44,6 +44,9 @@ pub enum Stage {
     LightMaps,
     LightMist,
     LightProbes,
+    /// The great light's map, and the figures' shadows from it.
+    LightSky,
+    LightShade,
 }
 
 /// In the order of `Stage`.
@@ -69,6 +72,8 @@ pub const STAGES: &[(Stage, &CStr, Part)] = &[
     (Stage::LightMaps, c"light maps", Part::Gpu),
     (Stage::LightMist, c"light mist", Part::Gpu),
     (Stage::LightProbes, c"light probes", Part::Gpu),
+    (Stage::LightSky, c"light sky", Part::Gpu),
+    (Stage::LightShade, c"light shade", Part::Gpu),
 ];
 pub(crate) const COUNT: usize = STAGES.len();
 
@@ -303,7 +308,7 @@ mod tests {
 
     #[test]
     fn every_stage_has_its_row() {
-        assert_eq!(STAGES.len(), Stage::LightProbes as usize + 1);
+        assert_eq!(STAGES.len(), Stage::LightShade as usize + 1);
         assert!(STAGES.iter().enumerate().all(|(i, row)| row.0 as usize == i));
     }
 

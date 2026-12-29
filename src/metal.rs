@@ -94,11 +94,19 @@ pub struct PipelineParams {
     pub color_blend: Option<BlendState>,
     /// As in GL, the colour's unless given.
     pub alpha_blend: Option<BlendState>,
+    /// Which of red, green, blue and alpha are written.
+    pub color_write: (bool, bool, bool, bool),
 }
 
 impl Default for PipelineParams {
     fn default() -> Self {
-        Self { depth_test: Comparison::Always, depth_write: false, color_blend: None, alpha_blend: None }
+        Self {
+            depth_test: Comparison::Always,
+            depth_write: false,
+            color_blend: None,
+            alpha_blend: None,
+            color_write: (true, true, true, true),
+        }
     }
 }
 
@@ -263,6 +271,13 @@ impl Context {
                 let _: () = msg_send![one, setStepFunction: step as u64];
             }
             let _: () = msg_send![descriptor, setVertexDescriptor: vertices];
+
+            let (r, g, b, a) = params.color_write;
+            // MTLColorWriteMask: red is 8, alpha 1.
+            let mask = [r, g, b, a].iter().fold(0u64, |mask, &on| mask << 1 | on as u64);
+            let colors: ObjcId = msg_send![descriptor, colorAttachments];
+            let first: ObjcId = msg_send![colors, objectAtIndexedSubscript: 0u64];
+            let _: () = msg_send![first, setWriteMask: mask];
 
             if let Some(color) = params.color_blend {
                 let alpha = params.alpha_blend.unwrap_or(color);

@@ -64,6 +64,10 @@ const SLICE: Duration = Duration::from_micros(1500);
 pub(super) const STAGE: Duration = Duration::from_micros(1000);
 /// Texel rows handed to a thread at a time.
 const STRIP: usize = 4;
+/// Texels of a coming map the GPU draws in a trace.
+const SHADED: usize = 1 << 18;
+/// Tiles a trace hands the GPU to draw the heights of.
+const DRAWN: usize = 64;
 /// Tiles along a side of the window of a streamed world's map. 128 units: the widest view at a zoom of 0.4, turned
 /// any way, with what stands tall below it, and room to trace what comes in before it is seen.
 const TILES: i32 = 32;
@@ -450,6 +454,29 @@ struct Window {
     dirty: Vec<bool>,
     /// Traced already for the light that is coming.
     done: Vec<bool>,
+    /// Cleared and not traced since: it holds no heights.
+    blank: Vec<bool>,
+}
+
+/// What the GPU has yet to draw of the moon's map, whose RG the CPU then leaves 0.
+#[derive(Default)]
+pub(super) struct Shading {
+    /// Every slot that is not blank, or the whole map.
+    pub all: bool,
+    /// Slots of the window traced since.
+    pub tiles: Vec<usize>,
+    /// Slots to draw in the coming map besides its rows: those that changed while it was on its way.
+    pub coming: Vec<usize>,
+    /// Rows of the coming map, from and to.
+    pub rows: Option<(usize, usize)>,
+    /// The coming map is whole and goes into the map.
+    pub turned: bool,
+}
+
+impl Shading {
+    pub fn any(&self) -> bool {
+        self.all || self.turned || self.rows.is_some() || !self.tiles.is_empty() || !self.coming.is_empty()
+    }
 }
 
 /// The world tile a slot of the window holds, when the window starts at the tile `first`.
@@ -480,6 +507,7 @@ pub struct Light {
     pub(super) gpu: bool,
     /// Keys of the parts changed since the GPU last took them.
     pub(super) fresh: Vec<usize>,
+    pub(super) shading: Shading,
     probes: Probes,
     /// The coarse block round the fine one, see `Look::deep`.
     pub(super) deep: Probes,
@@ -504,17 +532,19 @@ pub struct Light {
     /// Toward the great light, as `moon` was traced for. The shaders must be told this, not a newer wish.
     pub(super) toward: Vec3,
     window: Option<Window>,
-    /// The next map, the light it is for, and, of a whole map, how many of its texel rows are done.
+    /// The next map, the light it is for, and, of a whole map or one the GPU draws, how many of its texel rows are
+    /// done. The GPU keeps its own map, and the one here is empty.
     coming: Option<(Vec3, Vec<u8>, usize)>,
 }
 
 impl Light {
     pub fn new(chunks: &[(Vec2, Batch)]) -> Self {
-        Self::lit_from(chunks, MOON)
+        Self::lit_from(chunks, MOON, false)
     }
 
     /// As `new`, with the great light `toward`, which must point well above the ground.
-    pub(super) fn lit_from(chunks: &[(Vec2, Batch)], toward: Vec3) -> Self {
+    /// With `gpu` the map's heights are left to it.
+    pub(super) fn lit_from(chunks: &[(Vec2, Batch)], toward: Vec3, gpu: bool) -> Self {
         let mut parts: Vec<Option<Part>> = chunks.iter().map(|_| None).collect();
         bands(&mut parts, 1, |i, o| o[0] = Some(Part::new(&chunks[i].1)));
 
@@ -522,7 +552,7 @@ impl Light {
         let size = (far / (MOON_TEXEL * TILE as f32)).ceil().max(Vec2::ONE).as_uvec2() * TILE as u32;
         let lantern = vec![255; (LANTERN_SIZE.x * LANTERN_SIZE.y * 4) as usize];
         let fresh = (0..parts.len()).collect();
-        let mut light = Self { parts, fresh, lantern, size, toward, deep: Probes::deep(), ..Default::default() };
+        let mut light = Self { parts, fresh, lantern, size, toward, deep: Probes::deep(), gpu, ..Default::default() };
         let top = light.top() - 0.1;
         light.span = span_for(top);
         // What stands tall throws its shadow past the last vertex, and the map must hold where it falls.
@@ -541,15 +571,36 @@ impl Light {
                 light.soak(origin, &mut texels[tile * TILE * 4..], width);
             }
         });
-        light.heights(toward, 0, &mut moon);
         light.moon = moon;
         if light.parts.iter().flatten().any(|p| !p.glass.is_empty()) {
             light.glaze();
-            let mut panes = light.moon.split_off(light.moon.len() / 2);
-            light.heights(toward, size.y as usize, &mut panes);
-            light.moon.append(&mut panes);
+        }
+        if gpu {
+            light.shading.all = true;
+        } else {
+            light.all_heights();
         }
         light
+    }
+
+    /// The heights of a whole map, panes and all, for `toward`.
+    fn all_heights(&mut self) {
+        let mut moon = std::mem::take(&mut self.moon);
+        let (map, panes) = moon.split_at_mut((self.size.element_product() * 4) as usize);
+        self.heights(self.toward, 0, map);
+        if !panes.is_empty() {
+            self.heights(self.toward, self.size.y as usize, panes);
+        }
+        self.moon = moon;
+    }
+
+    /// Takes the moon's map back from a GPU that has failed: it holds no heights of its own.
+    pub(super) fn fall_back(&mut self) {
+        (self.gpu, self.coming, self.shading) = (false, None, Shading::default());
+        match &mut self.window {
+            Some(window) => window.dirty.fill(true),
+            None => self.all_heights(),
+        }
     }
 
     pub(super) fn part(&self, key: usize) -> Option<&Part> {
@@ -565,8 +616,16 @@ impl Light {
         if !std::mem::replace(&mut self.glazed, true) {
             let maps = [Some(&mut self.moon), self.coming.as_mut().map(|c| &mut c.1)];
             maps.into_iter().flatten().for_each(|map| map.resize(map.len() * 2, 0));
+            self.restart();
             // Theirs come with the next trace.
             self.lamps.stale(Vec3::NEG_INFINITY, Vec3::INFINITY);
+        }
+    }
+
+    /// The GPU's coming map is of another size or span now.
+    fn restart(&mut self) {
+        if let Some(coming) = self.coming.as_mut().filter(|_| self.gpu) {
+            coming.2 = 0;
         }
     }
 
@@ -578,7 +637,8 @@ impl Light {
     /// From now on the map is a window that `follow`s the camera, traced a tile at a time.
     pub(super) fn stream(&mut self) {
         let tiles = (TILES * TILES) as usize;
-        self.window = Some(Window { dirty: vec![true; tiles], done: vec![false; tiles] });
+        self.window = Some(Window { dirty: vec![true; tiles], done: vec![false; tiles], blank: vec![true; tiles] });
+        self.shading = Shading::default();
         (self.size, self.first, self.coming) = (UVec2::splat(WINDOW as u32), IVec2::ZERO, None);
         self.moon = vec![0; WINDOW * WINDOW * 4 * (1 + self.glazed as usize)];
         self.span = MOON_SPAN;
@@ -610,7 +670,7 @@ impl Light {
     }
 
     /// Just over the highest thing there is.
-    fn top(&self) -> f32 {
+    pub(super) fn top(&self) -> f32 {
         top_of(&self.all_trees()).max(top_of(&self.panes()))
     }
 
@@ -658,6 +718,9 @@ impl Light {
                 let slot = ivec2(x, y).rem_euclid(IVec2::splat(TILES));
                 let slot = (slot.y * TILES + slot.x) as usize;
                 (window.dirty[slot], window.done[slot]) = (true, false);
+                if self.gpu && self.coming.is_some() {
+                    self.shading.coming.push(slot);
+                }
             }
         }
     }
@@ -675,9 +738,12 @@ impl Light {
                 if tile_in(slot, old) != tile_in(slot, new) {
                     put_tile(&mut self.moon, slot, &blank, 0..4);
                     if let Some((_, map, _)) = &mut self.coming {
-                        put_tile(map, slot, &blank, 0..4);
+                        match self.gpu {
+                            true => self.shading.coming.push(slot),
+                            false => put_tile(map, slot, &blank, 0..4),
+                        }
                     }
-                    (window.dirty[slot], window.done[slot]) = (true, false);
+                    (window.dirty[slot], window.done[slot], window.blank[slot]) = (true, false, true);
                     cleared.push(slot);
                 }
             }
@@ -700,8 +766,9 @@ impl Light {
         let begun = Instant::now();
         let mut traced = 0;
         let step = if at_once { behind.len().max(1) } else { WORKERS.len() + 1 };
+        let most = if self.gpu { DRAWN } else { usize::MAX };
         for slots in behind.chunks(step) {
-            if !at_once && begun.elapsed() >= SLICE {
+            if !at_once && (begun.elapsed() >= SLICE || traced >= most) {
                 break;
             }
             let mut tiles: Vec<(usize, Vec<u8>)> = slots.iter().map(|&s| (s, vec![0; self.tile_bytes()])).collect();
@@ -710,12 +777,16 @@ impl Light {
                 let (slot, texels) = &mut tile[0];
                 let origin = tile_in(*slot, first) * TILE as i32;
                 self.soak(origin, texels, TILE);
-                shade_tile((&all, &panes), self.toward, self.span, origin, texels);
+                if !self.gpu {
+                    shade_tile((&all, &panes), self.toward, self.span, origin, texels);
+                }
             });
             for (slot, texels) in &tiles {
                 put_tile(&mut self.moon, *slot, texels, 0..4);
                 // The coming light's map takes what does not depend on the light; its heights are traced after.
-                if let (Some((_, map, _)), Some(window)) = (&mut self.coming, &mut self.window) {
+                if let (Some((_, map, _)), Some(window)) = (&mut self.coming, &mut self.window)
+                    && !self.gpu
+                {
                     put_tile(map, *slot, texels, 2..4);
                     window.done[*slot] = false;
                 }
@@ -724,7 +795,13 @@ impl Light {
         }
         behind.truncate(traced);
         if let Some(window) = &mut self.window {
-            behind.iter().for_each(|&s| window.dirty[s] = false);
+            behind.iter().for_each(|&s| (window.dirty[s], window.blank[s]) = (false, false));
+        }
+        if self.gpu {
+            self.shading.tiles.extend(&behind);
+            if self.coming.is_some() {
+                self.shading.coming.extend(&behind);
+            }
         }
         behind
     }
@@ -733,13 +810,31 @@ impl Light {
     #[allow(clippy::type_complexity)]
     pub(super) fn tile(&self, slot: usize) -> impl Iterator<Item = ((UVec2, UVec2), Vec<u8>)> {
         (0..1 + self.glazed as usize).map(move |half| {
-            let (x, y) = (slot % TILES as usize * TILE, slot / TILES as usize * TILE + half * WINDOW);
+            let (at, size) = Self::slot_rect(slot);
+            let (x, y) = (at.x as usize, at.y as usize + half * WINDOW);
             let mut texels = Vec::with_capacity(TILE * TILE * 4);
             for y in y..y + TILE {
                 texels.extend_from_slice(&self.moon[(y * WINDOW + x) * 4..][..TILE * 4]);
             }
-            ((uvec2(x as u32, y as u32), UVec2::splat(TILE as u32)), texels)
+            ((uvec2(x as u32, y as u32), size), texels)
         })
+    }
+
+    /// Where in the map a slot of the window lies.
+    pub(super) fn slot_rect(slot: usize) -> (UVec2, UVec2) {
+        let at = uvec2((slot % TILES as usize) as u32, (slot / TILES as usize) as u32);
+        (at * TILE as u32, UVec2::splat(TILE as u32))
+    }
+
+    /// The slots that hold heights, `None` for all there is.
+    pub(super) fn filled(&self) -> Option<Vec<usize>> {
+        let blank = &self.window.as_ref()?.blank;
+        blank.contains(&true).then(|| (0..blank.len()).filter(|&s| !blank[s]).collect())
+    }
+
+    /// Toward what the coming map is drawn for.
+    pub(super) fn coming_toward(&self) -> Vec3 {
+        self.coming.as_ref().map_or(self.toward, |c| c.0)
     }
 
     /// Writes into B and A of a tile of `texels`, `stride` to a row, from the world texel `origin`: whether the water
@@ -802,7 +897,7 @@ impl Light {
     fn turn_window(&mut self, wish: Vec3, at_once: bool) -> bool {
         let off = self.toward.angle_between(wish);
         if off > LEAPT || (at_once && off > MOVED) {
-            (self.toward, self.coming) = (wish, None);
+            (self.toward, self.coming, self.shading) = (wish, None, Shading::default());
             if let Some(window) = &mut self.window {
                 window.dirty.fill(true);
             }
@@ -811,6 +906,9 @@ impl Light {
         }
         if self.coming.is_none() && off <= MOVED {
             return false;
+        }
+        if self.gpu {
+            return self.turn_on_gpu(wish);
         }
         let (toward, mut map, row) = self.coming.take().unwrap_or_else(|| {
             if let Some(window) = &mut self.window {
@@ -848,6 +946,24 @@ impl Light {
         true
     }
 
+    /// Hands the GPU the next rows of the coming map, and with the last of them that map. Never a new `moon`.
+    fn turn_on_gpu(&mut self, wish: Vec3) -> bool {
+        let (toward, map, row) = self.coming.take().unwrap_or_else(|| (wish, Vec::new(), 0));
+        let rows = self.size.y as usize * (1 + self.glazed as usize);
+        let next = rows.min(row + SHADED.div_ceil(self.size.x as usize));
+        let from = self.shading.rows.map_or(row, |r| r.0.min(row));
+        self.shading.rows = Some((from, next));
+        if next < rows {
+            self.coming = Some((toward, map, next));
+        } else {
+            (self.toward, self.shading.turned) = (toward, true);
+            if let Some(window) = &mut self.window {
+                window.blank.fill(false);
+            }
+        }
+        false
+    }
+
     /// Brings the moon's map round to the great light at `wish`, true when `moon` is a new map. A small move is
     /// traced over several calls; `at_once` or a leap, in this one.
     /// shortcut: one map takes the last one's place without blending; blend them if shadows are seen to step.
@@ -869,6 +985,13 @@ impl Light {
         }
         if self.coming.is_none() && off <= MOVED {
             return false;
+        }
+        if self.gpu {
+            if at_once {
+                (self.toward, self.shading) = (wish, Shading::default());
+                return true;
+            }
+            return self.turn_on_gpu(wish);
         }
         let (toward, mut map, mut row) = self.coming.take().unwrap_or_else(|| (wish, self.moon.clone(), 0));
         let (width, half) = (self.size.x as usize * 4, self.size.y as usize);
@@ -971,6 +1094,7 @@ impl Light {
         let mut shade = std::mem::take(&mut self.shade);
         let bushes = self.parts.iter().flatten().map(|p| &p.bushes);
         let trees: Vec<&Bvh> = self.all_trees().into_iter().chain(bushes).filter(|t| !t.is_empty()).collect();
+        shade.gpu = self.gpu;
         shade.look_round(&trees, centre, at_once);
         shade.fill_air(figures, centre.truncate());
         shade.fill_cast(figures, smoke, centre.truncate(), self.toward, self.span.max(MOON_SPAN));
@@ -1015,6 +1139,7 @@ impl Light {
         if let Some((_, map, _)) = &mut self.coming {
             respan(map, self.span, span);
         }
+        self.restart();
         self.span = span;
         true
     }
@@ -1138,6 +1263,32 @@ impl Light {
     #[allow(clippy::type_complexity)]
     pub(super) fn patches(&self, rect: (IVec2, UVec2), figures: Option<&Bvh>) -> Vec<((UVec2, UVec2), Vec<u8>)> {
         let top = figures.map_or(0.0, |f| f.hi().z + 0.1);
+        let mut parts = Vec::new();
+        for (first, place, size) in self.parts_of(rect) {
+            let wide = size.x as usize;
+            let mut out = Vec::with_capacity((size.element_product() * 4) as usize);
+            for y in first.y..first.y + size.y as i32 {
+                out.extend_from_slice(&self.moon[self.byte(ivec2(first.x, y))..][..wide * 4]);
+            }
+            if let Some(figures) = figures {
+                bands(&mut out, wide * 4, |y, row| {
+                    for (x, texel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let g = ((first + ivec2(x as i32, y as i32)).as_vec2() + 0.5) * MOON_TEXEL;
+                        let cast = sixteen((height(&[figures], g, top, self.toward) - MOON_LOW) / self.span);
+                        if cast > [texel[0], texel[1]] {
+                            texel[..2].copy_from_slice(&cast);
+                        }
+                    }
+                });
+            }
+            parts.push(((place, size), out));
+        }
+        parts
+    }
+
+    /// A rectangle of world texels as far as the map still holds it, in parts that do not wrap: the world texel each
+    /// starts at, where in the image that lies, and its size.
+    pub(super) fn parts_of(&self, rect: (IVec2, UVec2)) -> Vec<(IVec2, UVec2, UVec2)> {
         let size = self.size.as_ivec2();
         // What the window has left behind since is no longer there to restore.
         let from = rect.0.max(self.first);
@@ -1150,27 +1301,49 @@ impl Light {
         let mut parts = Vec::new();
         for (y0, y1) in cut(from.y, to.y, size.y) {
             for (x0, x1) in cut(from.x, to.x, size.x) {
-                let (first, wide) = (ivec2(x0, y0), (x1 - x0) as usize);
-                let mut out = Vec::with_capacity(wide * (y1 - y0) as usize * 4);
-                for y in y0..y1 {
-                    out.extend_from_slice(&self.moon[self.byte(ivec2(x0, y))..][..wide * 4]);
-                }
-                if let Some(figures) = figures {
-                    bands(&mut out, wide * 4, |y, row| {
-                        for (x, texel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                            let g = ((first + ivec2(x as i32, y as i32)).as_vec2() + 0.5) * MOON_TEXEL;
-                            let cast = sixteen((height(&[figures], g, top, self.toward) - MOON_LOW) / self.span);
-                            if cast > [texel[0], texel[1]] {
-                                texel[..2].copy_from_slice(&cast);
-                            }
-                        }
-                    });
-                }
-                let place = first.rem_euclid(size).as_uvec2();
-                parts.push(((place, uvec2(wide as u32, (y1 - y0) as u32)), out));
+                let first = ivec2(x0, y0);
+                parts.push((first, first.rem_euclid(size).as_uvec2(), uvec2((x1 - x0) as u32, (y1 - y0) as u32)));
             }
         }
         parts
+    }
+}
+
+#[cfg(test)]
+impl Light {
+    /// The map as tracing it here would have it for `toward`, and which of its texels do not wait for a new chunk.
+    pub(super) fn traced_here(&self) -> (Vec<u8>, Vec<bool>) {
+        let mut moon = self.moon.clone();
+        let mut settled = vec![true; (self.size.element_product()) as usize];
+        let Some(window) = &self.window else {
+            let (map, panes) = moon.split_at_mut((self.size.element_product() * 4) as usize);
+            self.heights(self.toward, 0, map);
+            if !panes.is_empty() {
+                self.heights(self.toward, self.size.y as usize, panes);
+            }
+            return (moon, settled);
+        };
+        let first = self.first / TILE as i32;
+        let (all, panes) = (self.all_trees(), self.panes());
+        let mut tiles = Vec::new();
+        for slot in 0..window.dirty.len() {
+            if window.dirty[slot] && !window.blank[slot] {
+                let (at, size) = Self::slot_rect(slot);
+                for y in at.y..at.y + size.y {
+                    let row = (y * self.size.x + at.x) as usize;
+                    settled[row..row + TILE].fill(false);
+                }
+            }
+            if !window.blank[slot] {
+                tiles.push((slot, vec![0; self.tile_bytes()]));
+            }
+        }
+        bands(&mut tiles, 1, |_, tile| {
+            let (slot, texels) = &mut tile[0];
+            shade_tile((&all, &panes), self.toward, self.span, tile_in(*slot, first) * TILE as i32, texels);
+        });
+        tiles.iter().for_each(|(slot, texels)| put_tile(&mut moon, *slot, texels, 0..2));
+        (moon, settled)
     }
 }
 
@@ -1433,7 +1606,7 @@ mod tests {
             }
             assert!(calls == 1 || !at_once && degrees < 3.0);
             assert_eq!(light.toward, wish);
-            assert!(light.moon == Light::lit_from(&world, wish).moon && light.moon != usual);
+            assert!(light.moon == Light::lit_from(&world, wish, false).moon && light.moon != usual);
         }
     }
 
@@ -1501,6 +1674,15 @@ mod tests {
             let seen = |dir: Vec3, d: f32| map_light(&light.lantern, dir, d, LANTERN_FAR);
             assert_eq!((seen(Vec3::Z, 1.5), seen(Vec3::Z, 4.0), seen(Vec3::X, 4.0)), (Vec3::ONE, red, Vec3::ONE));
         }
+    }
+
+    #[test]
+    fn a_map_left_to_a_gpu_that_fails_is_traced_here_after_all() {
+        let world = [(Vec2::ZERO, block(vec3(2.0, 2.0, 1.0), 0.5))];
+        let mut light = Light::lit_from(&world, MOON, true);
+        assert!(light.shading.any() && light.moon.as_chunks::<4>().0.iter().all(|t| t[..2] == [0, 0]));
+        light.fall_back();
+        assert!(!light.shading.any() && light.moon == Light::new(&world).moon);
     }
 
     #[test]
@@ -1595,6 +1777,6 @@ mod tests {
         while !light.turn_to(wish, false) {
             assert_eq!((light.toward, &light.moon), (MOON, &old));
         }
-        assert_eq!(differ(&light, &Light::lit_from(&world[..2], wish)), 0);
+        assert_eq!(differ(&light, &Light::lit_from(&world[..2], wish, false)), 0);
     }
 }

@@ -9,14 +9,13 @@ vec2 bytes(float x) {
     return vec2(v >> 8, v & 255) / 255.0;
 }
 
-#ifdef MAPS
+#if defined(MAPS) || defined(HEIGHTS)
 // [0] the tree over the parts' trees, in `u_moving`: its nodes' first texel, first leaf, triangles' first texel and
-// count. [1] the figures' tree, the same. [2] the light: where and how far. [3] the distance 1.0 stands for, how near
-// a solid may be hit, and 1 for the panes' rows.
+// count. [1] the figures' tree, the same.
 uniform sampler2D u_world;  // the parts' trees, see `Bvh::texels`
 uniform sampler2D u_moving; // the tree over them, and the figures'
 
-const float NONE = 1e30, CARRIED = 0.7, THIN = 0.05;
+const float NONE = 1e30;
 
 vec4 texel(sampler2D s, int i) {
     return texelFetch(s, ivec2(i & 2047, i >> 11), 0);
@@ -111,6 +110,27 @@ void world(int mask, vec3 from, vec3 dir, vec3 inv, float near, inout float far,
     }
 }
 
+// `trace::dye`.
+vec2 dyed(vec3 colour) {
+    ivec3 c = ivec3(clamp(colour, 0.0, 1.0) * vec3(31.0, 63.0, 31.0) + 0.5);
+    int n = c.r << 11 | c.g << 5 | c.b;
+    return vec2(n >> 8, n & 255) / 255.0;
+}
+#endif
+
+#if defined(HEIGHTS) || defined(MIST) || defined(RELIT) || defined(RELIT_OUT)
+// What is left of `a` in 0..n, also for `a` below 0, which `%` does not promise.
+ivec2 wrapped(ivec2 a, ivec2 n) {
+    ivec2 m = abs(a) % n;
+    return ivec2(a.x < 0 && m.x > 0 ? n.x - m.x : m.x, a.y < 0 && m.y > 0 ? n.y - m.y : m.y);
+}
+#endif
+
+#ifdef MAPS
+// [2] the light: where and how far. [3] the distance 1.0 stands for, how near a solid may be hit, and 1 for the panes'
+// rows.
+const float CARRIED = 0.7, THIN = 0.05;
+
 void main() {
     ivec2 at = ivec2(gl_FragCoord.xy - u_view.xy);
     vec2 size = u_cell.xy;
@@ -128,10 +148,7 @@ void main() {
     vec3 colour = vec3(0.0);
     if (u_rings[3].z > 0.5) {
         world(GLASS, from, dir, inv, THIN, far, met, colour);
-        // `trace::dye`.
-        ivec3 c = ivec3(clamp(colour, 0.0, 1.0) * vec3(31.0, 63.0, 31.0) + 0.5);
-        int n = c.r << 11 | c.g << 5 | c.b;
-        frag = met ? vec4(bytes(far / scale), vec2(n >> 8, n & 255) / 255.0) : vec4(1.0);
+        frag = met ? vec4(bytes(far / scale), dyed(colour)) : vec4(1.0);
         return;
     }
     float paper = far;
@@ -146,11 +163,41 @@ void main() {
 }
 #endif
 
-#if defined(MIST) || defined(RELIT) || defined(RELIT_OUT)
-// What is left of `a` in 0..n, also for `a` below 0, which `%` does not promise.
-ivec2 wrapped(ivec2 a, int n) {
-    ivec2 m = abs(a) % n;
-    return ivec2(a.x < 0 && m.x > 0 ? n - m.x : m.x, a.y < 0 && m.y > 0 ? n - m.y : m.y);
+#ifdef HEIGHTS
+// [2] where the map lies in the target, and the world texel it starts at. [3] its size, ground units to a texel, how
+// high the rays start. [4] what the heights run over, the kinds of the world that cast, 1 if the figures do, 1 for the
+// panes' rows.
+void main() {
+    ivec2 first = ivec2(u_rings[2].zw);
+    ivec2 at = first + wrapped(ivec2(gl_FragCoord.xy) - ivec2(u_rings[2].xy) - first, ivec2(u_rings[3].xy));
+    // `trace::met_at`.
+    vec3 to = normalize(u_toward.xyz);
+    float top = u_rings[3].w;
+    vec3 from = vec3((vec2(at) + 0.5) * u_rings[3].z, 0.0) + to / to.z * top, dir = -to;
+    vec3 inv = 1.0 / mix(dir, vec3(1e-9), lessThan(abs(dir), vec3(1e-9)));
+    float far = (top - MOON_LOW) / to.z;
+    bool met = false;
+    vec3 colour = vec3(0.0);
+    int mask = int(u_rings[4].y);
+    if (mask != 0) world(mask, from, dir, inv, 0.0, far, met, colour);
+    ivec4 figures = ivec4(u_rings[1]);
+    if (u_rings[4].z > 0.5 && enter(u_moving, figures.x, from, inv, 0.0, far) < NONE) {
+        tree(u_moving, figures.x, figures.y, figures.z, figures.w, from, dir, inv, 0.0, far, met, colour);
+    }
+    vec2 low = bytes((top - far * to.z - MOON_LOW) / u_rings[4].x);
+    if (u_rings[4].w > 0.5) {
+        frag = met ? vec4(low, dyed(colour)) : vec4(0.0);
+    } else {
+        frag = vec4(low, 0.0, 0.0);
+    }
+}
+#endif
+
+#ifdef TURNED
+uniform sampler2D u_previous; // the map for the light that has come
+
+void main() {
+    frag = texelFetch(u_previous, ivec2(gl_FragCoord.xy), 0);
 }
 #endif
 
@@ -183,7 +230,7 @@ float damp_at(vec2 p) {
 
 void main() {
     ivec2 slot = ivec2(gl_FragCoord.xy), first = ivec2(u_rings[3].xy);
-    ivec2 cell = first + wrapped(slot - first, MIST_SIDE);
+    ivec2 cell = first + wrapped(slot - first, ivec2(MIST_SIDE));
     vec2 ground = (vec2(cell) + 0.5) * MIST_STEP, slant = u_rings[3].zw;
     vec3 from = u_rings[2].xyz;
     float radius = u_rings[2].w;
@@ -272,7 +319,7 @@ void main() {
     ivec3 probe = standing(origin);
     int side = int(u_rings[5].x);
     ivec2 first = ivec2(u_rings[4].xy);
-    vec2 column = (vec2(first + wrapped(probe.xy - first, side)) + 0.5) * u_rings[5].w;
+    vec2 column = (vec2(first + wrapped(probe.xy - first, ivec2(side))) + 0.5) * u_rings[5].w;
     vec3 from = u_rings[2].xyz;
     float radius = u_rings[2].w;
     bool near = radius > 0.0 && distance(column, from.xy) < radius + u_rings[6].x;
@@ -319,7 +366,7 @@ void main() {
         float clear = 0.0;
         for (int i = 0; i < 4; i++) {
             ivec2 step = i < 2 ? ivec2(i * 2 - 1, 0) : ivec2(0, i * 2 - 5);
-            ivec2 by = wrapped(probe.xy + step, side);
+            ivec2 by = wrapped(probe.xy + step, ivec2(side));
             if (buried(by, probe.z)) continue;
             sum += texelFetch(u_previous, origin + by, 0);
             clear += 1.0;
