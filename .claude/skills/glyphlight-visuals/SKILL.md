@@ -118,6 +118,12 @@ mushrooms, windows and eyes need no `Lamp`. Its shadows are coarse (probes, 0.5 
 `deep` beyond 11.5 units of the view's centre or above 3.6, and particles that glow give none. Where a lamp is needed to
 be sharp, far or shadowed by figures, use a `Lamp`, outside the glowing ball, or turn `glow_light` down.
 
+## A map of any height
+
+A world with hills below 0, or taller than 61, sets `look.heights = Some(Heights { low, high })` (`gly_set_heights`)
+before loading it: the ground is then its `Material::Ground` triangles, and the light follows the camera's height
+(guide: "A map of any height"). Water stays at `mesh::WATER_LEVEL`.
+
 ## Gotchas
 
 - **A glowing thing washes out its surroundings** → a `Lamp` sits in it, so it lights twice, or it is large → lower
