@@ -12,7 +12,7 @@ use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::film::{self, Flight};
 use crate::gamepad::PadState;
-use crate::hair::{self, Fur, Hair};
+use crate::hair::{self, Coat, Fur, Hair, Kind};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::particles::{self, Emitter, Meets};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
@@ -359,6 +359,18 @@ pub struct GlyFur {
     /// How far the wind carries the tips, in lengths of the fur. It comes in waves as `time` passes.
     pub wind: GlyVec3,
     pub time: f32,
+}
+
+/// A coat of strands or scales for `gly_coat_new`. Start from `gly_coat_default`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyCoat {
+    /// Its `wind` and `time` are not used: `gly_coat_grow` is told both.
+    pub fur: GlyFur,
+    /// How far the strands of a lock draw together at the tips, 0 to 1.
+    pub clump: f32,
+    /// 0 is hair, 1 scales, `fur.length` long and `fur.thick` wide.
+    pub kind: u32,
 }
 
 /// Where a lock of hair grows, from the middle of the head, and the way it grows there, of any length above zero.
@@ -1721,30 +1733,96 @@ pub extern "C" fn gly_fur_default() -> GlyFur {
     }
 }
 
+fn fur_of(f: &GlyFur) -> Checked<Fur> {
+    let size = |v| within(v, 0.0, 100.0, "fur's length and thickness must be 0 to 100");
+    sane(&[f.time])?;
+    Ok(Fur {
+        length: size(f.length)?,
+        thick: size(f.thick)?,
+        density: within(f.density, 0.0, LIMIT, "a density below 0")?,
+        lie: three(f.lie)?,
+        unkempt: within(f.unkempt, 0.0, 1.0, "unkempt must be 0 to 1")?,
+        root: three(f.root)?,
+        tip: three(f.tip)?,
+        wind: three(f.wind)?,
+        time: f.time,
+    })
+}
+
 /// Grows fur on every triangle from the index `from` on: ask `gly_batch_index_count` before adding what is to be furry.
 /// It takes the colours of what it grows on. False, and nothing added, on bad input or above 200000 tufts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_batch_fur(batch: *mut Batch, from: usize, fur: *const GlyFur) -> bool {
     done("gly_batch_fur", || {
         let (batch, f) = (unsafe { get_mut(batch) }?, unsafe { get(fur) }?);
-        let size = |v| within(v, 0.0, 100.0, "fur's length and thickness must be 0 to 100");
-        sane(&[f.time])?;
-        let fur = Fur {
-            length: size(f.length)?,
-            thick: size(f.thick)?,
-            density: within(f.density, 0.0, LIMIT, "a density below 0")?,
-            lie: three(f.lie)?,
-            unkempt: within(f.unkempt, 0.0, 1.0, "unkempt must be 0 to 1")?,
-            root: three(f.root)?,
-            tip: three(f.tip)?,
-            wind: three(f.wind)?,
-            time: f.time,
-        };
+        let fur = fur_of(f)?;
         if from > batch.indices.len() || !from.is_multiple_of(3) {
             return Err("no triangle begins at that index");
         }
         within(batch.tufts(from, &fur), 0.0, MOST_TUFTS, "more than 200000 tufts")?;
         solid(batch, |b| b.fur(from, &fur))
+    })
+}
+
+/// A coat of hair: `gly_fur_default`, clumped.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_coat_default() -> GlyCoat {
+    GlyCoat { fur: gly_fur_default(), clump: 0.85, kind: 0 }
+}
+
+/// Plants a coat of strands or scales on every triangle from the index `from` on, the shape at rest. The caller's until
+/// `gly_coat_free`. NULL on bad input, or above 200000 strands, scales or rows of scales over its triangles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_coat_new(batch: *const Batch, from: usize, def: *const GlyCoat) -> *mut Coat {
+    tried("gly_coat_new", null_mut(), || {
+        let (batch, def) = (unsafe { get(batch) }?, unsafe { get(def) }?);
+        let fur = fur_of(&def.fur)?;
+        let clump = within(def.clump, 0.0, 1.0, "clump must be 0 to 1")?;
+        let kind = match def.kind {
+            0 => Kind::Hair,
+            1 => Kind::Scales,
+            _ => return Err("a coat is hair, 0, or scales, 1"),
+        };
+        if from > batch.indices.len() || !from.is_multiple_of(3) {
+            return Err("no triangle begins at that index");
+        }
+        if hair::exceeds(batch, from, &fur, kind, MOST_TUFTS) {
+            return Err("more than 200000 strands, scales or rows of scales");
+        }
+        let mut coat = Coat::new(batch, from, fur, kind);
+        coat.clump = clump;
+        Ok(given(&COATS, coat))
+    })
+}
+
+/// Frees a coat. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_coat_free(coat: *mut Coat) {
+    unsafe { freed("gly_coat_free", &COATS, coat) }
+}
+
+/// Grows a coat on its shape as it now is, after `dt` more seconds in a `wind` of at most 50: call it each frame, on
+/// the shape modelled anew from the index `from` on, as it was planted but bent as you like. It darkens the shape itself
+/// under hair. False, and nothing added, on bad input or if the batch holds too few triangles from there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_coat_grow(
+    coat: *mut Coat,
+    batch: *mut Batch,
+    from: usize,
+    dt: f32,
+    wind: GlyVec3,
+) -> bool {
+    done("gly_coat_grow", || {
+        let (coat, batch) = (unsafe { live(&COATS, coat) }?, unsafe { get_mut(batch) }?);
+        let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
+        let wind = three(wind)?;
+        within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
+        if !from.is_multiple_of(3) {
+            return Err("no triangle begins at that index");
+        }
+        let mut grown = true;
+        solid(batch, |b| grown = coat.grow(b, from, dt, wind))?;
+        if grown { Ok(()) } else { Err("too few triangles from that index for this coat") }
     })
 }
 
@@ -2527,9 +2605,10 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, rigs, poses and flights, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, coats, rigs, poses and flights, a set each, so that no handle passes for another kind.
 static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
+static COATS: Handles = Mutex::new(BTreeSet::new());
 static RIGS: Handles = Mutex::new(BTreeSet::new());
 static POSES: Handles = Mutex::new(BTreeSet::new());
 static FLIGHTS: Handles = Mutex::new(BTreeSet::new());
@@ -2875,6 +2954,47 @@ mod tests {
             gly_emitter_free(fire);
             gly_emitter_free(null_mut());
             assert!(!gly_emitter_step(null_mut(), fire, 0.1));
+        }
+    }
+
+    #[test]
+    fn bad_coats_are_refused_and_good_ones_grow() {
+        unsafe {
+            let b = gly_batch_new();
+            assert!(gly_batch_blob(b, UP, ONE, 0.0, ONE, 4));
+            let bare = gly_batch_index_count(b);
+            let good = gly_coat_default();
+            let fur = good.fur;
+            let scales = GlyCoat { kind: 1, fur: GlyFur { length: 0.22, thick: 0.15, ..fur }, ..good };
+            for bad in [
+                GlyCoat { kind: 2, ..good },
+                GlyCoat { clump: 1.5, ..good },
+                GlyCoat { fur: GlyFur { density: 1e6, ..fur }, ..good },
+                GlyCoat { fur: GlyFur { lie: NAN, ..fur }, ..good },
+                // Too many rows, and too many scales in a few of them.
+                GlyCoat { fur: GlyFur { length: 1e-6, ..fur }, ..scales },
+                GlyCoat { fur: GlyFur { thick: 1e-6, ..fur }, ..scales },
+            ] {
+                assert!(gly_coat_new(b, 0, &bad).is_null());
+            }
+            assert!(gly_coat_new(b, 1, &good).is_null() && gly_coat_new(b, bare + 3, &good).is_null());
+            assert!(gly_coat_new(null(), 0, &good).is_null() && gly_coat_new(b, 0, null()).is_null());
+            for def in [good, scales] {
+                let coat = gly_coat_new(b, 0, &def);
+                assert!(!gly_coat_grow(coat, b, bare, 0.02, NONE) && !gly_coat_grow(coat, b, 1, 0.02, NONE));
+                assert!(!gly_coat_grow(coat, b, 0, -1.0, NONE) && !gly_coat_grow(coat, b, 0, 0.02, NAN));
+                assert!(!gly_coat_grow(coat, null_mut(), 0, 0.02, NONE));
+                assert_eq!(gly_batch_index_count(b), bare);
+                assert!(gly_coat_grow(coat, b, 0, 0.02, ONE) && gly_batch_index_count(b) > bare);
+                gly_hair_free(coat.cast());
+                gly_coat_free(coat);
+                gly_coat_free(coat);
+                assert!(!gly_coat_grow(coat, b, 0, 0.02, NONE));
+                gly_batch_clear(b);
+                assert!(gly_batch_blob(b, UP, ONE, 0.0, ONE, 4));
+            }
+            gly_coat_free(null_mut());
+            gly_batch_free(b);
         }
     }
 

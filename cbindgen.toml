@@ -35,6 +35,7 @@ exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
 "Plant" = "GlyPlant"
 "Face" = "GlyFace"
 "Hair" = "GlyHair"
+"Coat" = "GlyCoatState"
 "Emitter" = "GlyEmitter"
 "Flight" = "GlyFlight"
 "KeyCode" = "GlyKey"
