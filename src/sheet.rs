@@ -7,6 +7,7 @@ use super::lamps;
 use super::metal::{Context, RenderPass, TextureId};
 use super::shade;
 use super::trace;
+use super::tracer::Work;
 use glam::{UVec2, uvec2};
 use miniquad::*;
 
@@ -121,6 +122,48 @@ impl Lantern {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ctx.texture_update_part(self.id, 0, Sheet::LISTS_AT as i32, wide as i32, (words.len() / wide) as i32, &bytes);
         (self.tiles, self.listed) = (tiles, view);
+    }
+
+    /// Uploads what of the image the CPU made for the trace that `work` holds: its maps, unless the GPU draws them,
+    /// and with `Look::shadows` the figures' map, the veils and the air. Before `Gpu::draw_figures`, which draws over
+    /// the figures' map.
+    pub fn send(&self, ctx: &mut Context, work: &mut Work) {
+        let Some(frame) = work.frame else { return };
+        let cpu = !work.light.gpu;
+        let finer = if frame.shadows { trace::FINER } else { 1 };
+        let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32 * finer as i32);
+        // A light's map, and under it its panes'.
+        let put = |ctx: &mut Context, slot: u32, maps: &[u8]| {
+            let at = self.sheet.block(slot).as_ivec2();
+            for (map, below) in maps.chunks(trace::MAP * finer * finer).zip([0, Sheet::MAP.y as i32]) {
+                ctx.texture_update_part(self.id, at.x, at.y + below, w, h, map);
+            }
+        };
+        if cpu && frame.lamp.1 > 0.0 {
+            put(ctx, 0, &work.light.lantern);
+        }
+        // Asked for even when the GPU draws them, so that no mark is left standing.
+        for (slot, map) in work.light.lamps.changed().filter(|_| cpu) {
+            put(ctx, 1 + slot as u32, map);
+        }
+        if frame.shadows {
+            let shade = &mut work.light.shade;
+            let (side, tile) = (shade::CAST_SIDE as i32, (shade::CAST_SIDE / shade::TILES) as i32);
+            let rows = shade.cast.chunks(shade::CAST_SIDE * tile as usize * 4);
+            for (row, texels) in rows.enumerate().filter(|(row, _)| shade.sent.contains(row)) {
+                ctx.texture_update_part(self.id, 0, row as i32 * tile, side, tile, texels);
+            }
+            let size = shade::VEIL.as_ivec2();
+            let veils = shade.veils.chunks((size.x * size.y) as usize * 4).zip(&mut shade.fresh);
+            for (slot, (texels, fresh)) in veils.enumerate() {
+                if std::mem::take(fresh) {
+                    let at = (self.sheet.block(slot as u32) + uvec2(0, Sheet::VEIL_AT)).as_ivec2();
+                    ctx.texture_update_part(self.id, at.x, at.y, size.x, size.y, texels);
+                }
+            }
+            let size = shade::air_size().as_ivec2();
+            ctx.texture_update_part(self.id, 0, Sheet::AIR_AT as i32, size.x, size.y, &shade.air);
+        }
     }
 }
 

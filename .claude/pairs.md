@@ -44,3 +44,4 @@ One fact a line, for searching, not for reading whole: `rg -i 'NAME|NAME' .claud
 - What `glb.rs` reads or leaves out, and the export settings in the guide, `figure.py` and `glyphlight-animation`.
 - The lamps' table: `lamps::table`, `Grid`, `STARTS`, `ENTRIES` and `sheet::Lantern::list` write it (`Sheet::LISTS_AT`, words of 4 bytes, little end first, rows of `ROOM.x`); `word`, `listed`, `lamp_of` and `u_tiles` in `common.glsl` read it, for `lamps()`, `glints()`, relit (`trace.frag`) and `dust()` (`solid.frag`), whose grid goes by the feet of the view's rays: its `0.612` / `0.5` and `0.45` are in `lamps::table` too.
 - `Look::lamps` (`gly_set_lamp_limit`) makes `u_lantern` anew: `Renderer::set_limit` rebinds what holds its id and marks what is sent only when it changes (`Shade::resend`); `aim` gives the tracer the number that fits (`Lamps::hold`).
+- The order of `Renderer::light_images` is that of the images in `programs()` for `solid` and the glyph programs.

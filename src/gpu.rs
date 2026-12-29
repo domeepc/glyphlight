@@ -261,8 +261,8 @@ pub(super) struct Gpu {
 }
 
 impl Gpu {
-    /// `targets` are the renderer's images of the mist and the probes, `lantern` the pass into its maps. An error is why this graphics card
-    /// cannot.
+    /// `targets` are the renderer's images of the mist and the probes, `lantern` the pass into its maps. An error is
+    /// why this graphics card cannot.
     pub(super) fn new(
         ctx: &mut Context,
         quad: (BufferId, BufferId),

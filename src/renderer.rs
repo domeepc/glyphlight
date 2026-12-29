@@ -22,8 +22,11 @@ use super::probes;
 use super::profile::{Part as Side, Profile, STAGES, Stage};
 use super::rand::Rng;
 use super::ripples::{self, Rings};
+#[cfg(any(test, not(target_os = "macos")))]
 use super::shade;
-use super::sheet::{Lantern, Sheet};
+use super::sheet::Lantern;
+#[cfg(any(test, not(target_os = "macos")))]
+use super::sheet::Sheet;
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
 use super::trace::{self, Light, Part};
 use super::tracer::{Frame, LATE, Tracer};
@@ -1223,7 +1226,7 @@ impl Renderer {
                 BufferSource::slice::<Vertex>(&batch.vertices),
             )],
             index_buffer: self.ctx.new_buffer(BufferType::IndexBuffer, usage, BufferSource::slice(&batch.indices)),
-            images: vec![self.lantern.id, self.moon, self.probes, self.fog],
+            images: self.light_images().to_vec(),
         }
     }
 
@@ -1232,7 +1235,24 @@ impl Renderer {
         Bindings {
             vertex_buffers: vec![self.quad, instances],
             index_buffer: self.quad_indices,
-            images: vec![self.atlas, self.lantern.id, self.moon, self.probes, self.fog],
+            images: [self.atlas].into_iter().chain(self.light_images()).collect(),
+        }
+    }
+
+    /// The light's images, in the order `solid` and the glyph programs take them.
+    fn light_images(&self) -> [TextureId; 4] {
+        [self.lantern.id, self.moon, self.probes, self.fog]
+    }
+
+    /// Gives every chunk the light's images, after one of them was made anew.
+    fn rebind(&mut self) {
+        let images = self.light_images();
+        for chunk in self.chunks.iter_mut().flatten() {
+            chunk.solids.images.copy_from_slice(&images);
+            for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
+                // The atlas stays first.
+                loose.images[1..].copy_from_slice(&images);
+            }
         }
     }
 
@@ -1368,12 +1388,7 @@ impl Renderer {
         let old = std::mem::replace(&mut self.lantern, Lantern::new(&mut self.ctx, limit));
         self.ctx.delete_render_pass(old.pass);
         self.lit = None;
-        for chunk in self.chunks.iter_mut().flatten() {
-            chunk.solids.images[0] = self.lantern.id;
-            for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
-                loose.images[1] = self.lantern.id;
-            }
-        }
+        self.rebind();
         let work = self.tracer.work();
         work.frame = None;
         // `aim` gives it the new number.
@@ -1398,12 +1413,7 @@ impl Renderer {
         // The heights the GPU drew went with the old one.
         light.shading.all = light.gpu;
         self.glazed = light.glazed;
-        for chunk in self.chunks.iter_mut().flatten() {
-            chunk.solids.images[1] = self.moon;
-            for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
-                loose.images[2] = self.moon;
-            }
-        }
+        self.rebind();
     }
 
     /// How much of a chunk, by its key or its index in the last `load_world`, is drawn: 1 all of it (as loaded), 0
@@ -1528,40 +1538,9 @@ impl Renderer {
             }
         }
         let gpu = self.gpu.is_some();
-        let finer = if frame.shadows { trace::FINER } else { 1 };
-        let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32 * finer as i32);
-        // A light's map, and under it its panes'.
-        let (image, sheet) = (self.lantern.id, self.lantern.sheet);
-        let put = |ctx: &mut Context, slot: u32, maps: &[u8]| {
-            let at = sheet.block(slot).as_ivec2();
-            for (map, below) in maps.chunks(trace::MAP * finer * finer).zip([0, Sheet::MAP.y as i32]) {
-                ctx.texture_update_part(image, at.x, at.y + below, w, h, map);
-            }
-        };
+        self.lantern.send(&mut self.ctx, work);
         if frame.lamp.1 > 0.0 && !gpu {
-            put(&mut self.ctx, 0, &work.light.lantern);
             self.ctx.texture_update(self.fog, &work.mist.texels);
-        }
-        for (slot, map) in work.light.lamps.changed().filter(|_| !gpu) {
-            put(&mut self.ctx, 1 + slot as u32, map);
-        }
-        if frame.shadows {
-            let shade = &mut work.light.shade;
-            let (side, tile) = (shade::CAST_SIDE as i32, (shade::CAST_SIDE / shade::TILES) as i32);
-            let rows = shade.cast.chunks(shade::CAST_SIDE * tile as usize * 4);
-            for (row, texels) in rows.enumerate().filter(|(row, _)| shade.sent.contains(row)) {
-                self.ctx.texture_update_part(image, 0, row as i32 * tile, side, tile, texels);
-            }
-            let size = shade::VEIL.as_ivec2();
-            let veils = shade.veils.chunks((size.x * size.y) as usize * 4).zip(&mut shade.fresh);
-            for (slot, (texels, fresh)) in veils.enumerate() {
-                if std::mem::take(fresh) {
-                    let at = (sheet.block(slot as u32) + uvec2(0, Sheet::VEIL_AT)).as_ivec2();
-                    self.ctx.texture_update_part(image, at.x, at.y, size.x, size.y, texels);
-                }
-            }
-            let size = shade::air_size().as_ivec2();
-            self.ctx.texture_update_part(image, 0, Sheet::AIR_AT as i32, size.x, size.y, &shade.air);
         }
         let fine = probes::SIDE as i32;
         let across = probe_size().x as i32;
