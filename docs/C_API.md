@@ -140,6 +140,7 @@ ids are 64 bits wide.
 | | `gly_set_lamps` | Lights besides the lantern, up to 32 units far; the six that matter most to the view are obeyed |
 | | `gly_set_deep` | Bounced light in halls and caves: dark when closed, and the sun bounces |
 | | `gly_set_shafts` | The great light seen in the dust, coloured behind `GLY_MATERIAL_GLASS`, and lamps glowing in the air, 0 to 4 |
+| | `gly_set_heights` | The lowest and highest point of the map: all between is lit and drawn right, and the ground is its triangles |
 | | `gly_set_glow_light` | How strongly every `GLY_MATERIAL_GLOW` surface lights what is round it, 0 to 8; 1 is usual and the default |
 | | `gly_set_open` | Dissolves what stands above a height within a radius, to look into a hall |
 | | `gly_set_cursor` | A mouse pointer of characters in place of the system's |
@@ -285,9 +286,10 @@ lets it fall.
 
 ## Limits
 
-- A chunk given to `gly_add_chunk` must lie in x and y from -5000 to 5000, and z from -1000 to 1000. It is made
+- A chunk given to `gly_add_chunk` must lie in x and y from -5000 to 5000, and z from -1000 to 1000 or within the range of `gly_set_heights`. It is made
   ready on the calling thread, a few milliseconds for a full one: add one a frame.
-- The static world must lie in x and y from 0 to 1024, and z from -1000 to 1000. A large world is slow to load and
+- The static world must lie in x and y from 0 to 1024, and z from -1000 to 1000 or within the range of
+  `gly_set_heights`, which takes two finite numbers within a million, the lower first; set it before the world goes in. A large world is slow to load and
   takes hundreds of megabytes, as the moonlight starts at the origin.
 - There is one lantern and one great light, sun or moon.
 - Characters 32 to 127 only. Other bytes in text show as `?`.
