@@ -134,7 +134,8 @@ before loading it: the ground is then its `Material::Ground` triangles, and the 
   or light seeps through.
 - **High parts of a tall world are lit wrongly** → loaded too near the origin → start 40 units or more away;
   nothing may stand above about 61.
-- **A lamp is missing** → only the six that matter most to the view are obeyed, radius at most 32.
+- **A lamp is missing** → only `look.lamps` of them are obeyed, six unless set, those that matter most to the view;
+  radius at most 32. Raise it once, at loading (`gly_set_lamp_limit`): a change drops all the light traced.
 - **A lamp costs or stutters** → it moves, so its map is traced anew → flicker its colour or radius.
 - **A lamp gives no light** → it is shut inside a solid larger than 0.4 from it → move it out.
 - **Figures and walls are not mirrored** → no `water_tile` in a chunk in view → add them; a water sheet

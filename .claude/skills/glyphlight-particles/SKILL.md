@@ -97,7 +97,7 @@ makes is spread along the way it has moved since the last step, as a trail.
 ## Gotchas
 
 - **Nothing shows** → `draw` is not called each frame, `rate` is 0 without a `burst`, or `dt` is 0.
-- **The fire gives no light** → `lamp()` was not put into `renderer.lamps`, or six nearer lamps win.
+- **The fire gives no light** → `lamp()` was not put into `renderer.lamps`, or nearer lamps take all of `look.lamps` (six unless set).
 - **Many fires cost much** → each lamp has a map of its own → one emitter with a wider `Shape`, or `light` set to
   `None` on the small ones.
 - **Smoke is missing when a scene opens** → it has yet to rise → step it for some 5 seconds first, 0.1 at a time.

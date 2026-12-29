@@ -35,7 +35,8 @@ description: >
    - For other languages: `ffi.rs`, the header, `docs/C_API.md` and `examples/demo.cpp`.
 6. **Check.** `tools/check.sh`, then the pictures below. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
    light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card): it compares the
-   maps both ways, frame by frame for a streamed world under a turning light. What glows lights the probes by
+   maps both ways, frame by frame for a streamed world under a turning light, with more lamps than usual. Speed with
+   many lamps: `cargo test --release --lib a_hundred_lamps -- --ignored --nocapture`. What glows lights the probes by
    `src/glow.rs` and the `SHINE` pass; `Look::glow_light` is on by default (the one switch that is, since 0.4.0).
    With `Look::heights` the ground is triangles (`Part::ground`), the great light's map is a window that lies at
    `Light::base`, and `u_span` carries that to the shaders: every height there is measured from `u_span` or the probes'

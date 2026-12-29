@@ -137,7 +137,8 @@ ids are 64 bits wide.
 | | `gly_set_shadows` | Shadows that answer the light, soft with distance, and darker corners |
 | | `gly_set_walkers` | Where figures besides the player stand, for the same |
 | | `gly_ripple` | A step in water: rings, and drops that jump up |
-| | `gly_set_lamps` | Lights besides the lantern, up to 32 units far; the six that matter most to the view are obeyed |
+| | `gly_set_lamps` | Lights besides the lantern, up to 32 units far; those that matter most to the view are obeyed |
+| | `gly_set_lamp_limit` | How many of them are obeyed at once, 6 unless set. Set it at loading: a change drops the light traced so far |
 | | `gly_set_deep` | Bounced light in halls and caves: dark when closed, and the sun bounces |
 | | `gly_set_shafts` | The great light seen in the dust, coloured behind `GLY_MATERIAL_GLASS`, and lamps glowing in the air, 0 to 4 |
 | | `gly_set_heights` | The lowest and highest point of the map: all between is lit and drawn right, and the ground is its triangles |

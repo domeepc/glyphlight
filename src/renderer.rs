@@ -181,6 +181,11 @@ pub struct Look {
     /// stands on 0 and is no more than 62 high. Water stays at `mesh::WATER_LEVEL`. Change it as seldom as you can:
     /// all the light is traced anew. A range that is not two finite numbers, `low` below `high`, is none.
     pub heights: Option<Heights>,
+    /// How many of `Renderer::lamps` are obeyed at once, `LAMPS` unless set: those that matter most to the view. Each
+    /// takes about 0.6 MB of memory on the graphics card and more without one, and only 6 have their maps brought up
+    /// to date in a frame, so that the rest take turns. What does not fit in one image is left out, with a line on
+    /// stderr. Set it at loading: a change drops all the light traced so far.
+    pub lamps: usize,
 }
 
 /// See `Look::heights`.
@@ -355,6 +360,7 @@ impl Default for Look {
             plants: false,
             shadows: false,
             heights: None,
+            lamps: lamps::MOST,
         }
     }
 }
@@ -536,7 +542,7 @@ struct Lit {
     /// `Light::toward`.
     toward: Vec3,
     /// `Lamps::uniforms` and `Ripples::uniforms`.
-    lamps: [[f32; 4]; 2 * lamps::MOST],
+    lamps: Vec<[f32; 4]>,
     rings: ([[f32; 4]; ripples::MOST], usize),
     /// Heights the moon's map holds.
     span: f32,
@@ -554,7 +560,7 @@ struct Lit {
 
 pub struct Renderer {
     pub look: Look,
-    /// Lights besides the lantern. The `LAMPS` that matter most to the view are obeyed; they may change every frame,
+    /// Lights besides the lantern. The `Look::lamps` that matter most to the view are obeyed; they may change every frame,
     /// and one that stays put costs little.
     pub lamps: Vec<Lamp>,
     /// Where the feet of figures besides `Scene::player` are, for `Look::plants`: set it anew each frame. Those near
@@ -587,6 +593,8 @@ pub struct Renderer {
     cut: u32,
     lantern: TextureId,
     sheet: Sheet,
+    /// `Look::lamps` as `lantern` was last made for it; `sheet.most` may be lower.
+    limit: usize,
     /// The turn the air is to be listed for, `None` while there are no shafts; the one it was listed for; and `u_tiles`.
     view: Option<f32>,
     listed: Option<f32>,
@@ -926,10 +934,23 @@ impl Sheet {
 
     pub(super) const LISTS_AT: u32 = Self::AIR_AT + shade::air_size().y;
 
-    fn new(most: u32) -> Self {
-        // The longest the table can get.
-        let words = 2 * lamps::STARTS as u32 + most * (8 + 2 * lamps::ENTRIES as u32);
-        Self { most, across: 1, top: Self::LISTS_AT + words.div_ceil(Self::BLOCK.x) }
+    /// For `limit` lamps in an image of at most `side` texels a side: in as few columns as they fit, and for fewer
+    /// lamps if they fit in none.
+    fn new(limit: usize, side: u32) -> Self {
+        let columns = (side / Self::BLOCK.x).max(1);
+        // No more than could ever fit, so that nothing overflows.
+        let mut most = limit.min((columns * (side / Self::BLOCK.y)) as usize) as u32;
+        loop {
+            // The longest the table can get.
+            let words = 2 * lamps::STARTS as u32 + most * (8 + 2 * lamps::ENTRIES as u32);
+            let top = Self::LISTS_AT + words.div_ceil(Self::BLOCK.x);
+            let fits = (1..=columns).map(|across| Self { most, across, top }).find(|s| s.size().y <= side);
+            match fits {
+                Some(sheet) => return sheet,
+                None if most == 0 => return Self { most, across: 1, top },
+                None => most -= 1,
+            }
+        }
     }
 
     pub fn size(&self) -> UVec2 {
@@ -950,6 +971,44 @@ fn list_lamps(ctx: &mut Context, image: TextureId, lamps: &[[f32; 4]], view: Opt
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     ctx.texture_update_part(image, 0, Sheet::LISTS_AT as i32, wide as i32, (words.len() / wide) as i32, &bytes);
     tiles
+}
+
+/// `u_lantern` for `limit` lamps, or for as many as the graphics card has room for, all white: nothing in the way.
+fn lamp_sheet(ctx: &mut Context, limit: usize) -> (TextureId, Sheet) {
+    let side = gpu::max_texture();
+    // Only OpenGL can say that an image was too large.
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut sheet = Sheet::new(limit, side);
+    let image = loop {
+        let size = sheet.size();
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            gl::glGetError();
+        }
+        // With no pixels given: those of many lamps are more than is worth filling here.
+        let image = ctx.new_render_texture(TextureParams {
+            width: size.x,
+            height: size.y,
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            ..Default::default()
+        });
+        #[cfg(not(target_os = "macos"))]
+        if sheet.most > 0 && unsafe { gl::glGetError() } != 0 {
+            ctx.delete_texture(image);
+            sheet = Sheet::new(sheet.most as usize / 2, side);
+            continue;
+        }
+        break image;
+    };
+    if (sheet.most as usize) < limit {
+        eprintln!("glyphlight: no room for {limit} lamps on this graphics card, {} are obeyed", sheet.most);
+    }
+    let pass = ctx.new_render_pass(image, None);
+    ctx.begin_pass(Some(pass), PassAction::clear_color(1.0, 1.0, 1.0, 1.0));
+    ctx.end_render_pass();
+    // The pass would take the image with it, so it stays.
+    (image, sheet)
 }
 
 /// The moon's map, with the panes' rows if there are any.
@@ -1075,8 +1134,7 @@ impl Renderer {
         #[cfg(not(target_os = "macos"))]
         let mut ctx = window::new_rendering_backend();
         let atlas = bake_atlas(&mut ctx);
-        let sheet = Sheet::new(lamps::MOST as u32);
-        let lantern = light_map(&mut ctx, sheet.size(), &vec![255; sheet.size().element_product() as usize * 4]);
+        let (lantern, sheet) = lamp_sheet(&mut ctx, lamps::MOST);
         // Until a wood is loaded, open sky.
         let moon = light_map(&mut ctx, UVec2::ONE, &[0; 4]);
         let probes = light_map(&mut ctx, probe_size(), &vec![0; probe_size().element_product() as usize * 4]);
@@ -1235,6 +1293,7 @@ impl Renderer {
             cut: 0,
             lantern,
             sheet,
+            limit: lamps::MOST,
             view: None,
             listed: None,
             tiles: [[0.0; 4]; 2],
@@ -1402,6 +1461,29 @@ impl Renderer {
         self.rebind_moon();
     }
 
+    /// Takes a new `Look::lamps`: the lamps' image is made anew, and all the light traced again.
+    fn set_limit(&mut self, limit: usize) {
+        // Or what of the moon's map is still to go up would be lost with the frame.
+        self.upload();
+        let (image, sheet) = lamp_sheet(&mut self.ctx, limit);
+        match &mut self.gpu {
+            Some(gpu) => gpu.relantern(&mut self.ctx, image, sheet),
+            None => self.ctx.delete_texture(self.lantern),
+        }
+        (self.lantern, self.sheet, self.limit, self.lit) = (image, sheet, limit, None);
+        for chunk in self.chunks.iter_mut().flatten() {
+            chunk.solids.images[0] = self.lantern;
+            for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
+                loose.images[1] = self.lantern;
+            }
+        }
+        let work = self.tracer.work();
+        work.frame = None;
+        // `aim` gives it the new number.
+        work.light.lamps.hold(0);
+        work.light.shade.resend();
+    }
+
     /// Puts the moon's map as the tracer has it in a new image.
     fn new_moon(&mut self) {
         // The new one first: given the old one's name, miniquad would think it still bound, and bind nothing.
@@ -1540,7 +1622,7 @@ impl Renderer {
                 work.light.fall_back();
                 (work.frame, work.redrawn) = (None, true);
                 work.forget();
-                work.light.lamps.stale(Vec3::NEG_INFINITY, Vec3::INFINITY);
+                work.light.lamps.drop_maps();
                 return;
             }
             gpu.draw_moon(&mut self.ctx, &mut self.profile, work, self.moon);
@@ -1650,6 +1732,7 @@ impl Renderer {
         let work = self.tracer.work();
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
+        work.light.lamps.hold(self.sheet.most as usize);
         work.figures = if count(actors) <= FIGURE_TRIANGLES { trace::solids(actors) } else { Vec::new() };
         work.smoke.clear();
         work.light.movers.clear();
@@ -1725,6 +1808,9 @@ impl Renderer {
         };
 
         let range = look.heights.and_then(Heights::held);
+        if look.lamps != self.limit {
+            self.set_limit(look.lamps);
+        }
         if range != self.heights {
             self.set_heights(range);
         }
@@ -2109,6 +2195,20 @@ mod tests {
     }
 
     #[test]
+    fn the_lamps_image_takes_columns_and_then_fewer_lamps() {
+        let usual = Sheet::new(6, 16384);
+        assert_eq!((usual.most, usual.across), (6, 1));
+        for (limit, side, all) in [(60, 4096, true), (usize::MAX, 4096, false), (usize::MAX, 16384, false)] {
+            let sheet = Sheet::new(limit, side);
+            let size = sheet.size();
+            assert!(size.x <= side && size.y <= side && sheet.across > 1, "{limit} in {side}: {size}");
+            assert!((sheet.most as usize == limit) == all && sheet.most > 6, "{limit} in {side}: {}", sheet.most);
+            let end = sheet.block(sheet.most) + uvec2(1, 1);
+            assert!(end.x <= size.x && end.y <= size.y);
+        }
+    }
+
+    #[test]
     fn what_is_faded_is_held_between_none_and_all() {
         assert_eq!([-1.0, 0.25, 7.0, f32::NAN].map(held_shown), [0.0, 0.25, 1.0, 1.0]);
         assert_eq!(faded([1.0, 0.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.75, 0.0]);
@@ -2381,6 +2481,11 @@ mod tests {
         r.load_world(&chunks);
         let mut cpu = Work::default();
         cpu.load(Light::lit_within(&chunks, trace::MOON, false, heights));
+        // More lamps than usual: the image is made anew for them, and they take turns at their maps.
+        r.set_limit(9);
+        for work in [&mut cpu, r.tracer.work()] {
+            work.light.lamps.hold(9);
+        }
         let figure = |x: f32| {
             let mut b = Batch::default();
             b.block(vec3(x, 8.5, 0.6), vec3(0.2, 0.2, 0.6), 0.4, Vec3::ONE, crate::mesh::Material::Wood);
@@ -2392,6 +2497,13 @@ mod tests {
         let lamps = vec![
             Lamp { at: vec3(9.0, 6.0, 1.5), radius: 6.0, color: vec3(0.2, 0.8, 1.0) },
             Lamp { at: vec3(4.0, 10.0, 1.2), radius: 5.0, color: vec3(1.0, 0.3, 0.3) },
+            Lamp { at: vec3(6.0, 6.0, 1.6), radius: 4.0, color: vec3(0.3, 1.0, 0.3) },
+            Lamp { at: vec3(11.0, 10.0, 1.4), radius: 5.0, color: vec3(1.0, 0.8, 0.2) },
+            Lamp { at: vec3(5.0, 8.0, 1.8), radius: 4.0, color: vec3(0.8, 0.2, 1.0) },
+            Lamp { at: vec3(12.0, 7.0, 1.2), radius: 4.0, color: vec3(0.2, 0.9, 0.8) },
+            Lamp { at: vec3(7.0, 12.0, 1.5), radius: 5.0, color: vec3(0.9, 0.9, 0.9) },
+            Lamp { at: vec3(10.0, 12.0, 1.7), radius: 4.0, color: vec3(1.0, 0.5, 0.1) },
+            Lamp { at: vec3(3.0, 5.0, 1.3), radius: 6.0, color: vec3(0.3, 0.5, 1.0) },
         ];
         let mut time = 0.0;
         // As loaded, with the finer maps, without the roof, with another in its place, and then streamed: a chunk
@@ -2489,7 +2601,7 @@ mod tests {
             let held = |map: &[u8], panes: usize| map[panes * w * h * 4..][..w * h * 4].to_vec();
             let stood: Vec<(usize, f32)> = cpu.light.lamps.stand().map(|(slot, _, reach)| (slot, reach)).collect();
             let lit = cpu.light.lamps.lit();
-            assert_eq!(lit.len(), 2);
+            assert_eq!(lit.len(), lamps.len());
             let mut all = vec![(0, trace::LANTERN_FAR, cpu.light.lantern.as_slice())];
             all.extend(stood.iter().zip(&lit).map(|(&(at, reach), lamp)| (at, reach, lamp.map)));
             for (at, scale, map) in all {
@@ -2574,7 +2686,7 @@ mod tests {
     /// `both_ways` in a process of its own, as miniquad opens only one window in each: the test `name` runs itself
     /// again, and there opens it.
     #[cfg(not(target_os = "macos"))]
-    fn in_a_window(name: &str, heights: Option<Heights>) {
+    fn in_a_window(name: &str, run: impl FnOnce() + 'static) {
         struct Idle;
         impl EventHandler for Idle {
             fn update(&mut self) {}
@@ -2588,7 +2700,7 @@ mod tests {
             return;
         }
         start(conf::Conf::default(), move || {
-            both_ways(heights);
+            run();
             window::order_quit();
             Box::new(Idle)
         });
@@ -2598,7 +2710,7 @@ mod tests {
     #[test]
     #[ignore = "needs a window and a graphics card"]
     fn the_gpu_draws_the_light_the_cpu_traces() {
-        in_a_window("the_gpu_draws_the_light_the_cpu_traces", None);
+        in_a_window("the_gpu_draws_the_light_the_cpu_traces", || both_ways(None));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2607,6 +2719,79 @@ mod tests {
     fn the_gpu_draws_the_light_the_cpu_traces_with_a_range() {
         // Far below the yard, so that the map moves well off its lowest point.
         let range = Heights { low: -204.0, high: 40.0 };
-        in_a_window("the_gpu_draws_the_light_the_cpu_traces_with_a_range", Some(range));
+        in_a_window("the_gpu_draws_the_light_the_cpu_traces_with_a_range", move || both_ways(Some(range)));
+    }
+
+    /// 100 still lamps, about 20 of them in view, at 1920x1080: what each stage takes.
+    #[cfg(not(target_os = "macos"))]
+    fn hundred_lamps() {
+        use crate::mesh::Material;
+        use crate::profile::{Part, STAGES, Stage};
+        let mut r = Renderer::new();
+        r.look.lamps = 100;
+        let mut b = Batch::default();
+        b.sheet(vec2(-48.0, -48.0), 96.0, 192, Material::Ground, |_| (0.0, Vec3::splat(0.25)));
+        for i in 0..100 {
+            let at = vec2((i % 10) as f32, (i / 10) as f32) * 8.0 - 36.0;
+            b.block(at.extend(1.0), vec3(0.4, 0.4, 1.0), 0.3, vec3(0.5, 0.45, 0.4), Material::Stone);
+        }
+        r.load_world(&[(Vec2::ZERO, b)]);
+        r.lamps = (0..100)
+            .map(|i| {
+                let at = vec2((i % 10) as f32, (i / 10) as f32) * 8.0 - 34.0;
+                Lamp { at: at.extend(2.0), radius: 10.0, color: vec3(1.5, 0.7, 0.4) }
+            })
+            .collect();
+        let mut layers = Layers::default();
+        for i in 0..5 {
+            let at = vec3(i as f32 * 2.0 - 4.0, -1.0, 0.0);
+            layers.actors.tube(&[(at, 0.2), (at + Vec3::Z * 1.6, 0.3)], vec3(0.8, 0.2, 0.1), Material::Cloth);
+        }
+        r.profile.on = true;
+        let mut read = vec![0; fog::SIDE * fog::SIDE * 4];
+        let mut time = 0.0;
+        for on in [false, true] {
+            (r.look.shadows, r.look.shafts) = (on, if on { 1.0 } else { 0.0 });
+            let mut began = Instant::now();
+            for frame in 0..360 {
+                // The first ones trace the maps and fade the lamps in.
+                if frame == 60 {
+                    began = Instant::now();
+                }
+                time += 1.0 / 60.0;
+                let screen = vec2(1920.0, 1080.0);
+                let scene = Scene {
+                    camera: Camera { target: vec3(0.0, 0.0, 0.8), screen, zoom: 1.0, turn: 0.0 },
+                    time,
+                    player: Vec3::ZERO,
+                    lantern: (vec3(0.4, -0.3, 1.0), 8.0),
+                    moonlight: 1.0,
+                    dread: 0.0,
+                    memory: 0.0,
+                    cut_away: 0.0,
+                    cut: 0,
+                };
+                r.draw(&scene, &layers);
+                // Waits for the graphics card, or its clocks would be read before they stop.
+                r.ctx.texture_read_pixels(r.fog, &mut read);
+            }
+            let sum = |of: fn(&(Stage, &std::ffi::CStr, Part)) -> bool| {
+                STAGES.iter().filter(|row| of(row)).filter_map(|row| r.profile.get(row.0)).sum::<f32>()
+            };
+            let gpu = sum(|row| row.2 == Part::Gpu);
+            let trace = sum(|row| row.2 == Part::Trace);
+            let main = sum(|row| matches!(row.0, Stage::Upload | Stage::Draw));
+            println!("shadows and shafts {on}:\n{}", r.profile.lines().join("\n"));
+            println!("gpu {gpu:.2} ms, trace {trace:.2} ms, upload and draw {main:.2} ms");
+            println!("a frame {:.2} ms", began.elapsed().as_secs_f32() * 1000.0 / 300.0);
+            assert!(gpu.max(trace).max(main) < 1000.0 / 60.0, "slower than 60 frames a second");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[ignore = "needs a window and a graphics card; run with --release"]
+    fn a_hundred_lamps() {
+        in_a_window("a_hundred_lamps", hundred_lamps);
     }
 }

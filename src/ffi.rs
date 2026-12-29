@@ -984,7 +984,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
         // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
         // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
         // `gly_set_glow_light`,
-        // `gly_set_open`, `gly_set_plants`, `gly_set_shadows` and `gly_set_heights`.
+        // `gly_set_open`, `gly_set_plants`, `gly_set_shadows`, `gly_set_heights` and `gly_set_lamp_limit`.
         let kept = Look {
             sky: old.sky,
             weather: old.weather,
@@ -1001,6 +1001,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
             plants: old.plants,
             shadows: old.shadows,
             heights: old.heights,
+            lamps: old.lamps,
             ..new
         };
         unsafe { (*app).renderer.look = kept };
@@ -1255,8 +1256,20 @@ fn lamp(l: &GlyLamp) -> Checked<Lamp> {
     })
 }
 
-/// Replaces the lights besides the lantern with these `n`; 0 puts them all out. The six that matter most to the view
-/// are obeyed. False, and nothing changed, on bad input.
+/// Sets how many of `gly_set_lamps` are obeyed at once from now on, 6 unless set: those that matter most to the view.
+/// Set it at loading: a change drops all the light traced so far. Each takes about 0.6 MB of memory on the graphics
+/// card; more than fit in one image are left out, with a line on stderr. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_lamp_limit(app: *mut App, n: u32) -> bool {
+    done("gly_set_lamp_limit", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.look.lamps = n as usize };
+        Ok(())
+    })
+}
+
+/// Replaces the lights besides the lantern with these `n`; 0 puts them all out. Those that matter most to the view are
+/// obeyed, as many as `gly_set_lamp_limit` says. False, and nothing changed, on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_set_lamps(app: *mut App, lamps: *const GlyLamp, n: usize) -> bool {
     done("gly_set_lamps", || {
@@ -3368,6 +3381,7 @@ mod tests {
         assert!(cursor_glyph(&GlyCursorGlyph { size: 0.0, ..tip }).is_err());
         unsafe {
             assert!(!gly_set_lamps(null_mut(), null(), 0) && !gly_set_cursor(null_mut(), null(), 0));
+            assert!(!gly_set_lamp_limit(null_mut(), 40));
             assert!(
                 !gly_set_deep(null_mut(), true)
                     && !gly_set_shafts(null_mut(), 1.0)

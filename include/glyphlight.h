@@ -923,8 +923,14 @@ bool gly_set_open(struct GlyApp *app,
                   float height,
                   float amount);
 
-// Replaces the lights besides the lantern with these `n`; 0 puts them all out. The six that matter most to the view
-// are obeyed. False, and nothing changed, on bad input.
+// Sets how many of `gly_set_lamps` are obeyed at once from now on, 6 unless set: those that matter most to the view.
+// Set it at loading: a change drops all the light traced so far. Each takes about 0.6 MB of memory on the graphics
+// card; more than fit in one image are left out, with a line on stderr. False, and nothing changed, on bad input.
+bool gly_set_lamp_limit(struct GlyApp *app,
+                        uint32_t n);
+
+// Replaces the lights besides the lantern with these `n`; 0 puts them all out. Those that matter most to the view are
+// obeyed, as many as `gly_set_lamp_limit` says. False, and nothing changed, on bad input.
 bool gly_set_lamps(struct GlyApp *app,
                    const struct GlyLamp *lamps,
                    size_t n);

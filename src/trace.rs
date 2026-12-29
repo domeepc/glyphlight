@@ -1276,7 +1276,7 @@ impl Light {
         shade.fill_cast(figures, smoke, self.cast_centre(centre.truncate()), plane);
         let lit = (lantern.1 > 0.0).then_some((0, lantern.0, LANTERN_FAR));
         let lights: Vec<_> = lit.into_iter().chain(self.lamps.stand()).collect();
-        shade.fill_veils(smoke, &lights, 1 + super::lamps::MOST);
+        shade.fill_veils(smoke, &lights, 1 + self.lamps.most());
         self.shade = shade;
     }
 

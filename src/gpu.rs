@@ -44,6 +44,18 @@ fn chosen(asked: Option<&str>, renderer: &str) -> bool {
     }
 }
 
+/// The longest side an image may have.
+pub(super) fn max_texture() -> u32 {
+    #[cfg(target_os = "macos")]
+    return 16384;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut most = 0;
+        unsafe { gl::glGetIntegerv(gl::GL_MAX_TEXTURE_SIZE, &mut most) };
+        most as u32
+    }
+}
+
 pub(super) fn wanted() -> bool {
     #[cfg(target_os = "macos")]
     let renderer = String::new();
@@ -259,17 +271,10 @@ impl Gpu {
         targets: [TextureId; 3],
         sheet: Sheet,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "macos")]
-        let most_rows: u32 = 16384;
-        #[cfg(not(target_os = "macos"))]
-        let most_rows = {
-            let mut most = 0;
-            unsafe { gl::glGetIntegerv(gl::GL_MAX_TEXTURE_SIZE, &mut most) };
-            if (most as u32) < HITS.x {
-                return Err(format!("textures go only to {most} texels a side"));
-            }
-            most as u32
-        };
+        let most_rows = max_texture();
+        if most_rows < HITS.x {
+            return Err(format!("textures go only to {most_rows} texels a side"));
+        }
         let mut pipeline = |name: &str, color_write| -> Result<Pipeline, String> {
             let shader = try_shader(ctx, name)?;
             Ok(ctx.new_pipeline(
@@ -325,6 +330,14 @@ impl Gpu {
             }
         }
         Ok(new)
+    }
+
+    /// Takes the renderer's new `u_lantern`, and lets go of the old one, with its pass.
+    pub(super) fn relantern(&mut self, ctx: &mut Context, image: TextureId, sheet: Sheet) {
+        // The new one first, or miniquad would think the old one still bound.
+        let pass = ctx.new_render_pass(image, None);
+        ctx.delete_render_pass(std::mem::replace(&mut self.lantern, pass));
+        (self.images[0], self.sheet) = (image, sheet);
     }
 
     /// Lets go of the last world.

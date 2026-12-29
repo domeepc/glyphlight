@@ -130,6 +130,12 @@ impl Shade {
         self.base as f32 * AIR_STEP
     }
 
+    /// The next `fill_cast` and `fill_veils` send everything, for an image that holds nothing yet.
+    pub fn resend(&mut self) {
+        self.marked.clear();
+        self.veiled.clear();
+    }
+
     /// Has the air near a box looked at again.
     pub fn stale(&mut self, lo: Vec2, hi: Vec2) {
         for column in &mut self.columns {

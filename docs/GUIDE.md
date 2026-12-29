@@ -204,6 +204,7 @@ give the same picture but for a letter here and there; only `cpu` gives the same
 | `shafts` | 0.0 | The great light seen in dust, and lamps glowing in the air; 1 is usual, at most 4 |
 | `glow_light` | 1.0 | Light that every `Glow` surface gives off, 0 to 8; 0 is none, see below |
 | `open` | none | A hole looked through into a hall, see below |
+| `lamps` | 6 | Lamps obeyed at once, see below. Set it at loading: a change drops all the light traced so far |
 | `plants` | off | Plants answer the wind's direction and are trodden down, see below |
 | `shadows` | off | Shadows answer the light, softer the farther they fall, and corners are darker, see below |
 
@@ -334,10 +335,17 @@ moon falls on through a door lights what is round it, and snow and rain know a r
 frames as the camera moves. Make outer walls and roofs a unit or more thick, or light is seen to seep through them.
 
 `app.renderer.lamps` are lights besides the lantern, each `Lamp { at, radius, color }`: the radius up to 32, the colour
-what a surface right at it gets (the lantern's is 2.3, 1.38, 0.6). Set them anew each frame or leave them. The six that
-matter most to the view are obeyed; one that gives way fades over a third of a second. A lamp that stays put is traced
-once; flicker it by its colour or radius, not its place. Figures throw shadows from the lamps near them, except from one
-they hold, within 0.7 of it. Do not shut a lamp inside a solid: its own model is ignored only within 0.4.
+what a surface right at it gets (the lantern's is 2.3, 1.38, 0.6). Set them anew each frame or leave them. Those that
+matter most to the view are obeyed, `look.lamps` of them: six unless set; one that gives way fades over a third of a
+second. A lamp that stays put is traced once; flicker it by its colour or radius, not its place. Figures throw shadows
+from the lamps near them, except from one they hold, within 0.7 of it. Do not shut a lamp inside a solid: its own model
+is ignored only within 0.4.
+
+For more than six, raise `look.lamps` once, at loading (`gly_set_lamp_limit` from C): a change drops all the light traced
+so far. Each takes about 0.6 MB of memory on the graphics card, and more without one; what does not fit in one image is
+left out, with a line on stderr. No more than 6 have their maps brought up to date in a frame, so the rest take turns:
+after a cut the nearest 6 are lit at once and the others fade in as theirs are done, and where many move or have figures
+near them, each is renewed every few frames.
 
 Every surface of `Material::Glow` that is not black casts its own colour on what is round it, scenery, chunks and
 figures in `layers` alike; how strongly is `look.glow_light`. It is traced with the bounced light, so:
@@ -515,8 +523,8 @@ start for one of your own: `shape`, `rate`, `life`, `velocity`, `spread`, `lift`
 
 - What `glows` shines and has a halo. The rest is lit where it hangs and lies in shadow there, so dust is seen in a
   shaft of light. With `look.shadows`, `thick` smoke throws a soft shadow.
-- `lamp` is one light for the whole emitter, that flickers with it and stays put while it does. Six lamps are obeyed at
-  a time: give `light` to the fire, not to its sparks.
+- `lamp` is one light for the whole emitter, that flickers with it and stays put while it does. As many lamps as `look.lamps`
+  says are obeyed at a time, six unless set: give `light` to the fire, not to its sparks.
 - `meets` says what becomes of one that meets something: `Dies`, `Lies` or `Bounces`. `Renderer::meets` knows the static
   world, the ground at height 0 (with `look.heights`, its triangles) and water, not figures or bodies.
 - An emitter holds `most` particles, at most 5000. Step it for a few seconds before it is first seen, or the smoke has
