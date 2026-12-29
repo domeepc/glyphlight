@@ -1,8 +1,9 @@
-//! Fur, grown from solids a batch already holds, and long hair that swings. Both are thin solids of their own, so they
-//! are lit and written in characters like everything else.
+//! Fur and scales, grown from solids a batch already holds, and long hair that swings. All are thin solids of their
+//! own, so they are lit and written in characters like everything else.
 use crate::mesh::{Batch, Material, Vertex};
 use crate::rand::{Rng, noise};
-use glam::{Quat, Vec2, Vec3, vec2, vec3};
+use glam::{IVec3, Quat, Vec2, Vec3, ivec3, vec2, vec3};
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
@@ -50,12 +51,7 @@ impl Batch {
     /// A tuft keeps its place on its triangle, so the coat of a thing modelled again each frame moves with it as
     /// long as it is made of the same shapes in the same order.
     pub fn fur(&mut self, from: usize, fur: &Fur) {
-        let skin: Vec<[Vertex; 3]> = self.indices[from.min(self.indices.len())..]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|t| t.map(|i| self.vertices[i as usize]))
-            .collect();
+        let skin = triangles(self, from);
         let first = self.indices.len();
         for (t, [a, b, c]) in skin.into_iter().enumerate() {
             let area = area(&[a, b, c]);
@@ -63,9 +59,7 @@ impl Batch {
             if a.color == Vec3::ZERO || area < 1e-9 {
                 continue;
             }
-            let mut rng = Rng::new(t as u32 + 1);
-            // The first numbers of neighbouring seeds are alike.
-            (0..3).for_each(|_| _ = rng.unit());
+            let mut rng = seeded(t as u32 + 1);
             // The last tuft is only partly grown, so that none pops up when a limb stretches a little.
             let count = area * fur.density + rng.unit() - 0.5;
             for i in 0..count.ceil().max(0.0) as usize {
@@ -101,12 +95,19 @@ impl Batch {
         self.indices[from..].as_chunks::<3>().0.iter().map(|t| area(&t.map(corner))).sum::<f32>() * fur.density
     }
 
-    /// A three-sided thread through `path`, coloured from `root` to `tip`. It takes its light mostly as the body it
-    /// grows on does: by its own sides, thin as it is, it would only glitter.
+    /// A thread through `path`, coloured from `root` to `tip`. It takes its light mostly as the body it grows on does:
+    /// by its own sides, thin as it is, it would only glitter.
     fn strand(&mut self, path: &[Joint], root: Vec3, tip: Vec3, material: f32) {
+        let last = (path.len() - 1) as f32;
+        self.blade(path, |i| root.lerp(tip, i as f32 / last), material, 1.0, 0.45);
+    }
+
+    /// Three-sided, with a ridge on its outer side. `flat` is how thick it is to its width, and `round` how far its own
+    /// form shows in its light.
+    fn blade(&mut self, path: &[Joint], color: impl Fn(usize) -> Vec3, material: f32, flat: f32, round: f32) {
         const SIDES: usize = 3;
         static ROUND: LazyLock<[Vec2; SIDES + 1]> =
-            LazyLock::new(|| std::array::from_fn(|s| Vec2::from_angle(s as f32 / SIDES as f32 * TAU)));
+            LazyLock::new(|| std::array::from_fn(|s| Vec2::from_angle((s as f32 / SIDES as f32 + 0.25) * TAU)));
         let rounds = &*ROUND;
         let (base, last) = (self.vertices.len(), path.len() - 1);
         for (i, &(at, radius, out)) in path.iter().enumerate() {
@@ -114,10 +115,10 @@ impl Batch {
             let u = dir.cross(out).try_normalize().unwrap_or_else(|| dir.any_orthonormal_vector());
             let v = u.cross(dir);
             // Never pure black, which is a painted shadow.
-            let color = root.lerp(tip, i as f32 / last as f32).max(Vec3::splat(0.004));
-            for round in rounds {
-                let to = u * round.x + v * round.y;
-                let normal = (out + to * 0.45).normalize_or(out);
+            let color = color(i).max(Vec3::splat(0.004));
+            for side in rounds {
+                let to = u * side.x + v * side.y * flat;
+                let normal = (out + (u * side.x + v * side.y) * round).normalize_or(out);
                 self.vertices.push(Vertex { pos: at + to * radius, normal, color, material });
             }
         }
@@ -125,8 +126,413 @@ impl Batch {
     }
 }
 
+/// The triangles from the index `from` on.
+fn triangles(b: &Batch, from: usize) -> Vec<[Vertex; 3]> {
+    let ids = &b.indices[from.min(b.indices.len())..];
+    ids.as_chunks::<3>().0.iter().map(|t| t.map(|i| b.vertices[i as usize])).collect()
+}
+
+/// The first numbers of neighbouring seeds are alike, so they are thrown away.
+fn seeded(seed: u32) -> Rng {
+    let mut rng = Rng::new(seed);
+    (0..3).for_each(|_| _ = rng.unit());
+    rng
+}
+
 fn area([a, b, c]: &[Vertex; 3]) -> f32 {
     (b.pos - a.pos).cross(c.pos - a.pos).length() * 0.5
+}
+
+/// What a `Coat` is made of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// Locks of strands, with longer guard hairs among them, over a darkened skin.
+    Hair,
+    /// Overlapping rows of scales, as of a fish or a dragon: `Fur::length` long and `Fur::thick` wide, their tips
+    /// towards `Fur::lie`. They are stiff, and `density` and `unkempt` mean nothing to them.
+    Scales,
+}
+
+/// Strands to a lock.
+const LOCK: f32 = 16.0;
+
+/// A strand's place on the shape it was planted on: a triangle, where in it, and all else in terms of that triangle,
+/// so that it follows however the shape is bent.
+struct Root {
+    face: u32,
+    /// In the triangle's two sides from its first corner, as is `comb`, the way it lies.
+    at: Vec2,
+    comb: Vec2,
+    /// Along the comb, across it and out.
+    astray: Vec3,
+    long: f32,
+    shade: f32,
+    /// Its lock, and where it stands in that: along and across, 1 at the rim.
+    lock: u32,
+    aside: Vec2,
+}
+
+/// The tip of a lock, which lags behind.
+struct Tip {
+    root: u32,
+    at: Vec3,
+    speed: Vec3,
+    /// Where it would have hung as of the last frame.
+    rest: Vec3,
+}
+
+/// Where a root now is.
+struct Seat {
+    at: Vec3,
+    out: Vec3,
+    along: Vec3,
+    across: Vec3,
+    lean: f32,
+    color: Vec3,
+}
+
+impl Root {
+    fn seat(&self, [a, b, c]: &[Vertex; 3]) -> Seat {
+        let on = |a: Vec3, b: Vec3, c: Vec3| a + (b - a) * self.at.x + (c - a) * self.at.y;
+        let out = on(a.normal, b.normal, c.normal).normalize_or(Vec3::Z);
+        let comb = (b.pos - a.pos) * self.comb.x + (c.pos - a.pos) * self.comb.y;
+        let flat = comb - out * comb.dot(out);
+        let along = flat.try_normalize().unwrap_or_else(|| out.any_orthonormal_vector());
+        let (at, color) = (on(a.pos, b.pos, c.pos), on(a.color, b.color, c.color));
+        Seat { at, out, along, across: out.cross(along), lean: flat.length(), color }
+    }
+}
+
+/// `v`, laid into the triangle, in terms of its two sides.
+fn sides_of(v: Vec3, [a, b, c]: &[Vertex; 3]) -> Vec2 {
+    let (e, f) = (b.pos - a.pos, c.pos - a.pos);
+    let (ee, ef, ff, ve, vf) = (e.dot(e), e.dot(f), f.dot(f), v.dot(e), v.dot(f));
+    let det = (ee * ff - ef * ef).max(1e-20);
+    vec2(ve * ff - vf * ef, vf * ee - ve * ef) / det
+}
+
+/// Pure black is a painted shadow, and nothing grows on it.
+fn bare(t: &[Vertex; 3]) -> bool {
+    t[0].color == Vec3::ZERO || area(t) < 1e-9
+}
+
+/// The way scales point, how wide they are and how far one row is from the next.
+fn scaled(fur: &Fur) -> (Vec3, f32, f32) {
+    (fur.lie.normalize_or(Vec3::NEG_Z), fur.thick, fur.length * 0.55)
+}
+
+/// A triangle's corners counted in rows along `lie`, and the first and last row that cross it.
+fn rows(t: &[Vertex; 3], lie: Vec3, pitch: f32) -> ([f32; 3], f32, f32) {
+    let s = t.map(|v| v.pos.dot(lie) / pitch);
+    (s, s[0].min(s[1]).min(s[2]).ceil(), s[0].max(s[1]).max(s[2]).floor())
+}
+
+/// Where the row `r` crosses a triangle.
+fn cut(t: &[Vertex; 3], s: [f32; 3], r: f32) -> Option<(Vec3, Vec3)> {
+    let mut ends = [(0, 1), (1, 2), (2, 0)].into_iter().filter(|&(i, j)| (s[i] < r) != (s[j] < r)).map(|(i, j)| {
+        // The same point from both of the triangles that share a side.
+        let (i, j) = if s[i] < s[j] { (i, j) } else { (j, i) };
+        t[i].pos.lerp(t[j].pos, (r - s[i]) / (s[j] - s[i]))
+    });
+    Some((ends.next()?, ends.next()?))
+}
+
+/// Whether a `Coat` planted like this would have more than `most` strands or scales, or cross its triangles with more
+/// than `most` rows of scales: for what trusts nobody.
+pub(crate) fn exceeds(b: &Batch, from: usize, fur: &Fur, kind: Kind, most: f32) -> bool {
+    if kind == Kind::Hair {
+        return b.tufts(from, fur) > most;
+    }
+    let (lie, wide, pitch) = scaled(fur);
+    if wide <= 0.0 || pitch <= 0.0 {
+        return false;
+    }
+    let mut skin = triangles(b, from);
+    skin.retain(|t| !bare(t));
+    let crossed = |t: &[Vertex; 3]| {
+        let (_, lo, hi) = rows(t, lie, pitch);
+        (hi - lo + 1.0).max(0.0)
+    };
+    // Counted before any is walked, which could take for ever.
+    if skin.iter().map(crossed).sum::<f32>() > most {
+        return true;
+    }
+    let long = skin.iter().map(|t| {
+        let (s, lo, hi) = rows(t, lie, pitch);
+        (lo as i32..=hi as i32).filter_map(|r| cut(t, s, r as f32)).map(|(p, q)| p.distance(q)).sum::<f32>()
+    });
+    long.sum::<f32>() / wide > most
+}
+
+/// Fur made of strands, or scales: planted once on a shape and kept, so that every strand stays where it grows however
+/// the shape is bent, and fur swings behind as it moves. One belongs to one body, or better one to each limb, each
+/// combed its own way. Unlike `Batch::fur`, `Fur::wind` and `Fur::time` are not used: `grow` is told both.
+pub struct Coat {
+    /// `lie` and `density` are taken at planting; the rest may be changed at any time.
+    pub fur: Fur,
+    /// How far the strands of a lock draw together at the tips, 0 to 1.
+    pub clump: f32,
+    kind: Kind,
+    /// Triangles of the shape it was planted on.
+    faces: usize,
+    roots: Vec<Root>,
+    tips: Vec<Tip>,
+    lock_size: f32,
+    started: bool,
+    time: f32,
+}
+
+impl Coat {
+    /// Plants a coat on every triangle from the index `from` on, the shape at rest: `fur.lie` is meant for it as it is now.
+    pub fn new(b: &Batch, from: usize, fur: Fur, kind: Kind) -> Self {
+        let skin = triangles(b, from);
+        let mut coat = Self {
+            fur,
+            clump: 0.85,
+            kind,
+            faces: skin.len(),
+            roots: vec![],
+            tips: vec![],
+            lock_size: 0.0,
+            started: false,
+            time: 0.0,
+        };
+        match kind {
+            Kind::Hair => coat.sow(&skin),
+            Kind::Scales => coat.tile(&skin),
+        }
+        coat
+    }
+
+    fn sow(&mut self, skin: &[[Vertex; 3]]) {
+        let fur = self.fur;
+        self.lock_size = (LOCK / fur.density.max(1.0)).sqrt();
+        for (n, t) in skin.iter().enumerate().filter(|(_, t)| !bare(t)) {
+            let mut rng = seeded(n as u32 + 1);
+            for _ in 0..(area(t) * fur.density + rng.unit()) as usize {
+                let (mut u, mut v) = (rng.unit(), rng.unit());
+                if u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                let astray = vec3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
+                // Guard hairs stand over the rest, longer and lighter.
+                let guard = rng.unit() < 0.12;
+                let long = if guard { rng.range(1.2, 1.5) } else { rng.range(0.6, 1.05) };
+                let shade = rng.range(0.85, 1.1) * if guard { 1.25 } else { 1.0 };
+                let (at, comb) = (vec2(u, v), sides_of(fur.lie, t));
+                self.roots.push(Root { face: n as u32, at, comb, astray, long, shade, lock: 0, aside: Vec2::ZERO });
+            }
+        }
+        // Each lock gathers round one strand; the rest go to the nearest, looked for in a grid.
+        let seats: Vec<Seat> = self.roots.iter().map(|r| r.seat(&skin[r.face as usize])).collect();
+        let cell = |p: Vec3| (p / self.lock_size / 1.5).floor().as_ivec3();
+        let mut near: HashMap<IVec3, Vec<u32>> = HashMap::new();
+        let found = |tips: &mut Vec<Tip>, near: &mut HashMap<IVec3, Vec<u32>>, i: usize| {
+            near.entry(cell(seats[i].at)).or_default().push(tips.len() as u32);
+            tips.push(Tip { root: i as u32, at: Vec3::ZERO, speed: Vec3::ZERO, rest: Vec3::ZERO });
+        };
+        let mut rng = seeded(77);
+        for i in 0..seats.len() {
+            if rng.unit() < 1.0 / LOCK {
+                found(&mut self.tips, &mut near, i);
+            }
+        }
+        for (i, root) in self.roots.iter_mut().enumerate() {
+            let (seat, c) = (&seats[i], cell(seats[i].at));
+            let mut best = (f32::MAX, None);
+            for n in 0..27 {
+                let beside = c.wrapping_add(ivec3(n % 3, n / 3 % 3, n / 9) - 1);
+                for &l in near.get(&beside).into_iter().flatten() {
+                    let other = &seats[self.tips[l as usize].root as usize];
+                    let off = other.at - seat.at;
+                    // A lock is longer along the comb than across, and does not reach round to the other side.
+                    let d = off.length_squared() + 3.0 * off.dot(seat.across).powi(2);
+                    if d < best.0 && other.out.dot(seat.out) >= 0.3 {
+                        best = (d, Some(l));
+                    }
+                }
+            }
+            let Some(lock) = best.1 else {
+                root.lock = self.tips.len() as u32;
+                found(&mut self.tips, &mut near, i);
+                continue;
+            };
+            root.lock = lock;
+            let off = seat.at - seats[self.tips[lock as usize].root as usize].at;
+            root.aside = vec2(off.dot(seat.along) * 0.7, off.dot(seat.across) * 1.6) / self.lock_size;
+        }
+    }
+
+    /// Rows of scales: each a cut through the shape square to the comb, walked round, every other one half a scale on.
+    // shortcut: where the surface faces along the comb, as at a snout or a tail's end, the rows spread out; comb such a
+    // part its own way, or cut by the surface's own lengths when that shows.
+    fn tile(&mut self, skin: &[[Vertex; 3]]) {
+        let (lie, wide, pitch) = scaled(&self.fur);
+        if wide <= 0.0 || pitch <= 0.0 {
+            return;
+        }
+        let key = |p: Vec3| (p * 1e4).round().as_ivec3();
+        let mut cuts_of: BTreeMap<i32, Vec<(usize, Vec3, Vec3)>> = BTreeMap::new();
+        for (n, t) in skin.iter().enumerate().filter(|(_, t)| !bare(t)) {
+            let (s, lo, hi) = rows(t, lie, pitch);
+            for row in lo as i32..=hi as i32 {
+                if let Some((p, q)) = cut(t, s, row as f32) {
+                    cuts_of.entry(row).or_default().push((n, p, q));
+                }
+            }
+        }
+        let top = (Vec3::Z - lie * lie.z).try_normalize().unwrap_or(Vec3::X);
+        for (row, cuts) in cuts_of {
+            let mut ends: HashMap<IVec3, Vec<usize>> = HashMap::new();
+            for (i, &(_, p, q)) in cuts.iter().enumerate() {
+                for e in [p, q] {
+                    ends.entry(key(e)).or_default().push(i);
+                }
+            }
+            let mut used = vec![false; cuts.len()];
+            // From the top, so that rows line up.
+            let mut order: Vec<usize> = (0..cuts.len()).collect();
+            order.sort_by(|&a, &b| cuts[b].1.dot(top).total_cmp(&cuts[a].1.dot(top)));
+            for first in order {
+                if used[first] {
+                    continue;
+                }
+                used[first] = true;
+                let mut chain = vec![cuts[first]];
+                let mut end = cuts[first].2;
+                while let Some(&i) = ends[&key(end)].iter().find(|&&i| !used[i]) {
+                    used[i] = true;
+                    let (n, p, q) = cuts[i];
+                    let (p, q) = if key(p) == key(end) { (p, q) } else { (q, p) };
+                    chain.push((n, p, q));
+                    end = q;
+                }
+                let total: f32 = chain.iter().map(|c| c.1.distance(c.2)).sum();
+                let step = total / (total / wide).round().max(1.0);
+                let mut next = step * if row % 2 == 0 { 0.25 } else { 0.75 };
+                let mut past = 0.0;
+                for (n, p, q) in chain {
+                    let long = p.distance(q);
+                    while next < past + long {
+                        let t = &skin[n];
+                        let at = p.lerp(q, (next - past) / long.max(1e-9));
+                        let mut rng = seeded((row as u32).wrapping_mul(7919) ^ (next * 1e3) as u32);
+                        self.roots.push(Root {
+                            face: n as u32,
+                            at: sides_of(at - t[0].pos, t),
+                            comb: sides_of(lie, t),
+                            astray: Vec3::ZERO,
+                            long: 1.0,
+                            shade: rng.range(0.8, 1.15),
+                            lock: 0,
+                            aside: Vec2::ZERO,
+                        });
+                        next += step;
+                    }
+                    past += long;
+                }
+            }
+        }
+    }
+
+    /// Grows the coat on the shape as it now is, after `dt` more seconds in a `wind`: call it each frame, on the shape
+    /// modelled anew from the index `from` on, from the same shapes in the same order as at planting, however they are
+    /// bent. False, and nothing added, if the batch holds fewer triangles from there. It darkens the colours of the
+    /// shape itself, which under fur is the undercoat.
+    pub fn grow(&mut self, b: &mut Batch, from: usize, dt: f32, wind: Vec3) -> bool {
+        let Some(ids) = b.indices.get(from..).and_then(|i| i.get(..self.faces * 3)) else { return false };
+        let mut ids = ids.to_vec();
+        let mut skin = triangles(b, from);
+        skin.truncate(self.faces);
+        let (first, start) = (b.indices.len(), b.vertices.len());
+        match self.kind {
+            Kind::Hair => self.comb(b, &skin, dt, wind),
+            Kind::Scales => self.lay(b, &skin),
+        }
+        b.shadowless.push(first..b.indices.len());
+        // Little light gets down between the strands. Not if the coat came to nothing, and so is to be taken back.
+        if self.kind == Kind::Hair && b.vertices[start..].iter().all(|v| v.pos.is_finite()) {
+            ids.sort_unstable();
+            ids.dedup();
+            for i in ids {
+                b.vertices[i as usize].color *= self.fur.root * 0.6;
+            }
+        }
+        true
+    }
+
+    fn lay(&self, b: &mut Batch, skin: &[[Vertex; 3]]) {
+        let fur = &self.fur;
+        let w = fur.thick * 0.62;
+        // The end that shows runs from dark to light, to a dark rim.
+        let tones = [fur.root, fur.root, fur.tip, fur.tip * 0.6];
+        for r in &self.roots {
+            let t = &skin[r.face as usize];
+            let s = r.seat(t);
+            let (color, dir) = (s.color * r.shade, (s.along + s.out * 0.22).normalize_or(s.out));
+            let p = s.at + s.out * fur.thick * 0.04;
+            let joint = |along: f32, radius: f32| (p + dir * fur.length * along, radius, s.out);
+            let path = [joint(0.0, w * 0.8), joint(0.55, w), joint(0.85, w * 0.6), joint(1.0, 0.0)];
+            b.blade(&path, |i| color * tones[i], t[0].material, 0.3, 0.7);
+        }
+    }
+
+    fn comb(&mut self, b: &mut Batch, skin: &[[Vertex; 3]], dt: f32, wind: Vec3) {
+        let (fur, roots) = (self.fur, &self.roots);
+        // Where the tips of the locks would hang, each after its own.
+        let lying = |s: &Seat| (s.out * 0.55 + s.along * s.lean).normalize_or(s.out) * fur.length;
+        let dt = dt.clamp(0.0, 0.1);
+        let steps = (dt / STEP).ceil().max(1.0);
+        let h = dt / steps;
+        let drifts: Vec<Vec3> = self
+            .tips
+            .iter_mut()
+            .map(|tip| {
+                let r = &roots[tip.root as usize];
+                let s = r.seat(&skin[r.face as usize]);
+                let rest = s.at + lying(&s);
+                // Put down at rest at first, and after a jump as in a cut to another place.
+                if !self.started || tip.rest.distance(rest) > 1.0f32.max(fur.length * 3.0) {
+                    (tip.at, tip.speed, tip.rest) = (rest, Vec3::ZERO, rest);
+                }
+                for n in 1..=steps as usize {
+                    let time = self.time + h * n as f32;
+                    let gust = 0.3 + 1.4 * noise(vec2(time * 1.7, s.at.x + s.at.y) + s.at.z);
+                    let goal = tip.rest.lerp(rest, n as f32 / steps);
+                    let pull = (goal - tip.at) * 260.0 + Vec3::NEG_Z * GRAVITY * 0.3 + wind * gust * 9.0 * fur.length;
+                    tip.speed += (pull - tip.speed * 16.0) * h;
+                    tip.at += tip.speed * h;
+                }
+                tip.rest = rest;
+                // Never into the skin.
+                let off = (tip.at - rest).clamp_length_max(fur.length * 0.8);
+                off - s.out * off.dot(s.out).min(0.0)
+            })
+            .collect();
+        (self.started, self.time) = (true, self.time + dt);
+        for r in roots {
+            let t = &skin[r.face as usize];
+            let s = r.seat(t);
+            let astray = (s.along * r.astray.x + s.across * r.astray.y + s.out * r.astray.z.abs()) * fur.unkempt;
+            let long = fur.length * r.long;
+            let up = (s.out + s.along * s.lean * 0.5 + astray * 0.5).normalize_or(s.out);
+            let over = (s.out * 0.4 + s.along * s.lean + astray).normalize_or(s.out);
+            // Drawn together towards the tip of its lock.
+            let gather = -(s.across * r.aside.y / 1.6 + s.along * r.aside.x * 0.4) * self.lock_size * self.clump;
+            let drift = drifts[r.lock as usize];
+            let mid = s.at + up * long * 0.45 + gather * 0.4 + drift * 0.3;
+            let end = mid + over * long * 0.55 + gather * 0.6 + drift * 0.7;
+            // A lock is lit as the round thing it is, and dark where it meets the next.
+            let rim = r.aside.length().min(1.2);
+            let side = (s.across * r.aside.y + s.along * r.aside.x * 0.6) * 0.9 * self.clump;
+            let round = (s.out + side).normalize_or(s.out);
+            let dark = 1.0 - 0.6 * self.clump * rim * rim;
+            let color = s.color * r.shade * seeded(r.lock * 7 + 3).range(0.8, 1.15);
+            let w = fur.thick * 0.5;
+            let path = [(s.at, w, round), (mid, w * 0.8, round), (end, 0.0, round)];
+            b.strand(&path, color * fur.root * dark, color * fur.tip * (0.5 + 0.5 * dark), t[0].material);
+        }
+    }
 }
 
 /// Points along a lock, the root included.
@@ -223,8 +629,8 @@ impl Hair {
         // A curl needs more points than the lock it winds about: some six to a turn.
         let rows = if self.curl > 0.0 { JOINTS.max((self.length * COILS) as usize).min(64) } else { JOINTS };
         for (i, lock) in self.locks.iter().enumerate() {
-            let mut rng = Rng::new(i as u32 + 1);
-            (0..3).for_each(|_| _ = rng.unit());
+            let mut rng = seeded(i as u32 + 1);
+            let lock_shade = seeded(i as u32 * 7 + 3).range(0.75, 1.25);
             let out = turn * lock.out;
             let u = turn * lock.out.any_orthonormal_vector();
             let v = out.cross(u);
@@ -243,9 +649,14 @@ impl Hair {
                         let off = aside * (1.0 - 0.6 * t) * (1.0 - 0.6 * self.curl) + coil;
                         // It thins out to nothing.
                         let radius = self.thick * 0.5 * (1.0 - t.powi(3));
-                        (at + u * off.x + v * off.y, radius, (at - middle).normalize_or(out))
+                        // Lit as part of the round lock it is in.
+                        let rounded = (u * aside.x + v * aside.y) / self.spread.max(1e-4) * 0.8;
+                        let normal = ((at - middle).normalize_or(out) + rounded).normalize_or(out);
+                        (at + u * off.x + v * off.y, radius, normal)
                     })
                     .collect();
+                // Darker at the rim of its lock.
+                let shade = shade * lock_shade * (1.1 - 0.4 * (aside.length() / self.spread.max(1e-4)).powi(2));
                 b.strand(&path, root * shade, tip * shade, material as u8 as f32);
             }
         }
@@ -406,5 +817,114 @@ mod tests {
             hair.locks[0].at[JOINTS - 1]
         };
         assert!(sway(30).distance(sway(120)) < 0.05, "{} {}", sway(30), sway(120));
+    }
+
+    const COAT: Fur = Fur {
+        length: 0.12,
+        thick: 0.025,
+        density: 300.0,
+        lie: Vec3::NEG_Z,
+        unkempt: 0.2,
+        root: Vec3::splat(0.7),
+        tip: Vec3::splat(1.25),
+        wind: Vec3::ZERO,
+        time: 0.0,
+    };
+
+    /// A ball moved by `to`, and the coat it grows in one step.
+    fn grown(coat: &mut Coat, to: Vec3, dt: f32) -> Vec<Vertex> {
+        let mut b = ball(1.0);
+        b.vertices.iter_mut().for_each(|v| v.pos += to);
+        let bare = b.vertices.len();
+        assert!(coat.grow(&mut b, 0, dt, Vec3::ZERO));
+        b.vertices.split_off(bare)
+    }
+
+    #[test]
+    fn a_kept_coat_is_the_same_for_the_same_shape_and_keeps_its_roots_as_it_turns() {
+        for kind in [Kind::Hair, Kind::Scales] {
+            let fur = Fur { thick: 0.15, length: 0.22, ..COAT };
+            let plant = || Coat::new(&ball(1.0), 0, fur, kind);
+            let (mut one, mut two) = (plant(), plant());
+            let still = grown(&mut one, Vec3::ZERO, 0.0);
+            assert!(
+                still.len() > 1000 && still.iter().zip(grown(&mut two, Vec3::ZERO, 0.0)).all(|(a, b)| a.pos == b.pos)
+            );
+            let turn = Quat::from_rotation_x(1.0);
+            let turned = |mut b: Batch| {
+                b.vertices.iter_mut().for_each(|v| (v.pos, v.normal) = (turn * v.pos, turn * v.normal));
+                b
+            };
+            let mut b = turned(ball(1.0));
+            let bare = b.vertices.len();
+            assert!(plant().grow(&mut b, 0, 0.0, Vec3::ZERO));
+            // The first ring of a thread is its root.
+            let each = (still.len()) / one.roots.len();
+            let root = |v: &[Vertex]| (v[0].pos + v[1].pos + v[2].pos) / 3.0;
+            let (still, bent) = (still.chunks(each), b.vertices[bare..].chunks(each));
+            // A scale stands a hair off the skin, and its flat ring is not centred on its path.
+            assert!(still.zip(bent).all(|(a, b)| (turn * root(a)).distance(root(b)) < 0.02), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_coat_lags_then_settles_alike_at_any_frame_rate() {
+        let run = |rate: usize| {
+            let mut coat = Coat::new(&ball(1.0), 0, COAT, Kind::Hair);
+            grown(&mut coat, Vec3::ZERO, 0.0);
+            // Carried along for half a second, then held.
+            (1..=rate / 2)
+                .for_each(|n| _ = grown(&mut coat, Vec3::X * 2.0 * n as f32 / rate as f32, 1.0 / rate as f32));
+            let moving = coat.tips[0].at - coat.tips[0].rest;
+            (0..rate * 2).for_each(|_| _ = grown(&mut coat, Vec3::X, 1.0 / rate as f32));
+            (moving, coat.tips[0].at - coat.tips[0].rest)
+        };
+        let (slow, fast) = (run(30), run(120));
+        // At rest gravity alone holds it off, by a hundredth.
+        assert!(slow.0.x < -0.05 && slow.1.length() < 0.02, "{slow:?}");
+        assert!(slow.0.distance(fast.0) < 0.02 && slow.1.distance(fast.1) < 0.005, "{slow:?} {fast:?}");
+    }
+
+    #[test]
+    fn scales_stand_evenly_in_rows_and_black_grows_nothing() {
+        let fur = Fur { thick: 0.15, length: 0.22, ..COAT };
+        let shape = ball(1.0);
+        let coat = Coat::new(&shape, 0, fur, Kind::Scales);
+        let skin = triangles(&shape, 0);
+        let at: Vec<Vec3> = coat.roots.iter().map(|r| r.seat(&skin[r.face as usize]).at).collect();
+        // The row round the middle of the ball, in order of angle.
+        let pitch = 0.55 * 0.22;
+        let mut round: Vec<f32> = at.iter().filter(|p| p.z.abs() < pitch / 4.0).map(|p| p.y.atan2(p.x)).collect();
+        round.sort_by(f32::total_cmp);
+        let gaps: Vec<f32> = round.windows(2).map(|w| w[1] - w[0]).collect();
+        let mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+        assert!(round.len() > 30 && gaps.iter().all(|g| (g - mean).abs() < mean * 0.15), "{gaps:?}");
+
+        let mut b = Batch::default();
+        b.blob(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ZERO, Material::Glow);
+        for kind in [Kind::Hair, Kind::Scales] {
+            let bare = b.vertices.len();
+            assert!(Coat::new(&b, 0, fur, kind).grow(&mut b, 0, 0.1, Vec3::X) && b.vertices.len() == bare);
+        }
+        // Fewer triangles than it was planted on.
+        let (mut coat, mut none) = (Coat::new(&shape, 0, COAT, Kind::Hair), Batch::default());
+        assert!(!coat.grow(&mut none, 0, 0.1, Vec3::ZERO) && !coat.grow(&mut ball(1.0), 3, 0.1, Vec3::ZERO));
+    }
+
+    #[test]
+    fn a_coat_darkens_the_skin_beneath_and_a_strand_alone_is_a_lock_of_its_own() {
+        let mut b = ball(1.0);
+        let bare = b.vertices.len();
+        // Too sparse for any to have been made a lock's middle by chance.
+        let mut coat = Coat::new(&b, 0, Fur { density: 1.0, ..COAT }, Kind::Hair);
+        assert!(!coat.roots.is_empty() && coat.roots.iter().all(|r| (r.lock as usize) < coat.tips.len()));
+        assert!(
+            coat.roots
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.aside == Vec2::ZERO || coat.tips[r.lock as usize].root != i as u32)
+        );
+        assert!(coat.grow(&mut b, 0, 0.0, Vec3::ZERO));
+        assert!(b.vertices[..bare].iter().all(|v| v.color.distance(COAT.root * 0.6) < 1e-6));
     }
 }
