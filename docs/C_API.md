@@ -93,6 +93,7 @@ ids are 64 bits wide.
 
 - You free what a `_new` function returns, once, with its `_free`. Freeing NULL does nothing.
 - Never free a sound or a physics world twice. This is not checked.
+- A `GlyFlight *` is yours from `gly_flight_load` until `gly_flight_free`. A freed one is refused.
 - `GlyApp *` and the batches of `gly_layer` are borrowed. They are good only inside the callback. Never free a layer.
 - Everything you pass in is copied. You may free or change it right after the call.
 
@@ -144,6 +145,12 @@ ids are 64 bits wide.
 | | `gly_project` | World point to window pixels |
 | | `gly_set_turn` | Turns the view about the vertical, in radians |
 | | `gly_fade` | How much of a chunk of the world is drawn, 0 to 1 |
+| Camera flights | `gly_flight_load` | Reads a flight held in memory, as the editor saves it (see the guide) |
+| | `gly_flight_free` | Frees it |
+| | `gly_flight_duration` | Seconds to its last key; -1 on a bad handle |
+| | `gly_flight_at` | Puts a scene's camera and the turn where the flight is at a time |
+| | `gly_edit_flight` | Opens the editor on a file, a new one if there is none |
+| | `gly_editing` | Whether the editor is open |
 | Batches | `gly_batch_new` | A new empty batch |
 | | `gly_batch_free` | Frees it |
 | | `gly_batch_clear` | Empties it |
@@ -251,6 +258,8 @@ Refused input includes:
   a weight outside 0.01 to 1000, a stiffness outside 0 to 60
 - a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
 - wind longer than 50
+- a flight whose text is not one (see the guide, "Camera flights"), and `gly_edit_flight` on such a file or while the
+  editor is open
 - a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
 - an emitter's `most` outside 1 to 5000, a life outside 0.01 to 600 seconds, or no characters
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
