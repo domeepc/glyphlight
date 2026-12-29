@@ -16,6 +16,7 @@ use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::particles::{self, Emitter, Meets};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Physics, Shape};
 use crate::plants::Plant;
+use crate::profile::STAGES;
 use crate::renderer::{Figures, GRAIN, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather};
 use crate::rig::{Place, Pose, Rig, Transform};
 use crate::text::{self, Face};
@@ -507,6 +508,28 @@ pub struct GlyEmitterDef {
     pub light_color: GlyVec3,
     /// No more than this many at a time, 1 to 5000.
     pub most: u32,
+}
+
+/// One stage of a frame, as `gly_profile` gives it.
+#[repr(C)]
+pub struct GlyStage {
+    /// NUL-terminated, and there for good.
+    pub name: *const c_char,
+    /// 0 the main thread, 1 the tracing thread (times are per trace), 2 the graphics card.
+    pub part: u32,
+    /// Smoothed milliseconds, -1 while never measured.
+    pub ms: f32,
+}
+
+/// What one switch of the look costs in milliseconds, as `gly_costs` gives it.
+#[repr(C)]
+pub struct GlyCost {
+    /// NUL-terminated, and there for good.
+    pub name: *const c_char,
+    /// The main thread's work, without the game and the wait for the light.
+    pub main: f32,
+    pub trace: f32,
+    pub gpu: f32,
 }
 
 type Checked<T = ()> = Result<T, &'static str>;
@@ -1132,6 +1155,67 @@ pub unsafe extern "C" fn gly_set_shadows(app: *mut App, on: bool) -> bool {
         let app = some(app)?;
         unsafe { (*app).renderer.look.shadows = on };
         Ok(())
+    })
+}
+
+/// Writes up to `n` of `all` to `out` and gives how many there are.
+unsafe fn list<T>(out: *mut T, n: usize, all: impl ExactSizeIterator<Item = T>) -> Checked<usize> {
+    let count = all.len();
+    if n > 0 && out.is_null() {
+        return Err("no room to write to");
+    }
+    for (i, item) in all.take(n).enumerate() {
+        unsafe { out.add(i).write(item) };
+    }
+    Ok(count)
+}
+
+/// Shows where each frame's time goes over the picture, and times the graphics card, from now on. Off at the start.
+/// False on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_profile(app: *mut App, on: bool) -> bool {
+    done("gly_set_profile", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.profile.on = on };
+        Ok(())
+    })
+}
+
+/// Writes up to `n` stages to `out` and gives how many there are: call with 0 to ask. 0 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_profile(app: *mut App, out: *mut GlyStage, n: usize) -> usize {
+    tried("gly_profile", 0, || {
+        let app = some(app)?;
+        let profile = unsafe { &(*app).renderer.profile };
+        let all = STAGES.iter().map(|&(stage, name, part)| GlyStage {
+            name: name.as_ptr(),
+            part: part as u32,
+            ms: profile.get(stage).unwrap_or(-1.0),
+        });
+        unsafe { list(out, n, all) }
+    })
+}
+
+/// Measures what each switch of the look now on costs: each is off for a while in turn, 90 frames a phase, twice as
+/// many phases as switches and one. False on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_compare(app: *mut App) -> bool {
+    done("gly_compare", || {
+        let app = some(app)?;
+        unsafe { (*app).renderer.profile.compare() };
+        Ok(())
+    })
+}
+
+/// Writes up to `n` findings of the last `gly_compare` to `out` and gives how many there are, 0 until it is done. 0 on
+/// bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_costs(app: *mut App, out: *mut GlyCost, n: usize) -> usize {
+    tried("gly_costs", 0, || {
+        let app = some(app)?;
+        let costs = unsafe { (*app).renderer.profile.costs() };
+        let all = costs.iter().map(|c| GlyCost { name: c.name.as_ptr(), main: c.main, trace: c.trace, gpu: c.gpu });
+        unsafe { list(out, n, all) }
     })
 }
 
@@ -3119,6 +3203,18 @@ mod tests {
             gly_rig_free(loaded);
             gly_batch_free(batch);
             gly_batch_free(out);
+        }
+    }
+
+    #[test]
+    fn the_profiler_refuses_no_app_and_no_room() {
+        unsafe {
+            assert!(!gly_set_profile(null_mut(), true) && !gly_compare(null_mut()));
+            assert_eq!(gly_profile(null_mut(), null_mut(), 0) + gly_costs(null_mut(), null_mut(), 0), 0);
+            assert!(list(null_mut(), 1, [1].into_iter()).is_err());
+            let mut two = [0, 0];
+            assert_eq!(list(two.as_mut_ptr(), 2, [1, 2, 3].into_iter()), Ok(3));
+            assert_eq!((list(null_mut(), 0, [1].into_iter()), two), (Ok(1), [1, 2]));
         }
     }
 }

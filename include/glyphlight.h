@@ -532,6 +532,26 @@ typedef struct GlyLamp {
   struct GlyVec3 color;
 } GlyLamp;
 
+// One stage of a frame, as `gly_profile` gives it.
+typedef struct GlyStage {
+  // NUL-terminated, and there for good.
+  const char *name;
+  // 0 the main thread, 1 the tracing thread (times are per trace), 2 the graphics card.
+  uint32_t part;
+  // Smoothed milliseconds, -1 while never measured.
+  float ms;
+} GlyStage;
+
+// What one switch of the look costs in milliseconds, as `gly_costs` gives it.
+typedef struct GlyCost {
+  // NUL-terminated, and there for good.
+  const char *name;
+  // The main thread's work, without the game and the wait for the light.
+  float main;
+  float trace;
+  float gpu;
+} GlyCost;
+
 // One character of the cursor, see `gly_set_cursor`.
 typedef struct GlyCursorGlyph {
   // Where its middle lies from the pointer, in window pixels, y up.
@@ -864,6 +884,26 @@ bool gly_set_plants(struct GlyApp *app,
 // the painted shadow, is then left out. Off at the start. False, and nothing changed, on bad input.
 bool gly_set_shadows(struct GlyApp *app,
                      bool on);
+
+// Shows where each frame's time goes over the picture, and times the graphics card, from now on. Off at the start.
+// False on null.
+bool gly_set_profile(struct GlyApp *app,
+                     bool on);
+
+// Writes up to `n` stages to `out` and gives how many there are: call with 0 to ask. 0 on bad input.
+size_t gly_profile(struct GlyApp *app,
+                   struct GlyStage *out,
+                   size_t n);
+
+// Measures what each switch of the look now on costs: each is off for a while in turn, 90 frames a phase, twice as
+// many phases as switches and one. False on null.
+bool gly_compare(struct GlyApp *app);
+
+// Writes up to `n` findings of the last `gly_compare` to `out` and gives how many there are, 0 until it is done. 0 on
+// bad input.
+size_t gly_costs(struct GlyApp *app,
+                 struct GlyCost *out,
+                 size_t n);
 
 // Where the feet of the `n` figures besides the player are, until it is called again: with `gly_set_plants` on they
 // tread down what they stand on. False, and nothing changed, on bad input.
