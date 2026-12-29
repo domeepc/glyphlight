@@ -18,8 +18,10 @@ uniform vec4 u_snow;   // how far snow lies x, `Look::figures.shade` y, whether 
 uniform vec4 u_window; // the world texel `u_moon` starts at xy, and where in it that texel lies zw
 uniform vec4 u_tall;   // span of `u_moon`'s heights, depth range's stretch and one over it, deep probes w
 uniform vec4 u_hole;   // `Look::open`: centre xy, radius, height
-uniform vec4 u_air;    // `Look::open`'s amount, shafts, lamp slots, far haze w
-uniform vec4 u_lamps[2 * LAMPS]; // per slot: where and radius; colour and the distance 1.0 stands for in its map
+uniform vec4 u_air;    // `Look::open`'s amount, shafts, the row of `u_lantern` its blocks start at, far haze w
+// The lamps' grids, over the ground and over the feet of the view's rays: first tile xy, ground units to a tile, tiles
+// along a side, 0 for none.
+uniform vec4 u_tiles[2];
 uniform vec4 u_rings[RINGS]; // steps in water: where xy, seconds since z, strength w, below 0 if not in open water
 uniform vec4 u_plants; // the wind as plants follow it xy, `Look::plants` z, how many treads w
 uniform vec4 u_treads[TREADS]; // where plants are trodden xyz, how far down w
@@ -29,7 +31,7 @@ uniform vec4 u_shade;  // `Look::shadows` x, height of the lowest layer of air y
 uniform vec4 u_span;
 
 // Traced by `engine/trace.rs`.
-uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; the lantern, then the lamps, then each one's panes; under them what `shade.rs` makes
+uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; what `shade.rs` makes, the lamps' lists, then a block for each light, see `block`
 uniform sampler2D u_moon;    // RG: how low the great light reaches, B: the water here mirrors a tree; under it, the panes
 uniform sampler2D u_probes;  // RGB: root of the bounced light, A: open sky; layers side by side
 uniform sampler2D u_fog;     // root of the lantern's light on the mist, kept at four heights
@@ -114,16 +116,51 @@ vec2 map_size() {
     return LANTERN_SIZE * (u_shade.x > 0.5 ? FINER : 1.0);
 }
 
-// A texel of a map: `map` is 0 for the lantern's, then a lamp's slot and one, then in the same order their panes'.
-vec4 map_at(vec2 at, int map) {
+// A light has a block of `u_lantern`: its map, under it that of the panes, under that its veil. See `renderer::Sheet`.
+const ivec2 ROOM = ivec2(LANTERN_SIZE) * int(FINER);
+
+// Where the block of `map` begins: 0 is the lantern's, then a lamp's slot and one.
+ivec2 block(int map) {
+    int across = textureSize(u_lantern, 0).x / ROOM.x;
+    return ivec2(map % across * ROOM.x, int(u_air.z) + map / across * (2 * ROOM.y + VEIL.y));
+}
+
+// A texel of a map, or with `panes` 1 of its panes'.
+vec4 map_at(vec2 at, int map, int panes) {
     vec2 size = map_size();
-    ivec2 p = ivec2(mod(at.x, size.x), clamp(at.y, 0.0, size.y - 1.0) + float(map) * size.y);
-    return texelFetch(u_lantern, p, 0);
+    ivec2 p = ivec2(mod(at.x, size.x), clamp(at.y, 0.0, size.y - 1.0));
+    return texelFetch(u_lantern, block(map) + p + ivec2(0, panes * ROOM.y), 0);
+}
+
+// A word of the lamps' table, see `lamps::table`.
+uint word(int i) {
+    uvec4 b = uvec4(texelFetch(u_lantern, ivec2(i % ROOM.x, LIST_AT + i / ROOM.x), 0) * 255.0 + 0.5);
+    return b.r | b.g << 8 | b.b << 16 | b.a << 24;
+}
+
+// The words that list the lamps which may reach `p` by grid `g`: the first and past the last.
+ivec2 listed(int g, vec2 p) {
+    vec4 t = u_tiles[g];
+    int across = int(t.w);
+    if (across == 0) return ivec2(0);
+    vec2 at = floor(p / t.z) - t.xy;
+    if (any(lessThan(at, vec2(0))) || any(greaterThanEqual(at, vec2(across)))) return ivec2(0);
+    int i = g * STARTS + int(at.y) * across + int(at.x);
+    return ivec2(int(word(i)), int(word(i + 1)));
+}
+
+// The lamp that word `k` of a list names: its slot, then `at`, where and how far, and `colour`, with the distance 1.0
+// stands for in its map.
+int lamp_of(int k, out vec4 at, out vec4 colour) {
+    int slot = int(word(k)), from = 2 * STARTS + 8 * slot;
+    at = uintBitsToFloat(uvec4(word(from), word(from + 1), word(from + 2), word(from + 3)));
+    colour = uintBitsToFloat(uvec4(word(from + 4), word(from + 5), word(from + 6), word(from + 7)));
+    return slot;
 }
 
 // Distances to the first blocker and the first paper that a map holds at a texel. `far` is what 1.0 stands for in it.
 vec2 held_at(vec2 at, int map, float far) {
-    vec4 t = map_at(at, map);
+    vec4 t = map_at(at, map, 0);
     return vec2(sixteen(t.rg), sixteen(t.ba)) * far;
 }
 
@@ -170,7 +207,7 @@ vec3 dye(vec2 ba) {
 // The colour in which what a light sends along `dir` is `d` away from it: white, or that of the pane it has come through.
 vec3 stained(vec3 dir, float d, int map, float far) {
     if (u_snow.z < 0.5) return vec3(1.0);
-    vec4 t = map_at(floor(toward_at(dir) + 0.5), map + LAMPS + 1);
+    vec4 t = map_at(floor(toward_at(dir) + 0.5), map, 1);
     float pane = sixteen(t.rg);
     return pane < 0.999 && d > pane * far + 0.05 ? dye(t.ba) : vec3(1.0);
 }
@@ -188,8 +225,10 @@ bool loose = false;
 // What the lamps give a surface at `p` that faces `n`.
 vec3 lamps(vec3 p, vec3 n) {
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < int(u_air.z); i++) {
-        vec4 at = u_lamps[2 * i], colour = u_lamps[2 * i + 1];
+    ivec2 some = listed(0, p.xy);
+    for (int k = some.x; k < some.y; k++) {
+        vec4 at, colour;
+        int i = lamp_of(k, at, colour);
         vec3 to = at.xyz - p;
         float d = length(to);
         if (d >= at.w) continue;
@@ -205,8 +244,10 @@ vec3 lamps(vec3 p, vec3 n) {
 // The lamps mirrored in something wet at `p` whose face is `n`, as seen along `view`: the sharper, the smaller.
 vec3 glints(vec3 p, vec3 n, vec3 view, float sharp) {
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < int(u_air.z); i++) {
-        vec4 at = u_lamps[2 * i], colour = u_lamps[2 * i + 1];
+    ivec2 some = listed(0, p.xy);
+    for (int k = some.x; k < some.y; k++) {
+        vec4 at, colour;
+        int i = lamp_of(k, at, colour);
         vec3 to = at.xyz - p;
         float d = length(to);
         if (d >= at.w) continue;
@@ -243,13 +284,12 @@ float world_seen(vec3 p) {
                mix(under_moon(i + ivec2(0, 1), p.z), under_moon(i + ivec2(1, 1), p.z), f.x), f.y);
 }
 
-// A texel of the figures' own map of the great light, which starts where all maps of the lantern's kind end.
-const int CAST_TOP = int(LANTERN_SIZE.y * FINER) * 2 * (LAMPS + 1), VEIL_TOP = CAST_TOP + CAST_SIDE, AIR_TOP = VEIL_TOP + VEIL.y;
+// A texel of the figures' own map of the great light, which `u_lantern` starts with; the air lies under it.
 vec4 cast_at(ivec2 at) {
     // The figures' map is kept round where the middle of the view lies on it, see `Light::cast_centre`.
     vec2 middle = slanted(vec3(u_fx.zw, u_span.w));
     if (any(greaterThan(abs(vec2(at) - middle / CAST_TEXEL), vec2(CAST_SIDE / 2 - 2)))) return vec4(0.0);
-    return texelFetch(u_lantern, ivec2(mod(vec2(at), float(CAST_SIDE))) + ivec2(0, CAST_TOP), 0);
+    return texelFetch(u_lantern, ivec2(mod(vec2(at), float(CAST_SIDE))), 0);
 }
 
 // What smoke, by one texel of that map, leaves of the great light at the height `z`.
@@ -501,7 +541,7 @@ float lamp_soft(vec3 dir, float d, vec3 n, int map, float far) {
     for (int i = 0; i < 4; i++) {
         vec2 c = vec2(float(i & 1), float(i >> 1)), p = floor(at) + c, w = mix(1.0 - f, f, c);
         ivec2 q = ivec2(mod(p.x, float(VEIL.x)), clamp(p.y, 0.0, float(VEIL.y - 1)));
-        vec2 smoke = texelFetch(u_lantern, q + ivec2(map * VEIL.x, VEIL_TOP), 0).rg;
+        vec2 smoke = texelFetch(u_lantern, block(map) + q + ivec2(0, 2 * ROOM.y), 0).rg;
         through -= through * w.x * w.y * smoke.r * smoothstep(-0.3, 0.3, d - smoke.g * far);
     }
     vec3 u = normalize(abs(dir.z) < 0.9 ? cross(dir, vec3(0, 0, 1)) : cross(dir, vec3(1, 0, 0))), v = cross(dir, u);
@@ -535,7 +575,7 @@ float air_at(ivec3 cell) {
     ivec2 xy = ivec2(mod(vec2(cell.xy), float(AIR_SIDE)));
     int k = int(mod(float(cell.z), float(AIR_LAYERS)));
     ivec2 tile = ivec2((k / 4) % AIR_ACROSS, k / 4 / AIR_ACROSS) * AIR_SIDE;
-    return texelFetch(u_lantern, tile + xy + ivec2(0, AIR_TOP), 0)[k & 3];
+    return texelFetch(u_lantern, tile + xy + ivec2(0, CAST_SIDE), 0)[k & 3];
 }
 
 // 0..1: how much of the light from all round reaches a surface at `p` that faces `n`, past what is near by.

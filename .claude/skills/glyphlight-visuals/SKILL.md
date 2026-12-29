@@ -114,9 +114,10 @@ passes lamp light dimly and shows shadows of whoever stands behind.
 ## What glows gives light
 
 Every `Material::Glow` surface that is not black lights what is round it, `look.glow_light` 0 to 8, 1 by default. Glowing
-mushrooms, windows and eyes need no `Lamp`. Its shadows are coarse (probes, 0.5 units, static world only), it needs
-`deep` beyond 11.5 units of the view's centre or above 3.6, and particles that glow give none. Where a lamp is needed to
-be sharp, far or shadowed by figures, use a `Lamp`, outside the glowing ball, or turn `glow_light` down.
+mushrooms, windows and eyes need no `Lamp`. Its shadows are coarse (probes, 0.5 units) and thrown by the static world,
+with `look.glow_shadows` by figures too (soft, faint under a large glowing surface). It needs `deep` beyond 11.5 units of
+the view's centre or above 3.6, and particles that glow give none. Where a lamp is needed to be sharp or far, use a
+`Lamp`, outside the glowing ball, or turn `glow_light` down.
 
 ## A map of any height
 
@@ -134,7 +135,8 @@ before loading it: the ground is then its `Material::Ground` triangles, and the 
   or light seeps through.
 - **High parts of a tall world are lit wrongly** → loaded too near the origin → start 40 units or more away;
   nothing may stand above about 61.
-- **A lamp is missing** → only the six that matter most to the view are obeyed, radius at most 32.
+- **A lamp is missing** → only `look.lamps` of them are obeyed, six unless set, those that matter most to the view;
+  radius at most 32. Raise it once, at loading (`gly_set_lamp_limit`): a change drops all the light traced.
 - **A lamp costs or stutters** → it moves, so its map is traced anew → flicker its colour or radius.
 - **A lamp gives no light** → it is shut inside a solid larger than 0.4 from it → move it out.
 - **Figures and walls are not mirrored** → no `water_tile` in a chunk in view → add them; a water sheet
@@ -158,6 +160,7 @@ before loading it: the ground is then its `Material::Ground` triangles, and the 
 
 Last verified 2026-12-28, glyphlight 0.3.0.
 
-- From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_glow_light`, `gly_set_lamps`,
+- From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_glow_light`,
+  `gly_set_glow_shadows`, `gly_set_lamps`,
   `gly_set_plants`, `gly_set_shadows`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
   `docs/C_API.md`, "Functions".

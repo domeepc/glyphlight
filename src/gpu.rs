@@ -3,12 +3,11 @@
 //! probes' rays and decides what wants drawing, and traces all of it itself where there is no GPU to do it.
 use super::fog;
 use super::glow::Tiles;
-use super::lamps::MOST;
 #[cfg(target_os = "macos")]
 use super::metal::{Bindings, BufferId, Context, Pipeline, PipelineParams, RenderPass, TextureId, UniformsSource};
 use super::probes;
 use super::profile::{Profile, Stage};
-use super::renderer::{Uniforms, try_shader};
+use super::renderer::{Sheet, Uniforms, try_shader};
 use super::shade;
 use super::trace::{self, Bvh, Light, Plane};
 use super::tracer::Work;
@@ -42,6 +41,18 @@ fn chosen(asked: Option<&str>, renderer: &str) -> bool {
         Some("cpu") => false,
         Some("gpu") => true,
         _ => !cfg!(target_os = "macos") && !software.iter().any(|name| renderer.contains(name)),
+    }
+}
+
+/// The longest side an image may have.
+pub(super) fn max_texture() -> u32 {
+    #[cfg(target_os = "macos")]
+    return 16384;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut most = 0;
+        unsafe { gl::glGetIntegerv(gl::GL_MAX_TEXTURE_SIZE, &mut most) };
+        most as u32
     }
 }
 
@@ -234,9 +245,10 @@ pub(super) struct Gpu {
     /// The map for the light on its way.
     coming: Option<(TextureId, RenderPass, UVec2)>,
     /// How this trace's trees are found, see `stand`.
-    found: [[f32; 4]; 2],
+    found: [[f32; 4]; 3],
     /// The renderer's `u_lantern`, `u_fog` and `u_probes`, and the passes that draw into them.
     images: [TextureId; 3],
+    sheet: Sheet,
     lantern: RenderPass,
     fog: RenderPass,
     probes: RenderPass,
@@ -253,18 +265,16 @@ pub(super) struct Gpu {
 impl Gpu {
     /// `targets` are the renderer's images of the maps, the mist and the probes. An error is why this graphics card
     /// cannot.
-    pub(super) fn new(ctx: &mut Context, quad: (BufferId, BufferId), targets: [TextureId; 3]) -> Result<Self, String> {
-        #[cfg(target_os = "macos")]
-        let most_rows: u32 = 16384;
-        #[cfg(not(target_os = "macos"))]
-        let most_rows = {
-            let mut most = 0;
-            unsafe { gl::glGetIntegerv(gl::GL_MAX_TEXTURE_SIZE, &mut most) };
-            if (most as u32) < HITS.x {
-                return Err(format!("textures go only to {most} texels a side"));
-            }
-            most as u32
-        };
+    pub(super) fn new(
+        ctx: &mut Context,
+        quad: (BufferId, BufferId),
+        targets: [TextureId; 3],
+        sheet: Sheet,
+    ) -> Result<Self, String> {
+        let most_rows = max_texture();
+        if most_rows < HITS.x {
+            return Err(format!("textures go only to {most_rows} texels a side"));
+        }
         let mut pipeline = |name: &str, color_write| -> Result<Pipeline, String> {
             let shader = try_shader(ctx, name)?;
             Ok(ctx.new_pipeline(
@@ -297,8 +307,9 @@ impl Gpu {
             turned,
             moon: None,
             coming: None,
-            found: [[0.0; 4]; 2],
+            found: [[0.0; 4]; 3],
             images: targets,
+            sheet,
             lantern,
             fog,
             probes,
@@ -319,6 +330,14 @@ impl Gpu {
             }
         }
         Ok(new)
+    }
+
+    /// Takes the renderer's new `u_lantern`, and lets go of the old one, with its pass.
+    pub(super) fn relantern(&mut self, ctx: &mut Context, image: TextureId, sheet: Sheet) {
+        // The new one first, or miniquad would think the old one still bound.
+        let pass = ctx.new_render_pass(image, None);
+        ctx.delete_render_pass(std::mem::replace(&mut self.lantern, pass));
+        (self.images[0], self.sheet) = (image, sheet);
     }
 
     /// Lets go of the last world.
@@ -375,8 +394,15 @@ impl Gpu {
         Ok(())
     }
 
-    /// Writes this trace's `moving`: the tree over the parts' trees, and the figures'. Gives how each is found.
-    fn stand(&mut self, ctx: &mut Context, figures: Option<&Bvh>, tiles: [&Tiles; 2]) -> Result<[[f32; 4]; 2], String> {
+    /// Writes this trace's `moving`: the tree over the parts' trees, the figures', and that of those which shade the
+    /// light of what glows, `shading`. Gives how each is found.
+    fn stand(
+        &mut self,
+        ctx: &mut Context,
+        figures: Option<&Bvh>,
+        shading: Option<&Bvh>,
+        tiles: [&Tiles; 2],
+    ) -> Result<[[f32; 4]; 3], String> {
         let trees: Vec<(&Placed, &Tree)> =
             self.parts.iter().flatten().flat_map(|p| p.trees.iter().map(move |t| (p, t))).collect();
         let mut texels = Vec::new();
@@ -390,10 +416,18 @@ impl Gpu {
             texels[at + 1][3] = part.row as f32;
             texels[at + 2] = [tree.nodes, tree.first_leaf, tree.tris, tree.count].map(|n| n as f32);
         }
-        let mut found = [[nodes, first_leaf, tris, trees.len()].map(|n| n as f32), [0.0; 4]];
-        if let Some(figures) = figures.filter(|f| !f.is_empty()) {
-            let [nodes, first_leaf, tris] = figures.texels(&mut texels);
-            found[1] = [nodes, first_leaf, tris, figures.tris().len()].map(|n| n as f32);
+        let mut found = [[nodes, first_leaf, tris, trees.len()].map(|n| n as f32), [0.0; 4], [0.0; 4]];
+        let mut put = |tree: &Bvh| {
+            let [nodes, first_leaf, tris] = tree.texels(&mut texels);
+            [nodes, first_leaf, tris, tree.tris().len()].map(|n| n as f32)
+        };
+        let figures = figures.filter(|f| !f.is_empty());
+        if let Some(figures) = figures {
+            found[1] = put(figures);
+        }
+        if let Some(shading) = shading {
+            let same = figures.is_some_and(|f| std::ptr::eq(f, shading));
+            found[2] = if same { found[1] } else { put(shading) };
         }
         for (block, tiles) in tiles.into_iter().enumerate() {
             let table = texels.len();
@@ -444,8 +478,11 @@ impl Gpu {
     /// Brings the trees' images to what `work` holds, before any of the draws.
     pub(super) fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;
-        let tiles = work.light.blocks().map(|block| &block.tiles);
-        self.found = self.stand(ctx, work.stood.as_ref(), tiles)?;
+        let [fine, deep] = work.light.blocks().map(|block| std::mem::take(&mut block.tiles));
+        let found = self.stand(ctx, work.stood.as_ref(), work.glow_figures(), [&fine, &deep]);
+        let [a, b] = work.light.blocks();
+        (a.tiles, b.tiles) = (fine, deep);
+        self.found = found?;
         Ok(())
     }
 
@@ -459,7 +496,7 @@ impl Gpu {
     /// what `trace::shade` writes, or for `panes` its second half.
     fn height_quad(&self, ctx: &mut Context, sky: &Sky, (at, size): (UVec2, UVec2), panes: bool) {
         let mut rings = [[0.0; 4]; super::ripples::MOST];
-        [rings[0], rings[1]] = self.found;
+        [rings[0], rings[1]] = [self.found[0], self.found[1]];
         let origin = sky.origin + uvec2(0, if panes { sky.size.y } else { 0 });
         rings[2] = origin.as_vec2().extend(sky.first.x as f32).extend(sky.first.y as f32).to_array();
         rings[3] = [sky.size.x as f32, sky.size.y as f32, sky.texel, sky.top];
@@ -584,8 +621,8 @@ impl Gpu {
             let side = shade::CAST_SIDE as u32;
             let tile = side / shade::TILES as u32;
             let sky = Sky {
-                origin: uvec2(0, super::renderer::shade_rows()[0] as u32),
-                target: super::renderer::lantern_size(),
+                origin: UVec2::ZERO,
+                target: self.sheet.size(),
                 first: (light.cast_centre(frame.centre) / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2,
                 size: UVec2::splat(side),
                 texel: shade::CAST_TEXEL,
@@ -622,12 +659,18 @@ impl Gpu {
     }
 
     /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
-    pub(super) fn draw(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId) {
+    pub(super) fn draw(
+        &mut self,
+        ctx: &mut Context,
+        profile: &mut Profile,
+        work: &mut Work,
+        moon: TextureId,
+        tiles: [[f32; 4]; 2],
+    ) {
         let Some(frame) = work.frame else { return };
-        let [top, figures] = self.found;
+        let [top, figures, shading] = self.found;
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
         let light = &work.light;
-        let (lamps, used) = light.lamps.uniforms();
         let (from, radius) = frame.lamp;
         let radius = radius.min(trace::LANTERN_FAR);
         let wrap = light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE));
@@ -637,8 +680,8 @@ impl Gpu {
             snow: [0.0, 0.0, light.glazed as u8 as f32, 0.0],
             window: light.first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [if light.span > 0.0 { light.span } else { trace::MOON_SPAN }, 0.0, 0.0, 0.0],
-            air: [0.0, 0.0, used as f32, 0.0],
-            lamps,
+            air: [0.0, 0.0, self.sheet.top as f32, 0.0],
+            tiles,
             shade: [frame.shadows as u8 as f32, 0.0, light.floor(), light.deep.floor],
             span: [light.low(), light.base, 1.0, light.ground],
             ..Default::default()
@@ -648,7 +691,7 @@ impl Gpu {
         profile.gpu(Stage::LightMaps);
         let finer = if frame.shadows { trace::FINER } else { 1 };
         let size = (trace::LANTERN_SIZE * finer as u32).as_vec2();
-        let target = super::renderer::lantern_size().as_vec2();
+        let target = self.sheet.size().as_vec2();
         let lantern = (radius > 0.0).then_some((0, from, radius, trace::LANTERN_FAR, 0.2));
         let stood = light.lamps.stand().filter(|(slot, ..)| changed.contains(slot));
         ctx.begin_pass(Some(self.lantern), PassAction::Nothing);
@@ -657,7 +700,7 @@ impl Gpu {
                 let mut rings = base.rings;
                 [rings[0], rings[1], rings[2]] = [top, figures, from.extend(radius).to_array()];
                 rings[3] = [scale, near, panes as f32, light.range.is_some() as u8 as f32];
-                let at = vec2(0.0, size.y * (slot + panes * (1 + MOST)) as f32);
+                let at = (self.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_vec2();
                 let images = [self.world.id, self.moving.id];
                 self.quad(ctx, &self.maps, &images, (at, size, target), Uniforms { rings, ..base });
             }
@@ -709,6 +752,7 @@ impl Gpu {
             if block.tiles.any() || self.glowed[coarse] {
                 let tiles = &block.tiles;
                 let mut shine = rings;
+                shine[3] = shading;
                 [shine[0], shine[1]] = [top, [self.tables[coarse] as f32, 0.0, 0.0, tiles.across as f32]];
                 [shine[1][1], shine[1][2]] = [tiles.first.x as f32, tiles.first.y as f32];
                 shine[2] = [tiles.tile as f32, tiles.rise, tiles.every as f32, tiles.ease];

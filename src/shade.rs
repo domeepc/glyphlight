@@ -65,7 +65,7 @@ fn open_at(trees: &[&Bvh], flat: bool, from: Vec3) -> f32 {
 }
 
 /// The image of the air.
-pub fn air_size() -> UVec2 {
+pub const fn air_size() -> UVec2 {
     uvec2((AIR_SIDE * AIR_ACROSS) as u32, (AIR_SIDE * AIR_LAYERS / 4 / AIR_ACROSS) as u32)
 }
 
@@ -89,11 +89,12 @@ pub struct Shade {
     marked: Vec<bool>,
     /// Rows of tiles that want sending.
     pub sent: Vec<usize>,
-    /// Side by side for the lantern and each lamp. R: how much smoke takes, G: how far off that is.
+    /// `VEIL` texels for the lantern, then as many for each lamp's slot. R: how much smoke takes, G: how far off that
+    /// is.
     pub veils: Vec<u8>,
-    veiled: bool,
-    /// `veils` wants sending.
-    pub fresh: bool,
+    /// Which of them hold smoke, and which want sending.
+    veiled: Vec<bool>,
+    pub fresh: Vec<bool>,
     /// The block of air: how open each cell is, four layers to a texel.
     pub air: Vec<u8>,
     columns: Vec<Column>,
@@ -127,6 +128,12 @@ impl Shade {
     /// The height of the lowest layer of air.
     pub fn floor(&self) -> f32 {
         self.base as f32 * AIR_STEP
+    }
+
+    /// The next `fill_cast` and `fill_veils` send everything, for an image that holds nothing yet.
+    pub fn resend(&mut self) {
+        self.marked.clear();
+        self.veiled.clear();
     }
 
     /// Has the air near a box looked at again.
@@ -353,19 +360,18 @@ impl Shade {
     }
 
     /// Writes `veils`: what the smoke takes of each of `lights`, which go by the place of their map, where they stand
-    /// and the distance 1.0 stands for in it.
-    pub fn fill_veils(&mut self, smoke: &[Puff], lights: &[(usize, Vec3, f32)], across: usize) {
+    /// and the distance 1.0 stands for in it. `blocks` is how many places there are.
+    pub fn fill_veils(&mut self, smoke: &[Puff], lights: &[(usize, Vec3, f32)], blocks: usize) {
         let (w, h) = (VEIL.x as usize, VEIL.y as usize);
-        self.fresh = self.veiled || !smoke.is_empty() || self.veils.is_empty();
-        self.veiled = !smoke.is_empty();
-        if !self.fresh {
+        // The first time all are sent, or what the image starts with would pass for smoke.
+        let first = self.veiled.len() != blocks;
+        self.veiled.resize(blocks, false);
+        self.fresh.resize(blocks, false);
+        if !first && smoke.is_empty() && !self.veiled.contains(&true) {
             return;
         }
         self.veils.clear();
-        self.veils.resize(w * across * h * 4, 0);
-        if smoke.is_empty() {
-            return;
-        }
+        self.veils.resize(blocks * w * h * 4, 0);
         let seen: Vec<Vec<Seen>> = lights
             .iter()
             .map(|&(_, from, scale)| {
@@ -380,29 +386,41 @@ impl Shade {
                 smoke.iter().filter_map(ball).collect()
             })
             .collect();
-        bands(&mut self.veils, w * across * 4, |y, row| {
+        let mut balls_of: Vec<(&[Seen], f32)> = vec![(&[], 1.0); blocks];
+        for (&(slot, _, scale), balls) in lights.iter().zip(&seen) {
+            balls_of[slot] = (balls, scale);
+        }
+        for (i, (balls, _)) in balls_of.iter().enumerate() {
+            // What held smoke is sent once more, to be cleared.
+            self.fresh[i] |= first || self.veiled[i] || !balls.is_empty();
+            self.veiled[i] = !balls.is_empty();
+        }
+        if smoke.is_empty() {
+            return;
+        }
+        bands(&mut self.veils, w * 4, |line, row| {
+            let (slot, y) = (line / h, line % h);
+            let (balls, scale) = balls_of[slot];
             let up = lantern_ray_of(0, y, VEIL).z.asin();
-            for (&(slot, _, scale), balls) in lights.iter().zip(&seen) {
-                let near: Vec<_> = balls.iter().filter(|b| b.low < up && up < b.high).collect();
-                if near.is_empty() {
-                    continue;
+            let near: Vec<_> = balls.iter().filter(|b| b.low < up && up < b.high).collect();
+            if near.is_empty() {
+                return;
+            }
+            for x in 0..w {
+                let ray = lantern_ray_of(x, y, VEIL);
+                let (mut sum, mut away) = (0.0, 0.0);
+                for Seen { dir, d, r, dense, .. } in &near {
+                    let along = dir.dot(ray);
+                    let d2 = (1.0 - along * along) * d * d / (r * r);
+                    if along > 0.0 && d2 < 1.0 {
+                        let takes = dense * (1.0 - d2).powi(2);
+                        (sum, away) = (sum + takes, away + takes * d);
+                    }
                 }
-                for x in 0..w {
-                    let ray = lantern_ray_of(x, y, VEIL);
-                    let (mut sum, mut away) = (0.0, 0.0);
-                    for Seen { dir, d, r, dense, .. } in &near {
-                        let along = dir.dot(ray);
-                        let d2 = (1.0 - along * along) * d * d / (r * r);
-                        if along > 0.0 && d2 < 1.0 {
-                            let takes = dense * (1.0 - d2).powi(2);
-                            (sum, away) = (sum + takes, away + takes * d);
-                        }
-                    }
-                    if sum > 0.0 {
-                        let texel = &mut row[(slot * w + x) * 4..][..2];
-                        texel[0] = share(1.0 - (-sum).exp());
-                        texel[1] = share(away / sum / scale);
-                    }
+                if sum > 0.0 {
+                    let texel = &mut row[x * 4..][..2];
+                    texel[0] = share(1.0 - (-sum).exp());
+                    texel[1] = share(away / sum / scale);
                 }
             }
         });
@@ -534,12 +552,13 @@ mod tests {
         let lamp = [(1, Vec3::Z, 10.0)];
         shade.fill_veils(&[(vec3(3.0, 0.0, 1.0), 0.8, 0.7)], &lamp, 2);
         // The row that looks level, in the second map.
-        let taken =
-            |shade: &Shade, x: usize| shade.veils[((VEIL.y / 2 * VEIL.x * 2) as usize + VEIL.x as usize + x) * 4];
+        let taken = |shade: &Shade, x: usize| shade.veils[((VEIL.y * VEIL.x + VEIL.y / 2 * VEIL.x) as usize + x) * 4];
         assert!(taken(&shade, 0) > 80 && taken(&shade, 16) == 0 && taken(&shade, 32) == 0);
+        shade.fresh.fill(false);
         shade.fill_veils(&[], &lamp, 2);
-        assert!(shade.fresh && shade.veils.iter().all(|&b| b == 0));
+        assert!(shade.fresh == [false, true] && shade.veils.iter().all(|&b| b == 0));
+        shade.fresh.fill(false);
         shade.fill_veils(&[], &lamp, 2);
-        assert!(!shade.fresh);
+        assert_eq!(shade.fresh, [false; 2]);
     }
 }

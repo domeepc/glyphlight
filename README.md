@@ -81,8 +81,9 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
 ## What it does not do
 
 - There is one style, characters, and one camera tilt; the view can turn all the way round.
-- The light is a lantern, up to six lamps and one great light, sun or moon, and what is made of `Glow`, whose
-  light is soft and throws shadows of the scenery only. A fire made of particles gives light by a lamp.
+- There is one lantern and one great light, sun or moon. Six lamps shine at once unless the game allows more with
+  `Look::lamps`. The light of `Glow` is soft, and figures shadow it only with `Look::glow_shadows`. A fire made of particles
+  gives light by the lamp that `Emitter::lamp()` gives.
 - A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
 - There is one gamepad: a stick, the D-pad and six buttons. On Windows only pads that speak XInput, as Xbox's do. Not yet
   tried with a real pad on macOS and Windows.

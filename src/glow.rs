@@ -4,7 +4,7 @@
 //! flickers. `shaders/trace.frag` has the twin of `Emitter::given`.
 use super::mesh::{Batch, Material};
 use super::shade;
-use super::trace::{self, Bvh};
+use super::trace::{self, Bvh, Tri};
 use glam::{IVec2, Vec2, Vec3, ivec2, vec2};
 use std::collections::BTreeMap;
 
@@ -19,6 +19,8 @@ const FAR: f32 = 16.0;
 const FAINT: f32 = 0.01;
 /// The ray to an emitter stops this short of it, so that a pane flush with its wall is not shut in by the wall.
 pub const SHORT: f32 = 0.1;
+/// A figure is met only this far from the probe, or a probe inside a body would be black.
+pub const BODY: f32 = 0.35;
 /// What strength 1 comes to.
 const BRIGHT: f32 = 2.5;
 /// Traces that a tile goes on easing after its list has changed.
@@ -46,8 +48,8 @@ impl Emitter {
         self.reached()
     }
 
-    /// What it gives the point `p`, past `trees`.
-    pub fn given(&self, p: Vec3, trees: &[&Bvh]) -> Vec3 {
+    /// What it gives the point `p`, past `trees` and `figures`.
+    pub fn given(&self, p: Vec3, trees: &[&Bvh], figures: Option<&Bvh>) -> Vec3 {
         let to = self.at - p;
         let d2 = to.length_squared();
         if d2 >= self.reach * self.reach {
@@ -57,6 +59,9 @@ impl Emitter {
         if d > SHORT {
             let mut far = d - SHORT;
             if trees.iter().any(|t| t.hit(p, to / d, 0.0, &mut far).is_some()) {
+                return Vec3::ZERO;
+            }
+            if figures.is_some_and(|t| t.hit(p, to / d, BODY, &mut far).is_some()) {
                 return Vec3::ZERO;
             }
         }
@@ -95,6 +100,42 @@ pub struct Glow<'a> {
     pub dark: &'a [&'a Bvh],
     /// A chunk has come or gone since the last trace.
     pub moved: bool,
+    /// The figures that stand between too, with `Look::glow_shadows`, and where they are not as last traced.
+    pub figures: Option<&'a Bvh>,
+    pub stirred: &'a [(Vec2, Vec2)],
+}
+
+/// The figures of the last trace, by cells of the ground: a hash of the triangles whose middle lies in each, and the
+/// ground they cover.
+#[derive(Default)]
+pub struct Shadowers(BTreeMap<[i32; 2], (u64, Vec2, Vec2)>);
+
+impl Shadowers {
+    /// Takes the figures of this trace, and gives the rectangles of ground where they differ from the last one's.
+    pub fn stir(&mut self, tris: &[Tri]) -> Vec<(Vec2, Vec2)> {
+        let mut now = BTreeMap::<[i32; 2], (u64, Vec2, Vec2)>::new();
+        for t in tris {
+            let [a, b, c] = t.corners();
+            let hash = [a, b, c]
+                .iter()
+                .flat_map(|v| v.to_array())
+                .fold(0xcbf2_9ce4_8422_2325, |h: u64, x| (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3));
+            let at = ((a + b + c).truncate() / (3.0 * CELL)).floor().as_ivec2().to_array();
+            let cell = now.entry(at).or_insert((0, Vec2::INFINITY, Vec2::NEG_INFINITY));
+            // Summed, so that the order of the triangles does not count.
+            cell.0 = cell.0.wrapping_add(hash);
+            cell.1 = cell.1.min(a.min(b).min(c).truncate());
+            cell.2 = cell.2.max(a.max(b).max(c).truncate());
+        }
+        let was = std::mem::replace(&mut self.0, now);
+        let differing = |from: &BTreeMap<[i32; 2], (u64, Vec2, Vec2)>, to: &BTreeMap<_, (u64, Vec2, Vec2)>| {
+            let gone = from.iter().filter(|(at, cell)| to.get(*at).is_none_or(|other| other.0 != cell.0));
+            gone.map(|(_, cell)| (cell.1, cell.2)).collect::<Vec<_>>()
+        };
+        let mut stirred = differing(&was, &self.0);
+        stirred.extend(differing(&self.0, &was));
+        stirred
+    }
 }
 
 #[derive(Default)]
@@ -154,8 +195,15 @@ impl Tiles {
                 let from = at - was;
                 let held = (from.min_element() >= 0 && from.max_element() < over)
                     .then(|| std::mem::take(&mut old[(from.y * over + from.x) as usize]));
+                // What a figure that moved may newly shade, or no longer does: between the tile and one of its emitters.
+                let shaded = |e: &Emitter| {
+                    let (a, b) = (lo.min(e.at.truncate()), (lo + size).max(e.at.truncate()));
+                    glow.stirred.iter().any(|s| s.0.cmple(b).all() && s.1.cmpge(a).all())
+                };
                 // A tile new to the table has only new columns, which wait for no change.
-                let changed = held.as_ref().is_some_and(|h| h.list != list) || (glow.moved && !list.is_empty());
+                let changed = held.as_ref().is_some_and(|h| h.list != list)
+                    || (glow.moved && !list.is_empty())
+                    || list.iter().any(shaded);
                 let restless = if changed { SETTLE } else { held.map_or(0, |h| h.restless.saturating_sub(1)) };
                 Tile { list, restless }
             })
@@ -188,16 +236,40 @@ mod tests {
         // A cube of 0.5: a surface of 1.5.
         assert!((found[0].q - 0.375).abs() < 0.01 && found[0].at.distance(Vec3::splat(0.5)) < 0.01, "{found:?}");
         let e = found[0].lit(1.0);
-        let at = |x: f32| e.given(vec3(0.5 + x, 0.5, 0.5), &[]);
+        let at = |x: f32| e.given(vec3(0.5 + x, 0.5, 0.5), &[], None);
         assert!(at(1.0).x > at(2.0).x && at(2.0).x > 0.0 && at(2.0).y == 0.0);
         assert_eq!(at(e.reach + 0.1), Vec3::ZERO);
         let mut wall = Batch::default();
         wall.block(vec3(1.5, 0.5, 1.0), vec3(0.05, 1.0, 1.0), 0.0, Vec3::ONE, Material::Stone);
         let wall = [Bvh::new(solids(&wall))];
-        assert_eq!(e.given(vec3(2.5, 0.5, 0.5), &[&wall[0]]), Vec3::ZERO);
-        assert!(e.given(vec3(1.0, 0.5, 0.5), &[&wall[0]]).x > 0.0);
+        assert_eq!(e.given(vec3(2.5, 0.5, 0.5), &[&wall[0]], None), Vec3::ZERO);
+        assert!(e.given(vec3(1.0, 0.5, 0.5), &[&wall[0]], None).x > 0.0);
         assert!(glowing(&cube(Vec3::ZERO, Vec3::ZERO, Material::Glow)).is_empty());
         assert!(glowing(&cube(Vec3::ZERO, Vec3::X, Material::Stone)).is_empty());
+    }
+
+    #[test]
+    fn a_figure_shades_but_not_from_within_and_its_tiles_rest_once_it_stops() {
+        let lamp = glowing(&cube(vec3(0.5, 0.5, 0.5), Vec3::X, Material::Glow))[0].lit(1.0);
+        let body = |x: f32| solids(&cube(vec3(x, 0.5, 0.5), Vec3::ONE, Material::Cloth));
+        let tree = Bvh::new(body(2.0));
+        assert_eq!(lamp.given(vec3(3.0, 0.5, 0.5), &[], Some(&tree)), Vec3::ZERO);
+        assert!(lamp.given(vec3(2.0, 0.5, 0.5), &[], Some(&tree)).x > 0.0);
+        let mut shadowers = Shadowers::default();
+        let mut tiles = Tiles::default();
+        let mut trace = |x: f32| {
+            let stirred = shadowers.stir(&body(x));
+            let glow = Glow { emitters: &[lamp], stirred: &stirred, ..Default::default() };
+            tiles.update(glow, IVec2::ZERO, (48, 0.5, 0.6), 8);
+            tiles.of(ivec2(6, 0)).unwrap().restless
+        };
+        // The first: the table is new, but the figure is news.
+        trace(2.0);
+        assert_eq!(trace(2.1), SETTLE);
+        for left in (0..SETTLE).rev() {
+            assert_eq!(trace(2.1), left);
+        }
+        assert!(!shadowers.stir(&[]).is_empty() && shadowers.stir(&[]).is_empty());
     }
 
     #[test]
