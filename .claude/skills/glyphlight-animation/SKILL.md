@@ -107,7 +107,8 @@ fn attach(app: &mut App, rig: &Rig, (pose, place): (&Pose, &Place), up: &mut [bo
 Move the held points before `Physics::step`, then `draw_cloth`. Keep `app.renderer.walkers` to the feet of
 figures other than the player, so that plants part round them.
 
-Fur grows on a rig's part or on what it draws (`Batch::fur`); `hair::Hair` is stepped each frame at the head (guide:
+An animal's fur or scales is a `hair::Coat`: `Coat::new` once on what the rig draws at rest, `coat.grow` on what it draws
+each frame, one coat per limb. `Batch::fur` is for moss and pelts. `hair::Hair` is stepped each frame at the head (guide:
 "Fur and hair"; `--example fur`).
 
 ## Gotchas
