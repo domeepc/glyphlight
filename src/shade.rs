@@ -78,8 +78,6 @@ struct Column {
 
 #[derive(Default)]
 pub struct Shade {
-    /// `cast`'s RG is drawn by the graphics card, and left 0 here.
-    pub gpu: bool,
     /// The ground is among the trees, not the plane at height 0: `Look::heights`.
     pub hills: bool,
     /// RG: how low the great light reaches past the figures, as in the world's map; 0 where none stands in its way.
@@ -280,7 +278,7 @@ impl Shade {
     }
 
     /// Writes `cast`: the figures and the smoke as the light meets them, held as `plane` says, round `centre` on it.
-    pub(super) fn fill_cast(&mut self, figures: &Bvh, smoke: &[Puff], centre: Vec2, plane: Plane) {
+    pub(super) fn fill_cast(&mut self, figures: &Bvh, smoke: &[Puff], centre: Vec2, plane: Plane, gpu: bool) {
         self.cast.resize(CAST_SIDE * CAST_SIDE * 4, 0);
         // The first time all of it is sent.
         self.marked.resize(TILES * TILES, true);
@@ -314,7 +312,7 @@ impl Shade {
                 (ground, r, dense, at.z)
             })
             .collect();
-        let (marked, gpu) = (&self.marked, self.gpu);
+        let marked = &self.marked;
         let top = figures.hi().z + 0.1;
         bands(&mut self.cast, CAST_SIDE * 4, |y, texels| {
             // What the smoke takes along this row, and that times how high it is.
@@ -533,16 +531,16 @@ mod tests {
             let at = (g / CAST_TEXEL).floor().as_ivec2().rem_euclid(IVec2::splat(CAST_SIDE as i32)).as_uvec2();
             shade.cast[(at.y as usize * CAST_SIDE + at.x as usize) * 4..][..4].to_vec()
         };
-        shade.fill_cast(&block(at, Vec3::splat(0.3)), &[puff], at.truncate(), plane);
+        shade.fill_cast(&block(at, Vec3::splat(0.3)), &[puff], at.truncate(), plane, false);
         assert_eq!(shade.sent.len(), TILES);
         let (under, smoky) = (texel(&shade, at), texel(&shade, puff.0));
         let high = u16::from_be_bytes([under[0], under[1]]) as f32 / 65535.0 * MOON_SPAN + MOON_LOW;
         assert!((high - 2.3).abs() < 0.02 && under[2] == 0, "{high}");
         assert!(smoky[..2] == [0, 0] && smoky[2] > 80, "{smoky:?}");
         assert_eq!(texel(&shade, at + Vec3::Y * 2.0), [0; 4]);
-        shade.fill_cast(&none(), &[], at.truncate(), plane);
+        shade.fill_cast(&none(), &[], at.truncate(), plane, false);
         assert!(!shade.sent.is_empty() && shade.sent.len() < 6 && shade.cast.iter().all(|&b| b == 0));
-        shade.fill_cast(&none(), &[], at.truncate(), plane);
+        shade.fill_cast(&none(), &[], at.truncate(), plane, false);
         assert!(shade.sent.is_empty());
     }
 

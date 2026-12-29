@@ -130,8 +130,6 @@ pub struct Probes {
     time: f32,
     frame: usize,
     pub(super) texels: Vec<u8>,
-    /// The GPU relights: no image is made here.
-    pub(super) gpu: bool,
     /// The height of the lowest layer: 0, or with `Look::heights` near what is looked at.
     pub(super) floor: f32,
     /// What the last update went by, for the GPU.
@@ -146,7 +144,7 @@ impl Default for Probes {
     fn default() -> Self {
         let (first, ease) = (IVec2::ZERO, 1.0);
         let (columns, texels, tiles) = Default::default();
-        Self { shape: &FINE, columns, time: 0.0, frame: 0, texels, gpu: false, floor: 0.0, first, ease, tiles }
+        Self { shape: &FINE, columns, time: 0.0, frame: 0, texels, floor: 0.0, first, ease, tiles }
     }
 }
 
@@ -269,10 +267,12 @@ impl Probes {
         lamp: (Vec3, f32, Vec3),
         time: f32,
     ) -> &[u8] {
-        self.update_with(trees, map, centre, lamp, Default::default(), (None, time))
+        self.update_with(trees, map, centre, lamp, Default::default(), (None, time));
+        self.paint(&[], None);
+        &self.texels
     }
 
-    /// `update`, with what reaches the probes' hits from all but the lantern, and what glows.
+    /// `update` without `paint`, with what reaches the probes' hits from all but the lantern, and what glows.
     pub(super) fn update_with<T: Borrow<Bvh> + Sync>(
         &mut self,
         trees: &[T],
@@ -282,9 +282,9 @@ impl Probes {
         (others, glow): (Option<Others>, Glow),
         // With `Look::heights`: the height of what is looked at, and the ground's trees.
         (land, time): (Option<(f32, &[&Bvh])>, f32),
-    ) -> &[u8] {
+    ) {
         let shape = self.shape;
-        let Shape { side, layers, across, .. } = *shape;
+        let Shape { side, layers, .. } = *shape;
         // Eases a fifth of the way each sixtieth of a second, whatever the frame rate. After `forget`, all of it.
         let since = time - self.time;
         let ease =
@@ -302,8 +302,6 @@ impl Probes {
         }
         // With nothing held yet, or after `forget`, all is done in one go.
         let whole = !since.is_finite() || self.columns.iter().all(|c| c.cell.is_none());
-        let width = side * across;
-        self.texels.resize(width * side * layers.div_ceil(across) * 4, 0);
         let first = (centre / shape.step).floor().as_ivec2() - side as i32 / 2;
         self.first = first;
         let all: Vec<&Bvh> = trees.iter().map(Borrow::borrow).collect();
@@ -360,10 +358,15 @@ impl Probes {
         self.tiles.update(glow, first, (side, shape.step, shape.rise), shape.tile);
         self.tiles.every = shape.shines;
         self.tiles.ease = 1.0 - (1.0 - self.ease).powi(shape.shines as i32);
-        if !self.gpu {
-            self.shine(glow.dark, glow.figures);
-        }
-        for y in 0..if self.gpu { 0 } else { side } {
+    }
+
+    /// What `update_with` has left to the GPU where there is one: the shine of what glows, and `texels`.
+    pub(super) fn paint(&mut self, dark: &[&Bvh], figures: Option<&Bvh>) {
+        let Shape { side, layers, across, .. } = *self.shape;
+        let width = side * across;
+        self.texels.resize(width * side * layers.div_ceil(across) * 4, 0);
+        self.shine(dark, figures);
+        for y in 0..side {
             for x in 0..side {
                 for k in 0..layers {
                     let at = |x: usize, y: usize| self.columns[y % side * side + x % side].probes.get(k);
@@ -385,7 +388,6 @@ impl Probes {
                 }
             }
         }
-        &self.texels
     }
 
     /// What glows gives the probes past `dark`: worked out where the column is new or its tile's list is, then eased
