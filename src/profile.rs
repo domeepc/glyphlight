@@ -47,6 +47,8 @@ pub enum Stage {
     /// The great light's map, and the figures' shadows from it.
     LightSky,
     LightShade,
+    /// What glows lighting the probes.
+    LightGlow,
 }
 
 /// In the order of `Stage`.
@@ -74,6 +76,7 @@ pub const STAGES: &[(Stage, &CStr, Part)] = &[
     (Stage::LightProbes, c"light probes", Part::Gpu),
     (Stage::LightSky, c"light sky", Part::Gpu),
     (Stage::LightShade, c"light shade", Part::Gpu),
+    (Stage::LightGlow, c"light glow", Part::Gpu),
 ];
 pub(crate) const COUNT: usize = STAGES.len();
 
@@ -91,6 +94,7 @@ const SWITCHES: &[Switch] = &[
     Switch { name: c"shadows", is_on: |l| l.shadows, off: |l| l.shadows = false },
     Switch { name: c"deep", is_on: |l| l.deep, off: |l| l.deep = false },
     Switch { name: c"shafts", is_on: |l| l.shafts > 0.0, off: |l| l.shafts = 0.0 },
+    Switch { name: c"glow light", is_on: |l| l.glow_light > 0.0, off: |l| l.glow_light = 0.0 },
     Switch { name: c"plants", is_on: |l| l.plants, off: |l| l.plants = false },
     Switch { name: c"weather", is_on: |l| l.weather != Weather::default(), off: |l| l.weather = Weather::default() },
     Switch { name: c"clouds", is_on: |l| l.sky.clouds > 0.0, off: |l| l.sky.clouds = 0.0 },
@@ -308,13 +312,13 @@ mod tests {
 
     #[test]
     fn every_stage_has_its_row() {
-        assert_eq!(STAGES.len(), Stage::LightShade as usize + 1);
+        assert_eq!(STAGES.len(), Stage::LightGlow as usize + 1);
         assert!(STAGES.iter().enumerate().all(|(i, row)| row.0 as usize == i));
     }
 
     #[test]
     fn a_comparison_finds_each_cost_under_a_steady_drift() {
-        let held = Look { fog: 1.0, bloom: 1.0, boughs: false, ..Default::default() };
+        let held = Look { fog: 1.0, bloom: 1.0, boughs: false, glow_light: 0.0, ..Default::default() };
         let mut profile = Profile::default();
         profile.compare();
         for frame in 0.. {

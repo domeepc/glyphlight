@@ -3,6 +3,7 @@
 //! frame, and one of how far down the great light reaches, drawn when a world is loaded, anew as that light moves,
 //! and patched where the figures stand. A world too large for one map (`Renderer::add`) has a window of it round the
 //! camera instead, traced a tile at a time.
+use super::glow::{self, Emitter, Glow};
 use super::lamps::Lamps;
 use super::mesh::{Batch, Material, WATER_LEVEL};
 use super::probes::{self, Probes};
@@ -137,7 +138,7 @@ pub fn solids(b: &Batch) -> Vec<Tri> {
 }
 
 /// What of a batch is made of one material.
-fn made_of(b: &Batch, material: Material) -> Vec<Tri> {
+pub(super) fn made_of(b: &Batch, material: Material) -> Vec<Tri> {
     triangles(b, |m| m == material as u8 as f32)
 }
 
@@ -395,6 +396,9 @@ pub(super) struct Part {
     bushes: Bvh,
     paper: Bvh,
     glass: Bvh,
+    /// What glows in it, not yet `lit`, and, if anything does, its solids that do not.
+    glows: Vec<Emitter>,
+    dark: Bvh,
     /// The box round its share of the water.
     water: Option<(Vec3, Vec3)>,
     /// Where its ground lies under its water.
@@ -410,10 +414,20 @@ pub(super) const CROWN: u32 = 2;
 pub(super) const BUSH: u32 = 4;
 pub(super) const PAPER: u32 = 8;
 pub(super) const GLASS: u32 = 16;
+/// Stands between what glows and what it lights.
+pub(super) const DARK: u32 = 32;
 
 impl Part {
-    pub(super) fn trees(&self) -> [(&Bvh, u32); 5] {
-        [(&self.solids, SOLID), (&self.crowns, CROWN), (&self.bushes, BUSH), (&self.paper, PAPER), (&self.glass, GLASS)]
+    pub(super) fn trees(&self) -> [(&Bvh, u32); 6] {
+        let solid = if self.glows.is_empty() { SOLID | DARK } else { SOLID };
+        let rest = [(&self.crowns, CROWN), (&self.bushes, BUSH), (&self.paper, PAPER), (&self.glass, GLASS)];
+        let [a, b, c, d] = rest;
+        [(&self.solids, solid), a, b, c, d, (&self.dark, DARK)]
+    }
+
+    /// Its solids that do not glow.
+    fn unlit(&self) -> &Bvh {
+        if self.glows.is_empty() { &self.solids } else { &self.dark }
     }
 
     pub(super) fn new(b: &Batch) -> Self {
@@ -432,7 +446,16 @@ impl Part {
         let (paper, glass) = (made_of(b, Material::Paper), made_of(b, Material::Glass));
         let (crowns, bushes) = (leaves(b, 0.9..f32::INFINITY), leaves(b, 0.3..0.9));
         let [solids, crowns, bushes, paper, glass] = [solids(b), crowns, bushes, paper, glass].map(Bvh::sorted);
-        Self { solids, crowns, bushes, paper, glass, water, shore, lo, hi }
+        let glows = glow::glowing(b);
+        let dark = if glows.is_empty() {
+            Vec::new()
+        } else {
+            let shining = Material::Glow as u8 as f32;
+            let passed = [Material::Ground, Material::Water, Material::Paper, Material::Glass].map(|m| m as u8 as f32);
+            triangles(b, |m| m != shining && !passed.contains(&m))
+        };
+        let dark = Bvh::sorted(dark);
+        Self { solids, crowns, bushes, paper, glass, glows, dark, water, shore, lo, hi }
     }
 
     /// Its shore near enough to `p` to be all that tells how damp the ground there is.
@@ -501,6 +524,10 @@ fn put_tile(map: &mut [u8], slot: usize, tile: &[u8], channels: std::ops::Range<
 /// The wood as the rays see it, and the two images made from it, RGBA.
 #[derive(Default)]
 pub struct Light {
+    /// What glows of what moves, not yet `lit`, `Look::glow_light`, and that a chunk has come or gone since last lit.
+    pub(super) movers: Vec<Emitter>,
+    pub(super) glow_light: f32,
+    moved: bool,
     /// By chunk, empty where one has been taken away.
     parts: Vec<Option<Part>>,
     /// The maps, mist and probes are drawn by `gpu`, so no rays are cast for them here.
@@ -689,6 +716,7 @@ impl Light {
         }
         let old = std::mem::replace(&mut self.parts[key], part);
         self.fresh.push(key);
+        self.moved = true;
         let boxes: Vec<(Vec3, Vec3)> =
             old.iter().chain(&self.parts[key]).filter(|p| p.lo.x <= p.hi.x).map(|p| (p.lo, p.hi)).collect();
         for (lo, hi) in boxes {
@@ -1197,6 +1225,7 @@ impl Light {
         (probes.gpu, deep.gpu) = (self.gpu, self.gpu);
         // The GPU relights from the hits; here only the open sky is eased.
         let (lamp, sun) = if self.gpu { ((lamp.0, 0.0, lamp.2), sun.map(|_| Vec3::ZERO)) } else { (lamp, sun) };
+        let moved = std::mem::take(&mut self.moved);
         let trees = self.solid_trees();
         let lamps = self.lamps.lit();
         // What reaches one hit from all but the lantern.
@@ -1211,11 +1240,17 @@ impl Light {
             sum
         };
         let others = (!self.gpu && (sun.is_some() || !lamps.is_empty())).then_some(&others as probes::Others);
-        probes.update_with(&trees, &self.lantern, centre, lamp, others, time);
+        let strength = self.glow_light;
+        let still = self.parts.iter().flatten().flat_map(|p| &p.glows);
+        let emitters: Vec<Emitter> =
+            still.chain(&self.movers).filter(|_| strength > 0.0).map(|e| e.lit(strength)).collect();
+        let dark: Vec<&Bvh> = self.parts.iter().flatten().map(Part::unlit).filter(|t| !t.is_empty()).collect();
+        let glow = Glow { emitters: &emitters, dark: &dark, moved };
+        probes.update_with(&trees, &self.lantern, centre, lamp, (others, glow), time);
         if sun.is_some() {
-            deep.update_with(&trees, &self.lantern, centre, lamp, others, time);
+            deep.update_with(&trees, &self.lantern, centre, lamp, (others, glow), time);
         }
-        drop(trees);
+        drop((trees, dark));
         (self.probes, self.deep) = (probes, deep);
         &self.probes.texels
     }

@@ -971,6 +971,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
         let old = unsafe { (*app).renderer.look };
         // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
         // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
+        // `gly_set_glow_light`,
         // `gly_set_open`, `gly_set_plants` and `gly_set_shadows`.
         let kept = Look {
             sky: old.sky,
@@ -983,6 +984,7 @@ pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -
             slice: old.slice,
             deep: old.deep,
             shafts: old.shafts,
+            glow_light: old.glow_light,
             open: old.open,
             plants: old.plants,
             shadows: old.shadows,
@@ -1150,6 +1152,22 @@ pub unsafe extern "C" fn gly_set_deep(app: *mut App, on: bool) -> bool {
     done("gly_set_deep", || {
         let app = some(app)?;
         unsafe { (*app).renderer.look.deep = on };
+        Ok(())
+    })
+}
+
+fn glow_light(strength: f32) -> Checked<f32> {
+    within(strength, 0.0, 8.0, "the glow light must be from 0 to 8")
+}
+
+/// Sets how strongly what glows lights what is round it: every surface of `GLY_MATERIAL_GLOW` that is not black, 1
+/// usual, at most 8, 0 none. False, and nothing changed, if the number is out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_glow_light(app: *mut App, strength: f32) -> bool {
+    done("gly_set_glow_light", || {
+        let app = some(app)?;
+        let strength = glow_light(strength)?;
+        unsafe { (*app).renderer.look.glow_light = strength };
         Ok(())
     })
 }
@@ -3299,6 +3317,7 @@ mod tests {
         assert!(weather(&calm).is_ok() && weather(&GlyWeather { rain: -0.1, ..calm }).is_err());
         assert!(weather(&GlyWeather { wind: GlyVec2 { x: 0.0, y: f32::INFINITY }, ..calm }).is_err());
         assert!(shown_share(0.0).is_ok() && shown_share(1.1).is_err() && shown_share(f32::NAN).is_err());
+        assert!(glow_light(8.0).is_ok() && glow_light(8.1).is_err() && glow_light(f32::NAN).is_err());
         assert!(shafts(4.0).is_ok() && shafts(-0.1).is_err() && shafts(f32::NAN).is_err());
         assert!(opening(1.0, 2.0, 9.0, 4.0, 1.0).is_ok() && opening(1.0, 2.0, -1.0, 4.0, 1.0).is_err());
         assert!(opening(f32::NAN, 0.0, 1.0, 1.0, 0.0).is_err() && opening(0.0, 0.0, 1.0, 1.0, 1.5).is_err());
@@ -3311,7 +3330,11 @@ mod tests {
         assert!(cursor_glyph(&GlyCursorGlyph { size: 0.0, ..tip }).is_err());
         unsafe {
             assert!(!gly_set_lamps(null_mut(), null(), 0) && !gly_set_cursor(null_mut(), null(), 0));
-            assert!(!gly_set_deep(null_mut(), true) && !gly_set_shafts(null_mut(), 1.0));
+            assert!(
+                !gly_set_deep(null_mut(), true)
+                    && !gly_set_shafts(null_mut(), 1.0)
+                    && !gly_set_glow_light(null_mut(), 1.0)
+            );
             assert!(!gly_set_open(null_mut(), 0.0, 0.0, 1.0, 1.0, 1.0));
             assert!(!gly_set_shadows(null_mut(), true));
             assert!(!gly_set_plants(null_mut(), true) && !gly_set_walkers(null_mut(), null(), 0));
