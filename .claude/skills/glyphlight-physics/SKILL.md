@@ -148,4 +148,4 @@ For sensors and other joints (ropes, springs) use `Physics::world`, Rapier's own
 
 ## Version notes
 
-Last verified 2026-12-29, glyphlight 0.4.0 (rapier3d 0.36).
+Last verified 2026-12-29, glyphlight 0.5.0 (rapier3d 0.36).
