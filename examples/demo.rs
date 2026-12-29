@@ -1,6 +1,7 @@
 //! A courtyard at night: a walker with a lantern among crates and falling balls, and a banner in the wind.
 //!
 //! Walk with WASD or the arrows, Space drops another ball, Escape leaves.
+//! P shows where each frame's time goes, O measures what each switch of the look costs.
 //! `cargo run --example demo -- --shot <file.ppm> [<width>x<height>]` saves one picture and exits.
 use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
@@ -285,6 +286,13 @@ impl Demo {
         }
         if app.key_pressed(KeyCode::Space) {
             self.drop_ball(6.0);
+        }
+        if app.key_pressed(KeyCode::P) {
+            app.renderer.profile.on ^= true;
+        }
+        if app.key_pressed(KeyCode::O) {
+            app.renderer.profile.on = true;
+            app.renderer.profile.compare();
         }
         if app.key_pressed(KeyCode::Escape) {
             app.quit();
