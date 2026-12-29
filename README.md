@@ -1,5 +1,8 @@
 # Glyphlight
 
+[![Crate](https://img.shields.io/crates/v/glyphlight.svg)](https://crates.io/crates/glyphlight)
+[![CI](https://github.com/domeepc/glyphlight/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/domeepc/glyphlight/actions/workflows/ci.yml)
+
 A game engine that draws an isometric world out of characters and lights it with traced rays. Written in Rust, callable
 from C, C++ and any language that can call C.
 
