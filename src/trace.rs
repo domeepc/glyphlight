@@ -1517,6 +1517,7 @@ impl Light {
 #[cfg(test)]
 impl Light {
     /// The map as tracing it here would have it for `toward`, and which of its texels do not wait for a new chunk.
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn traced_here(&self) -> (Vec<u8>, Vec<bool>) {
         let mut moon = self.moon.clone();
         let mut settled = vec![true; (self.size.element_product()) as usize];
