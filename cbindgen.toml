@@ -18,7 +18,7 @@ header = "/* The C interface of glyphlight. Generated from src/ffi.rs: do not ed
 [export]
 include = [
     "Material", "Plant", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape", "GlyJointKind", "GlyEmitterKind",
-    "GlyEmitterShape", "GlyMeets",
+    "GlyEmitterShape", "GlyMeets", "GlySend", "GlyNetKind", "GlyNetWhy",
 ]
 # No constants: the Rust crate's own, and miniquad's, are no part of this.
 item_types = ["enums", "structs", "unions", "typedefs", "opaque", "functions"]
@@ -39,6 +39,7 @@ exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
 "Coat" = "GlyCoatState"
 "Emitter" = "GlyEmitter"
 "Flight" = "GlyFlight"
+"Track" = "GlyTrack"
 "KeyCode" = "GlyKey"
 
 [enum]

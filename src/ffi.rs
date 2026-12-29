@@ -14,6 +14,7 @@ use crate::film::{self, Flight};
 use crate::gamepad::PadState;
 use crate::hair::{self, Coat, Fur, Hair, Kind};
 use crate::mesh::{Batch, FINE, Material, Vertex};
+use crate::net::{self, Inputs, Net, Track};
 use crate::particles::{self, Emitter, Meets};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Goal, Joint, JointId, JointKind, Motor, Physics, Shape};
 use crate::plants::Plant;
@@ -27,7 +28,7 @@ use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use miniquad::MouseButton;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char, c_void};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 
 /// What `gly_body_add` and `gly_body_add_mesh` give when they fail. The header defines it by hand.
@@ -133,6 +134,44 @@ pub enum GlyMeets {
     Lies,
     /// It keeps the share `bounce` of its speed.
     Bounces,
+}
+
+/// How `gly_net_send` sends.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlySend {
+    /// May be lost and arrive out of order, up to 1200 bytes: for what the next one replaces.
+    Once,
+    /// Arrives, and in the order sent, up to a megabyte (1048576 bytes).
+    Surely,
+}
+
+/// The kinds of `GlyNetEvent`.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyNetKind {
+    /// To a host: `peer` came in, and `bytes` is its greeting. To a guest: the host let it in.
+    Joined,
+    /// `peer` is gone, `why` says how. For a guest it is the end: free the net and join anew.
+    Left,
+    /// `peer` sent `bytes`.
+    Message,
+}
+
+/// Why a peer is gone.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyNetWhy {
+    /// It left, or the host put this guest out or closed the game.
+    Closed,
+    /// Nothing was heard of it for ten seconds.
+    Silent,
+    /// The host never answered: a wrong address, key or version, or no way through its router.
+    NoAnswer,
+    /// The host has all the guests it takes.
+    Full,
+    /// It sent what is no part of the protocol, or too much is waiting for it.
+    Broken,
 }
 
 /// Largest magnitude of any number taken in.
@@ -582,6 +621,20 @@ pub struct GlyCost {
     pub main: f32,
     pub trace: f32,
     pub gpu: f32,
+}
+
+/// What `gly_net_next` tells.
+#[repr(C)]
+pub struct GlyNetEvent {
+    /// A `GlyNetKind`.
+    pub kind: u32,
+    /// 0 is the host; guests count from 1 in the order they came, and no number is used twice.
+    pub peer: u32,
+    /// A `GlyNetWhy`, for `GLY_NET_KIND_LEFT` alone.
+    pub why: u32,
+    /// Good until the next `gly_net_next` or `gly_net_free` with this net. From someone else: check it. NULL when empty.
+    pub bytes: *const u8,
+    pub len: usize,
 }
 
 type Checked<T = ()> = Result<T, &'static str>;
@@ -2782,6 +2835,272 @@ pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyCo
     })
 }
 
+// --- Network ---
+
+/// One end of a game over the network.
+pub struct GlyNet {
+    net: Net,
+    /// The bytes of the event given last.
+    told: Vec<u8>,
+}
+
+/// What a guest did and the host has not yet confirmed.
+#[derive(Default)]
+pub struct GlyInputs(Inputs<Vec<u8>>);
+
+unsafe fn plain<'a>(p: *const c_char) -> Checked<&'a str> {
+    if p.is_null() {
+        return Err("null text");
+    }
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| "the text is not UTF-8")
+}
+
+fn opened_net(name: &str, net: std::io::Result<Net>) -> *mut GlyNet {
+    match net {
+        Ok(net) => given(&NETS, GlyNet { net, told: Vec::new() }),
+        Err(why) => {
+            eprintln!("glyphlight: {name}: {why}");
+            null_mut()
+        }
+    }
+}
+
+/// Writes a new random key into `key`: 64 digits and a NUL. Whoever has it can join. False on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_key(key: *mut [c_char; 65]) -> bool {
+    done("gly_net_key", || {
+        let out = unsafe { get_mut(key) }?;
+        *out = [0; 65];
+        for (to, from) in out.iter_mut().zip(net::Key::random().to_string().bytes()) {
+            *to = from as c_char;
+        }
+        Ok(())
+    })
+}
+
+/// Hosts a game for up to `guests` others, 1 to 1024, on a UDP port, 0 for any that is free. Only games with the same
+/// `version` meet. The caller's until `gly_net_free`. NULL on bad input or a port in use.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_host(port: u16, key: *const c_char, version: u64, guests: u32) -> *mut GlyNet {
+    tried("gly_net_host", null_mut(), || {
+        let key = unsafe { plain(key) }?.parse()?;
+        Ok(opened_net("gly_net_host", Net::host(port, &key, version, guests as usize)))
+    })
+}
+
+/// Asks the host at `address` ("192.168.1.5:7777") to be let in, and has it hear `hello`, at most 255 bytes, such as a
+/// name. Whether it answers, `gly_net_next` tells. The caller's until `gly_net_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_join(
+    address: *const c_char,
+    key: *const c_char,
+    version: u64,
+    hello: *const u8,
+    len: usize,
+) -> *mut GlyNet {
+    tried("gly_net_join", null_mut(), || {
+        let (address, key) = (unsafe { plain(address) }?, unsafe { plain(key) }?.parse()?);
+        Ok(opened_net("gly_net_join", Net::join(address, &key, version, unsafe { slice(hello, len) }?)))
+    })
+}
+
+/// Leaves, or closes the game for all, and frees it. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_free(net: *mut GlyNet) {
+    unsafe { freed("gly_net_free", &NETS, net) }
+}
+
+/// The UDP port this end uses, 0 on a bad handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_port(net: *const GlyNet) -> u16 {
+    tried("gly_net_port", 0, || Ok(unsafe { live(&NETS, net.cast_mut()) }?.net.port()))
+}
+
+/// Takes in what has arrived. Call it once a frame, then `gly_net_next` until it is false.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_update(net: *mut GlyNet) -> bool {
+    done("gly_net_update", || {
+        unsafe { live(&NETS, net) }?.net.update();
+        Ok(())
+    })
+}
+
+/// Writes what happened next, oldest first. False, silently, when there is no more.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_next(net: *mut GlyNet, out: *mut GlyNetEvent) -> bool {
+    tried("gly_net_next", false, || {
+        let (net, out) = (unsafe { live(&NETS, net) }?, unsafe { get_mut(out) }?);
+        let Some(event) = net.net.next() else { return Ok(false) };
+        let (kind, peer, why, bytes) = match event {
+            net::Event::Joined { peer, hello } => (GlyNetKind::Joined, peer, GlyNetWhy::Closed, hello),
+            net::Event::Message { peer, bytes } => (GlyNetKind::Message, peer, GlyNetWhy::Closed, bytes),
+            net::Event::Left { peer, why } => {
+                let why = match why {
+                    net::Why::Closed => GlyNetWhy::Closed,
+                    net::Why::Silent => GlyNetWhy::Silent,
+                    net::Why::NoAnswer => GlyNetWhy::NoAnswer,
+                    net::Why::Full => GlyNetWhy::Full,
+                    net::Why::Broken => GlyNetWhy::Broken,
+                };
+                (GlyNetKind::Left, peer, why, Vec::new())
+            }
+        };
+        net.told = bytes;
+        let bytes = if net.told.is_empty() { null() } else { net.told.as_ptr() };
+        *out = GlyNetEvent { kind: kind as u32, peer, why: why as u32, bytes, len: net.told.len() };
+        Ok(true)
+    })
+}
+
+/// Puts a message in line for a peer; `how` is a `GlySend`. False on bad input, and silently when the peer is not there
+/// or too much is still waiting for it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_send(net: *mut GlyNet, peer: u32, bytes: *const u8, len: usize, how: u32) -> bool {
+    tried("gly_net_send", false, || {
+        let (net, bytes) = (unsafe { live(&NETS, net) }?, unsafe { slice(bytes, len) }?);
+        let how = match pick(&[GlySend::Once, GlySend::Surely], how, "no such way to send")? {
+            GlySend::Once => net::Send::Once,
+            GlySend::Surely => net::Send::Surely,
+        };
+        if len > if how == net::Send::Once { net::MOST_ONCE } else { net::MOST_SURELY } {
+            return Err("the message is too long");
+        }
+        Ok(net.net.send(peer, bytes, how))
+    })
+}
+
+/// Sends what is in line, up to 8000 bytes to a peer. Call it once a frame, after the last `gly_net_send`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_flush(net: *mut GlyNet) -> bool {
+    done("gly_net_flush", || {
+        unsafe { live(&NETS, net) }?.net.flush();
+        Ok(())
+    })
+}
+
+/// Puts a guest out, or leaves the host. Nothing more is told of that peer. False if it is not there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_remove(net: *mut GlyNet, peer: u32) -> bool {
+    tried("gly_net_remove", false, || Ok(unsafe { live(&NETS, net) }?.net.remove(peer)))
+}
+
+/// To try a game on a bad line: what this end sends arrives about `delay` seconds later, 0 to 10, and the share `loss`
+/// of it, 0 to 1, never. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_net_worsen(net: *mut GlyNet, delay: f32, loss: f32) -> bool {
+    done("gly_net_worsen", || {
+        let net = unsafe { live(&NETS, net) }?;
+        let delay = within(delay, 0.0, 10.0, "delay must be 0 to 10 seconds")?;
+        net.net.worsen(delay, within(loss, 0.0, 1.0, "loss must be 0 to 1")?);
+        Ok(())
+    })
+}
+
+/// Smooths something that another moves, drawing it `delay` seconds in the past, 0 to 10; 0.1 suits 20 messages a second.
+/// The caller's until `gly_track_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_track_new(delay: f32) -> *mut Track {
+    tried("gly_track_new", null_mut(), || {
+        let delay = within(delay, 0.0, 10.0, "delay must be 0 to 10 seconds")?;
+        let mut track = Track::default();
+        track.delay = delay;
+        Ok(given(&TRACKS, track))
+    })
+}
+
+/// Frees a track. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_track_free(track: *mut Track) {
+    unsafe { freed("gly_track_free", &TRACKS, track) }
+}
+
+/// Tells where it was at `time` seconds on the sender's clock. What is older than the last is left out. False on bad
+/// input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_track_push(track: *mut Track, time: f64, position: GlyVec3, rotation: GlyQuat) -> bool {
+    done("gly_track_push", || {
+        let track = unsafe { live(&TRACKS, track) }?;
+        if !time.is_finite() {
+            return Err("the time is not finite");
+        }
+        track.push(time, three(position)?, turn(rotation)?);
+        Ok(())
+    })
+}
+
+/// Lets `dt` seconds pass and writes where to draw it. False on bad input, and silently before the first
+/// `gly_track_push`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_track_step(
+    track: *mut Track,
+    dt: f32,
+    position: *mut GlyVec3,
+    rotation: *mut GlyQuat,
+) -> bool {
+    tried("gly_track_step", false, || {
+        let track = unsafe { live(&TRACKS, track) }?;
+        let (position, rotation) = (unsafe { get_mut(position) }?, unsafe { get_mut(rotation) }?);
+        let Some((at, turned)) = track.step(within(dt, 0.0, LIMIT, "dt must be 0 to a million")?) else {
+            return Ok(false);
+        };
+        (*position, *rotation) = (out3(at), out_quat(turned));
+        Ok(true)
+    })
+}
+
+/// Keeps what a guest did until the host confirms it, to do it again from where the host says. The caller's until
+/// `gly_inputs_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_inputs_new() -> *mut GlyInputs {
+    given(&INPUTS, GlyInputs::default())
+}
+
+/// Frees it. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_inputs_free(inputs: *mut GlyInputs) {
+    unsafe { freed("gly_inputs_free", &INPUTS, inputs) }
+}
+
+/// Adds one, copied, at most 1200 bytes, and gives its number, from 1. 0 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_inputs_push(inputs: *mut GlyInputs, bytes: *const u8, len: usize) -> u32 {
+    tried("gly_inputs_push", 0, || {
+        let (inputs, bytes) = (unsafe { live(&INPUTS, inputs) }?, unsafe { slice(bytes, len) }?);
+        if len > net::MOST_ONCE {
+            return Err("an input has at most 1200 bytes");
+        }
+        Ok(inputs.0.push(bytes.to_vec()))
+    })
+}
+
+/// The host has done all up to `number`: they are let go. False on a bad handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_inputs_confirm(inputs: *mut GlyInputs, number: u32) -> bool {
+    done("gly_inputs_confirm", || {
+        unsafe { live(&INPUTS, inputs) }?.0.confirm(number);
+        Ok(())
+    })
+}
+
+/// Writes the one `index` places after the oldest not yet confirmed; `bytes` are good until the next call with
+/// `inputs`. False, silently, past the last.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_inputs_get(
+    inputs: *const GlyInputs,
+    index: usize,
+    number: *mut u32,
+    bytes: *mut *const u8,
+    len: *mut usize,
+) -> bool {
+    tried("gly_inputs_get", false, || {
+        let inputs = unsafe { live(&INPUTS, inputs.cast_mut()) }?;
+        let (number, bytes, len) = unsafe { (get_mut(number)?, get_mut(bytes)?, get_mut(len)?) };
+        let Some((n, input)) = inputs.0.iter().nth(index) else { return Ok(false) };
+        (*number, *bytes, *len) = (n, input.as_ptr(), input.len());
+        Ok(true)
+    })
+}
+
 // --- Rigs ---
 
 /// The most bones of a rig built by hand: as many as a file may bring.
@@ -2789,13 +3108,16 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, coats, rigs, poses and flights, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks and inputs, a set each, so that no handle passes for another kind.
 static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
 static COATS: Handles = Mutex::new(BTreeSet::new());
 static RIGS: Handles = Mutex::new(BTreeSet::new());
 static POSES: Handles = Mutex::new(BTreeSet::new());
 static FLIGHTS: Handles = Mutex::new(BTreeSet::new());
+static NETS: Handles = Mutex::new(BTreeSet::new());
+static TRACKS: Handles = Mutex::new(BTreeSet::new());
+static INPUTS: Handles = Mutex::new(BTreeSet::new());
 
 fn locked(set: &Handles) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
     set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3076,7 +3398,6 @@ pub unsafe extern "C" fn gly_pose_draw(pose: *const Pose, rig: *const Rig, at: G
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::null;
 
     const UP: GlyVec3 = GlyVec3 { x: 0.0, y: 0.0, z: 1.0 };
     const ONE: GlyVec3 = GlyVec3 { x: 1.0, y: 1.0, z: 1.0 };
@@ -3663,6 +3984,86 @@ mod tests {
             gly_flight_free(flight);
             gly_flight_free(flight);
             assert_eq!(gly_flight_duration(flight), -1.0);
+        }
+    }
+
+    #[test]
+    fn a_net_is_checked_and_carries_bytes() {
+        unsafe {
+            let mut key = [0 as c_char; 65];
+            assert!(gly_net_key(&mut key) && !gly_net_key(null_mut()));
+            let key = key.as_ptr();
+            let short = c"12".as_ptr();
+            assert!(gly_net_host(0, null(), 1, 1).is_null() && gly_net_host(0, short, 1, 1).is_null());
+            assert!(gly_net_host(0, key, 1, 0).is_null() && gly_net_join(null(), key, 1, null(), 0).is_null());
+            assert!(gly_net_join(c"127.0.0.1:1".as_ptr(), key, 1, null(), 3).is_null());
+            assert!(gly_net_join(c"127.0.0.1:1".as_ptr(), key, 1, [0; 256].as_ptr(), 256).is_null());
+            let host = gly_net_host(0, key, 1, 7);
+            assert!(gly_net_host(gly_net_port(host), key, 1, 7).is_null());
+            let address = std::ffi::CString::new(format!("127.0.0.1:{}", gly_net_port(host))).unwrap();
+            let guest = gly_net_join(address.as_ptr(), key, 1, b"Ann".as_ptr(), 3);
+            assert!(!gly_net_worsen(guest, f32::NAN, 0.0) && !gly_net_worsen(guest, 0.0, 2.0));
+            assert!(gly_net_worsen(guest, 0.0, 0.0));
+            let mut event = std::mem::zeroed::<GlyNetEvent>();
+            let mut wait = |net| {
+                for _ in 0..2000 {
+                    assert!(gly_net_update(host) && gly_net_update(guest));
+                    if gly_net_next(net, &mut event) {
+                        let bytes =
+                            if event.len == 0 { &[] } else { std::slice::from_raw_parts(event.bytes, event.len) };
+                        return (event.kind, event.peer, bytes.to_vec());
+                    }
+                    assert!(gly_net_flush(host) && gly_net_flush(guest));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                panic!("nothing came");
+            };
+            assert_eq!(wait(host), (GlyNetKind::Joined as u32, 1, b"Ann".to_vec()));
+            assert_eq!(wait(guest), (GlyNetKind::Joined as u32, 0, vec![]));
+            let surely = GlySend::Surely as u32;
+            assert!(!gly_net_send(host, 1, b"x".as_ptr(), 1, 2) && !gly_net_send(host, 1, null(), 1, surely));
+            assert!(
+                !gly_net_send(host, 9, b"x".as_ptr(), 1, surely) && !gly_net_send(host, 1, [0; 1201].as_ptr(), 1201, 0)
+            );
+            assert!(gly_net_send(host, 1, b"hi".as_ptr(), 2, surely));
+            assert_eq!(wait(guest), (GlyNetKind::Message as u32, 0, b"hi".to_vec()));
+            assert!(gly_net_remove(host, 1) && !gly_net_remove(host, 1));
+            assert_eq!(wait(guest), (GlyNetKind::Left as u32, 0, vec![]));
+            assert!(!gly_net_next(guest, null_mut()));
+            gly_net_free(guest);
+            assert!(!gly_net_update(guest) && !gly_net_flush(null_mut()));
+            gly_net_free(host);
+            gly_net_free(null_mut());
+        }
+    }
+
+    #[test]
+    fn tracks_and_inputs_are_checked() {
+        unsafe {
+            assert!(gly_track_new(f32::NAN).is_null());
+            let track = gly_track_new(0.1);
+            let (mut at, mut turned) = (NONE, GlyQuat::default());
+            assert!(!gly_track_step(track, 0.1, &mut at, &mut turned));
+            let still = GlyQuat { w: 1.0, ..Default::default() };
+            assert!(!gly_track_push(track, f64::NAN, ONE, still) && !gly_track_push(track, 1.0, NAN, still));
+            assert!(!gly_track_push(track, 1.0, ONE, GlyQuat::default()) && gly_track_push(track, 1.0, ONE, still));
+            assert!(gly_track_step(track, 0.1, &mut at, &mut turned) && at.x == 1.0 && turned.w == 1.0);
+            assert!(
+                !gly_track_step(track, -1.0, &mut at, &mut turned)
+                    && !gly_track_step(track, 0.1, null_mut(), &mut turned)
+            );
+            gly_track_free(track);
+
+            let inputs = gly_inputs_new();
+            assert!(gly_inputs_push(inputs, null(), 1) == 0 && gly_inputs_push(null_mut(), null(), 0) == 0);
+            assert!(gly_inputs_push(inputs, b"a".as_ptr(), 1) == 1 && gly_inputs_push(inputs, b"bc".as_ptr(), 2) == 2);
+            assert!(gly_inputs_confirm(inputs, 1));
+            let (mut number, mut bytes, mut len) = (0, null(), 0);
+            assert!(gly_inputs_get(inputs, 0, &mut number, &mut bytes, &mut len) && (number, len) == (2, 2));
+            assert_eq!(std::slice::from_raw_parts(bytes, len), b"bc");
+            assert!(!gly_inputs_get(inputs, 1, &mut number, &mut bytes, &mut len));
+            gly_inputs_free(inputs);
+            assert!(!gly_inputs_confirm(inputs, 2));
         }
     }
 }

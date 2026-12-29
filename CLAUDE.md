@@ -26,7 +26,8 @@ In `src/`; `graphify outline src/FILE` lists what is in one.
   `shade` soft shadows, `gpu` all of these on the GPU with `shaders/trace.frag`, `tracer` the thread that does it, so
   light is one frame behind.
 - World: `weather`, `ripples`, `plants`, `particles`, `hair` (fur, coats, hair), `physics` (Rapier).
-- Figures: `rig`, `glb` (trusts nothing in a file). Other: `audio`, `gamepad`, `ffi` the whole C interface.
+- Figures: `rig`, `glb` (trusts nothing in a file). Other: `net` (friends over UDP; trusts nothing that arrives),
+  `audio`, `gamepad`, `ffi` the whole C interface.
 - `shaders/`: `common.glsl` is in all of them, `cells.frag` and `letters.frag` pick the characters.
 - Generated, never read or edited: `shaders/translated.metal`, `include/glyphlight.h`.
 - `docs/GUIDE.md` for users, `docs/C_API.md` for C, `.claude/skills/` for agents: keep them true when the API changes.

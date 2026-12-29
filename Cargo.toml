@@ -18,6 +18,8 @@ glam = "0.34"
 maudio = "0.1.16"
 miniquad = "0.4"
 rapier3d = "0.36.1"
+renet = "2.0.1"
+renetcode = "2.0.0"
 
 # Gamepads. Read through the kernel directly: gilrs needs system headers.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -2,7 +2,7 @@
 name: glyphlight-game
 description: >
   Makes a game with the Glyphlight engine: opening the window with app::run, the frame loop, keyboard,
-  mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, saving frames
+  mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, multiplayer, saving frames
   and the C interface. Start here; it says which other Glyphlight skill to load. Use for "make a game
   with glyphlight", "move the player", "follow camera", "add sound", "call it from C or Python". Not for
   lighting and the look (glyphlight-visuals), bodies and cloth (glyphlight-physics) or changing the
@@ -34,7 +34,10 @@ frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bod
    `magick a.ppm a.png` and look, once wide and once narrow (such as 560x900). A pass shows the player, the
    ground and the words on screen. Ask the user to play and report how input and sound feel.
 
-Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Sound".
+Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Games for several players", "Sound".
+
+For friends over the network start from `examples/coop.rs`: the host decides, a guest moves its own figure at once
+(`net::Inputs`), others are smoothed (`net::Track`), and every message that arrives is checked. Try it with `Net::worsen`.
 
 A game's own fonts go in with `text::set_font(Face::Mono, &bytes)` before `app::run` (guide: "Fonts"; C: `gly_set_font`).
 

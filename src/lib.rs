@@ -17,6 +17,7 @@ mod lamps;
 pub mod mesh;
 #[cfg(target_os = "macos")]
 mod metal;
+pub mod net;
 pub mod particles;
 pub mod physics;
 pub mod plants;
