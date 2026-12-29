@@ -1167,8 +1167,7 @@ impl Renderer {
         // Window pixels like the UI, but depth-tested: something held up close still covers the foreground.
         let fore = glyph_pipeline("ui", PipelineParams { color_blend: blend, alpha_blend: unmarked, ..depth });
 
-        let gpu =
-            gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [lantern.id, fog, probes], lantern.sheet));
+        let gpu = gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [fog, probes], lantern.pass));
         let gpu = gpu.and_then(|made| made.map_err(on_cpu).ok());
         let mut tracer = Tracer::new();
         tracer.work().light.gpu = gpu.is_some();
@@ -1365,12 +1364,9 @@ impl Renderer {
     fn set_limit(&mut self, limit: usize) {
         // Or what of the moon's map is still to go up would be lost with the frame.
         self.upload();
-        // The new one first. A pass takes its image with it: the old one goes by `gpu`'s pass, or else by its own.
+        // The new one first, or miniquad would take a reused name for one still bound.
         let old = std::mem::replace(&mut self.lantern, Lantern::new(&mut self.ctx, limit));
-        match &mut self.gpu {
-            Some(gpu) => gpu.relantern(&mut self.ctx, self.lantern.id, self.lantern.sheet),
-            None => self.ctx.delete_render_pass(old.pass),
-        }
+        self.ctx.delete_render_pass(old.pass);
         self.lit = None;
         for chunk in self.chunks.iter_mut().flatten() {
             chunk.solids.images[0] = self.lantern.id;
@@ -1528,7 +1524,7 @@ impl Renderer {
             }
             gpu.draw_moon(&mut self.ctx, &mut self.profile, work, self.moon);
             if drawn {
-                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon, self.lantern.tiles);
+                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon, &self.lantern);
             }
         }
         let gpu = self.gpu.is_some();
@@ -1578,7 +1574,7 @@ impl Renderer {
         }
         // Over the figures' map as just uploaded.
         if let Some(gpu) = self.gpu.as_mut().filter(|_| stale) {
-            gpu.draw_figures(&mut self.ctx, &mut self.profile, work);
+            gpu.draw_figures(&mut self.ctx, &mut self.profile, work, &self.lantern);
         }
     }
 
