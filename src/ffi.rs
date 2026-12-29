@@ -997,7 +997,8 @@ pub extern "C" fn gly_look_default() -> GlyLook {
     GlyLook { bloom, fog, antialias, boughs, lamp_tint: out3(lamp_tint), sky_tint: out3(sky_tint) }
 }
 
-fn look(l: &GlyLook) -> Checked<Look> {
+/// `old` with what `GlyLook` holds: the rest have setters of their own, and keep what those set.
+fn look(l: &GlyLook, old: Look) -> Checked<Look> {
     let amount = |v: f32| within(v, 0.0, LIMIT, "strengths and tints must be 0 or more");
     let tint = |v: GlyVec3| Ok::<_, &str>(vec3(amount(v.x)?, amount(v.y)?, amount(v.z)?));
     Ok(Look {
@@ -1007,7 +1008,7 @@ fn look(l: &GlyLook) -> Checked<Look> {
         boughs: l.boughs,
         lamp_tint: tint(l.lamp_tint)?,
         sky_tint: tint(l.sky_tint)?,
-        ..Look::default()
+        ..old
     })
 }
 
@@ -1016,33 +1017,8 @@ fn look(l: &GlyLook) -> Checked<Look> {
 pub unsafe extern "C" fn gly_set_look(app: *mut App, settings: *const GlyLook) -> bool {
     done("gly_set_look", || {
         let app = some(app)?;
-        let new = look(unsafe { get(settings) }?)?;
-        let old = unsafe { (*app).renderer.look };
-        // Not in `GlyLook`: see `gly_set_grain`, `gly_set_world_grain`, `gly_set_wash`, `gly_set_stroke`,
-        // `gly_set_figures`, `gly_set_slice`, `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`,
-        // `gly_set_glow_light`, `gly_set_glow_shadows`,
-        // `gly_set_open`, `gly_set_plants`, `gly_set_shadows`, `gly_set_heights` and `gly_set_lamp_limit`.
-        let kept = Look {
-            sky: old.sky,
-            weather: old.weather,
-            grain: old.grain,
-            world_grain: old.world_grain,
-            wash: old.wash,
-            figures: old.figures,
-            stroke: old.stroke,
-            slice: old.slice,
-            deep: old.deep,
-            shafts: old.shafts,
-            glow_light: old.glow_light,
-            glow_shadows: old.glow_shadows,
-            open: old.open,
-            plants: old.plants,
-            shadows: old.shadows,
-            heights: old.heights,
-            lamps: old.lamps,
-            ..new
-        };
-        unsafe { (*app).renderer.look = kept };
+        let new = look(unsafe { get(settings) }?, unsafe { (*app).renderer.look })?;
+        unsafe { (*app).renderer.look = new };
         Ok(())
     })
 }
@@ -3536,7 +3512,9 @@ mod tests {
         assert!(header.contains("#define GLY_NO_BODY UINT64_MAX") && GLY_NO_BODY == u64::MAX);
         assert!(header.contains(&format!("#define GLY_SAMPLE_RATE {}\n", crate::audio::RATE)));
         let good = gly_look_default();
-        assert!(look(&good).is_ok() && look(&GlyLook { fog: -1.0, ..good }).is_err());
+        let old = Look { fog: 0.5, wash: 0.5, lamps: 40, ..Look::default() };
+        assert!(look(&good, old).is_ok_and(|l| (l.fog, l.wash, l.lamps) == (1.0, 0.5, 40)));
+        assert!(look(&GlyLook { fog: -1.0, ..good }, old).is_err());
         assert!(grain(0.7).is_ok() && grain(0.1).is_err() && grain(f32::NAN).is_err());
         assert!(wash(1.0).is_ok() && wash(1.1).is_err() && wash(f32::NAN).is_err());
         assert!(figures(1.0, 1.0, 0.0).is_ok() && figures(1.0, 1.0, 2.0).is_err() && figures(0.1, 1.0, 0.0).is_err());
