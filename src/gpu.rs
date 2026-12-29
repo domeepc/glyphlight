@@ -9,7 +9,7 @@ use super::probes;
 use super::profile::{Profile, Stage};
 use super::renderer::{Uniforms, try_shader};
 use super::shade;
-use super::sheet::Sheet;
+use super::sheet::{Lantern, Sheet};
 use super::trace::{self, Bvh, Light, Plane};
 use super::tracer::Work;
 use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2};
@@ -247,10 +247,7 @@ pub(super) struct Gpu {
     coming: Option<(TextureId, RenderPass, UVec2)>,
     /// How this trace's trees are found, see `stand`.
     found: [[f32; 4]; 3],
-    /// The renderer's `u_lantern`, `u_fog` and `u_probes`, and the passes that draw into them.
-    images: [TextureId; 3],
-    sheet: Sheet,
-    lantern: RenderPass,
+    /// The passes into the renderer's `u_fog` and `u_probes`.
     fog: RenderPass,
     probes: RenderPass,
     sums: State,
@@ -264,13 +261,13 @@ pub(super) struct Gpu {
 }
 
 impl Gpu {
-    /// `targets` are the renderer's images of the maps, the mist and the probes. An error is why this graphics card
+    /// `targets` are the renderer's images of the mist and the probes, `lantern` the pass into its maps. An error is why this graphics card
     /// cannot.
     pub(super) fn new(
         ctx: &mut Context,
         quad: (BufferId, BufferId),
-        targets: [TextureId; 3],
-        sheet: Sheet,
+        targets: [TextureId; 2],
+        #[cfg_attr(target_os = "macos", allow(unused_variables))] lantern: RenderPass,
     ) -> Result<Self, String> {
         let most_rows = max_texture();
         if most_rows < HITS.x {
@@ -292,7 +289,7 @@ impl Gpu {
         let shining = pipeline("shine", all)?;
         let heights = [pipeline("heights", rg)?, pipeline("heights", all)?];
         let turned = [pipeline("turned", rg)?, pipeline("turned", all)?];
-        let [lantern, fog, probes] = targets.map(|image| ctx.new_render_pass(image, None));
+        let [fog, probes] = targets.map(|image| ctx.new_render_pass(image, None));
         let image = |ctx: &mut Context, size: UVec2| Floats::new(ctx, size);
         let new = Self {
             quad,
@@ -309,9 +306,6 @@ impl Gpu {
             moon: None,
             coming: None,
             found: [[0.0; 4]; 3],
-            images: targets,
-            sheet,
-            lantern,
             fog,
             probes,
             sums: State::new(ctx, UVec2::splat(fog::SIDE as u32)),
@@ -322,7 +316,7 @@ impl Gpu {
             tables: [0; 2],
         };
         #[cfg(not(target_os = "macos"))]
-        for pass in [new.lantern, new.fog, new.probes, new.sums.passes[0], new.light.passes[0], new.shine.passes[0]] {
+        for pass in [lantern, new.fog, new.probes, new.sums.passes[0], new.light.passes[0], new.shine.passes[0]] {
             ctx.begin_pass(Some(pass), PassAction::Nothing);
             let status = unsafe { gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER) };
             ctx.end_render_pass();
@@ -331,14 +325,6 @@ impl Gpu {
             }
         }
         Ok(new)
-    }
-
-    /// Takes the renderer's new `u_lantern`, and lets go of the old one, with its pass.
-    pub(super) fn relantern(&mut self, ctx: &mut Context, image: TextureId, sheet: Sheet) {
-        // The new one first, or miniquad would think the old one still bound.
-        let pass = ctx.new_render_pass(image, None);
-        ctx.delete_render_pass(std::mem::replace(&mut self.lantern, pass));
-        (self.images[0], self.sheet) = (image, sheet);
     }
 
     /// Lets go of the last world.
@@ -612,7 +598,7 @@ impl Gpu {
 
     /// Lays the figures' shadows on the moon's map, or with `Look::shadows` draws their own, whose rows the CPU has
     /// just uploaded.
-    pub(super) fn draw_figures(&mut self, ctx: &mut Context, profile: &mut Profile, work: &Work) {
+    pub(super) fn draw_figures(&mut self, ctx: &mut Context, profile: &mut Profile, work: &Work, lantern: &Lantern) {
         let Some(frame) = work.frame else { return };
         let light = &work.light;
         let figures = work.stood.as_ref().filter(|f| !f.is_empty());
@@ -623,7 +609,7 @@ impl Gpu {
             let tile = side / shade::TILES as u32;
             let sky = Sky {
                 origin: UVec2::ZERO,
-                target: self.sheet.size(),
+                target: lantern.sheet.size(),
                 first: (light.cast_centre(frame.centre) / shade::CAST_TEXEL).floor().as_ivec2() - side as i32 / 2,
                 size: UVec2::splat(side),
                 texel: shade::CAST_TEXEL,
@@ -632,7 +618,7 @@ impl Gpu {
                 world: false,
                 figures: figures.is_some(),
             };
-            ctx.begin_pass(Some(self.lantern), PassAction::Nothing);
+            ctx.begin_pass(Some(lantern.pass), PassAction::Nothing);
             for &row in &light.shade.sent {
                 self.height_quad(ctx, &sky, (uvec2(0, row as u32 * tile), uvec2(side, tile)), false);
             }
@@ -666,7 +652,7 @@ impl Gpu {
         profile: &mut Profile,
         work: &mut Work,
         moon: TextureId,
-        tiles: [[f32; 4]; 2],
+        lantern: &Lantern,
     ) {
         let Some(frame) = work.frame else { return };
         let [top, figures, shading] = self.found;
@@ -681,8 +667,8 @@ impl Gpu {
             snow: [0.0, 0.0, light.glazed as u8 as f32, 0.0],
             window: light.first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [if light.span > 0.0 { light.span } else { trace::MOON_SPAN }, 0.0, 0.0, 0.0],
-            air: [0.0, 0.0, self.sheet.top as f32, 0.0],
-            tiles,
+            air: [0.0, 0.0, lantern.sheet.top as f32, 0.0],
+            tiles: lantern.tiles,
             shade: [frame.shadows as u8 as f32, 0.0, light.floor(), light.deep.floor],
             span: [light.low(), light.base, 1.0, light.ground],
             ..Default::default()
@@ -692,16 +678,16 @@ impl Gpu {
         profile.gpu(Stage::LightMaps);
         let finer = if frame.shadows { trace::FINER } else { 1 };
         let size = (trace::LANTERN_SIZE * finer as u32).as_vec2();
-        let target = self.sheet.size().as_vec2();
-        let lantern = (radius > 0.0).then_some((0, from, radius, trace::LANTERN_FAR, 0.2));
+        let target = lantern.sheet.size().as_vec2();
+        let own = (radius > 0.0).then_some((0, from, radius, trace::LANTERN_FAR, 0.2));
         let stood = light.lamps.stand().filter(|(slot, ..)| changed.contains(slot));
-        ctx.begin_pass(Some(self.lantern), PassAction::Nothing);
-        for (slot, from, radius, scale, near) in lantern.into_iter().chain(stood.map(|(s, at, r)| (s, at, r, r, 0.4))) {
+        ctx.begin_pass(Some(lantern.pass), PassAction::Nothing);
+        for (slot, from, radius, scale, near) in own.into_iter().chain(stood.map(|(s, at, r)| (s, at, r, r, 0.4))) {
             for panes in 0..1 + light.glazed as usize {
                 let mut rings = base.rings;
                 [rings[0], rings[1], rings[2]] = [top, figures, from.extend(radius).to_array()];
                 rings[3] = [scale, near, panes as f32, light.range.is_some() as u8 as f32];
-                let at = (self.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_vec2();
+                let at = (lantern.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_vec2();
                 let images = [self.world.id, self.moving.id];
                 self.quad(ctx, &self.maps, &images, (at, size, target), Uniforms { rings, ..base });
             }
@@ -718,7 +704,7 @@ impl Gpu {
             let (pass, now, before) = self.sums.turn();
             let all = (Vec2::ZERO, self.sums.size.as_vec2(), self.sums.size.as_vec2());
             ctx.begin_pass(Some(pass), PassAction::Nothing);
-            self.quad(ctx, &self.mist[0], &[self.images[0], moon, before], all, Uniforms { rings, ..base });
+            self.quad(ctx, &self.mist[0], &[lantern.id, moon, before], all, Uniforms { rings, ..base });
             ctx.end_render_pass();
             ctx.begin_pass(Some(self.fog), PassAction::Nothing);
             self.quad(ctx, &self.mist[1], &[now], all, base);
@@ -779,7 +765,7 @@ impl Gpu {
         let shine = self.shine.images[self.shine.last];
         ctx.begin_pass(Some(pass), PassAction::Nothing);
         for &(rect, uniforms) in &drawn {
-            let images = [self.hits.id, before, self.images[0], moon];
+            let images = [self.hits.id, before, lantern.id, moon];
             self.quad(ctx, &self.relit[0], &images, rect, uniforms);
         }
         ctx.end_render_pass();
