@@ -148,8 +148,6 @@ pub struct Lamps {
     pub(super) height: Option<f32>,
     /// `Look::shadows`: the maps, and the lantern's, are `FINER`.
     pub(super) fine: bool,
-    /// The GPU casts the maps: only say which want it.
-    pub(super) gpu: bool,
     slots: Vec<Slot>,
     /// The texels of a map as last traced, with its panes.
     size: usize,
@@ -158,7 +156,7 @@ pub struct Lamps {
 
 impl Default for Lamps {
     fn default() -> Self {
-        let mut lamps = Self { height: None, fine: false, gpu: false, slots: Vec::new(), size: 0, time: None };
+        let mut lamps = Self { height: None, fine: false, slots: Vec::new(), size: 0, time: None };
         lamps.hold(MOST);
         lamps
     }
@@ -203,7 +201,7 @@ impl Lamps {
         }
     }
 
-    /// The next `update` fades nothing.
+    /// The next `pick` fades nothing.
     pub fn forget(&mut self) {
         self.time = None;
     }
@@ -215,16 +213,16 @@ impl Lamps {
         }
     }
 
-    /// Picks the lamps that matter most round `centre` and brings their maps up to now.
-    pub fn update(
+    /// Picks the lamps that matter most round `centre` and, of those whose maps are due now, gives the slot, whether
+    /// to cast it anew and whether figures shade it. `glazed` keeps rows for the panes.
+    pub fn pick(
         &mut self,
         lamps: &[Lamp],
-        // `None` for the glass keeps the maps without rows for it.
-        (solid, paper, glass): (&[&Bvh], &[&Bvh], Option<&[&Bvh]>),
+        glazed: bool,
         figures: &Bvh,
         centre: Vec2,
         time: f32,
-    ) {
+    ) -> Vec<(usize, bool, bool)> {
         let step = self.time.map_or(1.0, |last| ((time - last) / FADE).clamp(0.0, 1.0));
         self.time = Some(time);
         // How far outside its own light the middle of the view lies.
@@ -269,8 +267,7 @@ impl Lamps {
                 slot.lamp = None;
             }
         }
-        let size = MAP * if self.fine { FINER * FINER } else { 1 };
-        let all = size * (1 + glass.is_some() as usize);
+        let all = self.map_len() * (1 + glazed as usize);
         if std::mem::replace(&mut self.size, all) != all {
             self.slots.iter_mut().for_each(|s| s.reach = 0.0);
         }
@@ -297,6 +294,7 @@ impl Lamps {
         let slots = &self.slots;
         let turn = |i: usize| (slots[i].reach > 0.0, std::cmp::Reverse(slots[i].waited));
         due.sort_by(|a, b| turn(a.0).cmp(&turn(b.0)).then(slots[a.0].off.total_cmp(&slots[b.0].off)));
+        let mut picked = Vec::new();
         for (n, (i, traced, shaded)) in due.into_iter().enumerate() {
             let slot = &mut self.slots[i];
             if n >= A_FRAME {
@@ -306,31 +304,9 @@ impl Lamps {
             slot.waited = 0;
             if let Some((from, reach)) = traced {
                 (slot.from, slot.reach, slot.stale) = (from, reach, false);
-                if !self.gpu {
-                    slot.bare.clear();
-                    slot.bare.resize(all, 255);
-                    for (trees, past, channel) in
-                        [(solid, 0.4, 0), (paper, 0.05, 2), (glass.unwrap_or(&[]), 0.05, PANES)]
-                    {
-                        let trees: Vec<(&Bvh, f32)> = trees
-                            .iter()
-                            .filter(|t| (from.clamp(t.lo(), t.hi()) - from).length() < reach)
-                            .map(|&t| (t, past))
-                            .collect();
-                        let (map, panes) = slot.bare.split_at_mut(size);
-                        let map = if channel == PANES { panes } else { map };
-                        cast(map, height.is_none(), from, reach, reach, &trees, channel);
-                    }
-                }
-            }
-            if !self.gpu {
-                slot.shown.clone_from(&slot.bare);
-                if shaded {
-                    let map = &mut slot.shown[..size];
-                    cast(map, height.is_none(), slot.from, slot.reach, slot.reach, &[(figures, CARRIED)], 0);
-                }
             }
             (slot.shaded, slot.fresh) = (shaded, true);
+            picked.push((i, traced.is_some(), shaded));
         }
         // A lamp comes up only once it has a map.
         for (slot, wanted) in self.slots.iter_mut().zip(wanted) {
@@ -340,6 +316,59 @@ impl Lamps {
                 slot.strength = (slot.strength + step).min(1.0);
             }
         }
+        picked
+    }
+
+    /// Casts the maps of those that `pick` has just given.
+    pub fn trace(
+        &mut self,
+        due: &[(usize, bool, bool)],
+        // `None` for the glass keeps the maps without rows for it.
+        (solid, paper, glass): (&[&Bvh], &[&Bvh], Option<&[&Bvh]>),
+        figures: &Bvh,
+    ) {
+        let (size, all, flat) = (self.map_len(), self.size, self.height.is_none());
+        for &(i, anew, shaded) in due {
+            let slot = &mut self.slots[i];
+            let (from, reach) = (slot.from, slot.reach);
+            if anew {
+                slot.bare.clear();
+                slot.bare.resize(all, 255);
+                for (trees, past, channel) in [(solid, 0.4, 0), (paper, 0.05, 2), (glass.unwrap_or(&[]), 0.05, PANES)] {
+                    let trees: Vec<(&Bvh, f32)> = trees
+                        .iter()
+                        .filter(|t| (from.clamp(t.lo(), t.hi()) - from).length() < reach)
+                        .map(|&t| (t, past))
+                        .collect();
+                    let (map, panes) = slot.bare.split_at_mut(size);
+                    let map = if channel == PANES { panes } else { map };
+                    cast(map, flat, from, reach, reach, &trees, channel);
+                }
+            }
+            slot.shown.clone_from(&slot.bare);
+            if shaded {
+                cast(&mut slot.shown[..size], flat, from, reach, reach, &[(figures, CARRIED)], 0);
+            }
+        }
+    }
+
+    /// The texels of one map, without its panes.
+    fn map_len(&self) -> usize {
+        MAP * if self.fine { FINER * FINER } else { 1 }
+    }
+
+    /// `pick` and `trace` in one.
+    #[cfg(test)]
+    fn update(
+        &mut self,
+        lamps: &[Lamp],
+        trees: (&[&Bvh], &[&Bvh], Option<&[&Bvh]>),
+        figures: &Bvh,
+        centre: Vec2,
+        time: f32,
+    ) {
+        let due = self.pick(lamps, trees.2.is_some(), figures, centre, time);
+        self.trace(&due, trees, figures);
     }
 
     /// Those that give light.
@@ -418,7 +447,7 @@ mod tests {
     #[test]
     fn many_moving_lamps_take_turns_and_none_is_left_out() {
         let none = Bvh::new(Vec::new());
-        let mut lamps = Lamps { gpu: true, ..Lamps::default() };
+        let mut lamps = Lamps::default();
         lamps.hold(20);
         let mut since = [0; 20];
         for frame in 0..40 {

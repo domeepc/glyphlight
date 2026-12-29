@@ -1247,10 +1247,15 @@ impl Light {
         cast(panes, flat, from, radius, LANTERN_FAR, &glass, PANES);
     }
 
-    /// Brings the lamps' maps up to `time`, see `Lamps::update`.
+    /// Brings the lamps' maps up to `time`, see `Lamps::pick`.
     pub(super) fn trace_lamps(&mut self, lamps: &[Lamp], figures: &Bvh, centre: Vec3, time: f32) {
         let height = self.range.map(|_| centre.z);
         let centre = centre.truncate();
+        self.lamps.height = height;
+        let due = self.lamps.pick(lamps, self.glazed, figures, centre, time);
+        if self.gpu {
+            return;
+        }
         let solid: Vec<&Bvh> = self
             .parts
             .iter()
@@ -1260,9 +1265,7 @@ impl Light {
             .collect();
         let paper: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.paper).collect();
         let glass: Option<Vec<&Bvh>> = self.glazed.then_some(self.parts.iter().flatten().map(|p| &p.glass).collect());
-        self.lamps.gpu = self.gpu;
-        self.lamps.height = height;
-        self.lamps.update(lamps, (&solid, &paper, glass.as_deref()), figures, centre, time);
+        self.lamps.trace(&due, (&solid, &paper, glass.as_deref()), figures);
     }
 
     /// All that `Look::shadows` needs besides: `figures` and `smoke` round `centre`, whose height is that of what is
@@ -1278,12 +1281,11 @@ impl Light {
         let mut shade = std::mem::take(&mut self.shade);
         let bushes = self.parts.iter().flatten().map(|p| &p.bushes);
         let trees: Vec<&Bvh> = self.all_trees().into_iter().chain(bushes).filter(|t| !t.is_empty()).collect();
-        shade.gpu = self.gpu;
         shade.hills = self.range.is_some();
         shade.look_round(&trees, centre, at_once);
         shade.fill_air(figures, centre.truncate());
         let plane = self.plane();
-        shade.fill_cast(figures, smoke, self.cast_centre(centre.truncate()), plane);
+        shade.fill_cast(figures, smoke, self.cast_centre(centre.truncate()), plane, self.gpu);
         let lit = (lantern.1 > 0.0).then_some((0, lantern.0, LANTERN_FAR));
         let lights: Vec<_> = lit.into_iter().chain(self.lamps.stand()).collect();
         shade.fill_veils(smoke, &lights, 1 + self.lamps.most());
@@ -1390,9 +1392,9 @@ impl Light {
     ) -> &[u8] {
         let mut probes = std::mem::take(&mut self.probes);
         let mut deep = std::mem::replace(&mut self.deep, Probes::deep());
-        (probes.gpu, deep.gpu) = (self.gpu, self.gpu);
+        let gpu = self.gpu;
         // The GPU relights from the hits; here only the open sky is eased.
-        let (lamp, sun) = if self.gpu { ((lamp.0, 0.0, lamp.2), sun.map(|_| Vec3::ZERO)) } else { (lamp, sun) };
+        let lamp = if gpu { (lamp.0, 0.0, lamp.2) } else { lamp };
         let moved = std::mem::take(&mut self.moved);
         let stirred = self.shadowers.stir(figures.map_or(&[], Bvh::tris));
         let trees: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).filter(|t| !t.is_empty()).collect();
@@ -1412,7 +1414,7 @@ impl Light {
             }
             sum
         };
-        let others = (!self.gpu && (sun.is_some() || !lamps.is_empty())).then_some(&others as probes::Others);
+        let others = (!gpu && (sun.is_some() || !lamps.is_empty())).then_some(&others as probes::Others);
         let strength = self.glow_light;
         let still = self.parts.iter().flatten().flat_map(|p| &p.glows);
         let emitters: Vec<Emitter> =
@@ -1422,9 +1424,15 @@ impl Light {
         let dark: Vec<&Bvh> = dark.chain(ground.iter().copied()).collect();
         let land = self.range.map(|_| (height, ground.as_slice()));
         let glow = Glow { emitters: &emitters, dark: &dark, moved, figures, stirred: &stirred };
-        probes.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));
+        let relight = |block: &mut Probes| {
+            block.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));
+            if !gpu {
+                block.paint(glow.dark, glow.figures);
+            }
+        };
+        relight(&mut probes);
         if sun.is_some() {
-            deep.update_with(&trees, &self.lantern, centre, lamp, (others, glow), (land, time));
+            relight(&mut deep);
         }
         drop((trees, dark, ground));
         (self.probes, self.deep) = (probes, deep);
