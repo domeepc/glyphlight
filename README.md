@@ -80,11 +80,11 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
 
 ## What it does not do
 
-- There is one style, characters, and one camera angle.
+- There is one style, characters, and one camera tilt; the view can turn all the way round.
 - The light is a lantern, up to six lamps and one great light, sun or moon, and what is made of `Glow`, whose
   light is soft and throws shadows of the scenery only. A fire made of particles gives light by a lamp.
 - Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
-- The world must lie between 0 and 1024 in x and y.
+- A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
 - Gamepads work on Linux only.
 
 | System  | State |
