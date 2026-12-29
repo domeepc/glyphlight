@@ -1,6 +1,8 @@
 //! The window and its frame loop: each frame the caller's function reads the input, fills the layers and says
 //! what is to be seen.
 use crate::audio::Audio;
+use crate::camera::Camera;
+use crate::film::Editor;
 use crate::gamepad::{Gamepad, PadState};
 use crate::mesh::{Batch, Layers};
 use crate::profile::Stage;
@@ -11,7 +13,7 @@ use miniquad::conf::{AppleGfxApi, Conf, Platform};
 use miniquad::{EventHandler, KeyCode, KeyMods, MouseButton, window};
 use std::collections::HashSet;
 use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -36,14 +38,47 @@ pub(crate) struct Keys<T> {
     pub(crate) pressed: HashSet<T>,
 }
 
-impl<T: Copy + Eq + Hash> Keys<T> {
-    fn new() -> Self {
+// Not derived: that would ask the same of `T`, which miniquad's codes are not.
+impl<T> Default for Keys<T> {
+    fn default() -> Self {
         Self { held: HashSet::new(), pressed: HashSet::new() }
+    }
+}
+
+impl<T: Copy + Eq + Hash> Keys<T> {
+    fn let_go(&mut self) {
+        self.held.clear();
+        self.pressed.clear();
     }
 
     fn down(&mut self, key: T) {
         self.held.insert(key);
         self.pressed.insert(key);
+    }
+}
+
+/// The input the flight editor takes for itself while it is open.
+#[derive(Default)]
+pub(crate) struct Input {
+    pub(crate) keys: Keys<KeyCode>,
+    pub(crate) buttons: Keys<MouseButton>,
+    pub(crate) wheel: Vec2,
+    pad: PadState,
+}
+
+impl Input {
+    /// Trades what is here for the given. Once hides them from the caller's function, twice brings them back.
+    fn swap(
+        &mut self,
+        keys: &mut Keys<KeyCode>,
+        buttons: &mut Keys<MouseButton>,
+        wheel: &mut Vec2,
+        pad: &mut PadState,
+    ) {
+        std::mem::swap(&mut self.keys, keys);
+        std::mem::swap(&mut self.buttons, buttons);
+        std::mem::swap(&mut self.wheel, wheel);
+        std::mem::swap(&mut self.pad, pad);
     }
 }
 
@@ -122,6 +157,7 @@ pub struct App {
     /// Set by `gly_set_turn`: `GlyScene` has no room for `Camera::turn`.
     pub(crate) turn: f32,
     pub(crate) save_to: Option<PathBuf>,
+    pub(crate) editor: Option<Editor>,
 }
 
 impl App {
@@ -147,10 +183,63 @@ impl App {
         self.quit = true;
     }
 
+    /// Opens the flight editor on the file at `path`, a new one if there is none. While it is open the camera is its
+    /// own, the UI layer is dropped, and your function sees no keys, buttons, wheel or gamepad. A file that is not a
+    /// flight is refused and left alone.
+    pub fn edit_flight(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        Editor::open(&mut self.editor, path.as_ref())
+    }
+
+    /// Whether the flight editor is open.
+    pub fn editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    /// Forgets what is held, so that nothing sticks or acts twice as the editor opens or closes.
+    fn let_go(&mut self) {
+        self.keys.let_go();
+        self.buttons.let_go();
+        self.wheel = Vec2::ZERO;
+    }
+
+    /// Calls the caller's function, and lays the flight editor over what it gives.
+    fn call(&mut self, frame: &mut dyn FnMut(&mut App) -> Scene) -> Scene {
+        let was = self.editing();
+        let mut input = Input::default();
+        if was {
+            input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad);
+        }
+        // Opened just now, `input` is empty: the key that opened it is the game's, not the editor's.
+        let mut scene = frame(self);
+        let Some(editor) = &mut self.editor else { return scene };
+        let game = Camera { screen: self.screen, ..scene.camera };
+        let (camera, leave) = editor.step(&input, self.mouse, self.dt, &game);
+        scene.camera = camera;
+        // The game's labels would be out of place under another camera.
+        self.layers.ui.clear();
+        editor.draw(&camera, &mut self.layers.ui);
+        if was {
+            input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad);
+        }
+        if leave {
+            self.editor = None;
+        }
+        if leave || !was {
+            self.let_go();
+        }
+        scene
+    }
+
     /// Writes this frame to `path` as a PPM picture, once it is drawn.
     pub fn save_frame(&mut self, path: impl Into<PathBuf>) {
         self.save_to = Some(path.into());
     }
+}
+
+/// Fixed width text with a dark copy behind it.
+pub(crate) fn shadowed(ui: &mut Batch, pos: Vec2, size: f32, color: Vec3, words: &str) {
+    text::print(ui, pos - Vec2::splat(1.5), Face::Mono, size, Vec3::ZERO, words);
+    text::print(ui, pos, Face::Mono, size, color, words);
 }
 
 /// Lines of fixed width from the top left, each with a dark copy behind it.
@@ -159,8 +248,7 @@ fn table(lines: &[String], screen: Vec2, ui: &mut Batch) {
     let size = (screen.y / 36.0).min(screen.x / 24.0).min(18.0);
     for (i, line) in lines.iter().enumerate() {
         let pos = vec2(size, screen.y - size * (i as f32 + 1.5));
-        text::print(ui, pos - Vec2::splat(1.5), Face::Mono, size, Vec3::ZERO, line);
-        text::print(ui, pos, Face::Mono, size, vec3(0.9, 0.95, 0.85), line);
+        shadowed(ui, pos, size, vec3(0.9, 0.95, 0.85), line);
     }
 }
 
@@ -181,6 +269,10 @@ impl Runner {
             self.app.dt = 0.0;
             self.app.layers.clear();
             (self.frame)(&mut self.app);
+            // Nothing made in the editor is lost with the window.
+            if let Some(editor) = &mut self.app.editor {
+                editor.save();
+            }
         }
     }
 
@@ -214,7 +306,7 @@ impl EventHandler for Runner {
         app.pad = self.gamepad.poll();
         app.layers.clear();
         let called = Instant::now();
-        let scene = (self.frame)(app);
+        let scene = app.call(&mut self.frame);
         app.renderer.profile.record(Stage::Game, called.elapsed().as_secs_f32() * 1000.0);
         if app.renderer.profile.on {
             table(&app.renderer.profile.lines(), app.screen, &mut app.layers.ui);
@@ -313,11 +405,12 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             pad: PadState::default(),
             cursor: None,
             closing: false,
-            keys: Keys::new(),
-            buttons: Keys::new(),
+            keys: Keys::default(),
+            buttons: Keys::default(),
             quit: false,
             turn: 0.0,
             save_to: None,
+            editor: None,
         };
         Box::new(Runner { app, frame: Box::new(frame), gamepad: Gamepad::new(), last: Instant::now(), hidden: false })
     });
@@ -341,6 +434,22 @@ mod tests {
         assert_eq!(drawn.pos, vec2(104.0, 68.0).extend(0.0));
         assert!(ui.glyphs[0].color.max_element() < 0.05);
         assert_eq!(Cursor { glyphs: vec![glyph; 99] }.held().count(), Cursor::MOST);
+    }
+
+    #[test]
+    fn input_is_hidden_from_the_game_and_brought_back() {
+        let (mut keys, mut buttons) = (Keys::default(), Keys::default());
+        let mut wheel = vec2(0.0, 1.0);
+        let mut pad = PadState { south: true, ..Default::default() };
+        keys.down(KeyCode::Escape);
+        buttons.down(MouseButton::Left);
+        let mut input = Input::default();
+        input.swap(&mut keys, &mut buttons, &mut wheel, &mut pad);
+        assert!(keys.held.is_empty() && keys.pressed.is_empty() && buttons.held.is_empty());
+        assert!(wheel == Vec2::ZERO && !pad.south);
+        input.swap(&mut keys, &mut buttons, &mut wheel, &mut pad);
+        assert!(keys.pressed.contains(&KeyCode::Escape) && buttons.held.contains(&MouseButton::Left));
+        assert!(wheel.y == 1.0 && pad.south);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod app;
 pub mod audio;
 pub mod camera;
 mod ffi;
+pub mod film;
 mod fog;
 pub mod gamepad;
 mod glb;
