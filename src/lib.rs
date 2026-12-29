@@ -18,6 +18,7 @@ pub mod particles;
 pub mod physics;
 pub mod plants;
 pub mod probes;
+pub mod profile;
 pub mod rand;
 pub mod renderer;
 pub mod rig;

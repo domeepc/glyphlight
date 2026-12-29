@@ -3,9 +3,10 @@
 use crate::audio::Audio;
 use crate::gamepad::{Gamepad, PadState};
 use crate::mesh::{Batch, Layers};
+use crate::profile::Stage;
 use crate::renderer::{Renderer, Scene};
-use crate::text::BLOCK;
-use glam::{Vec2, Vec3, vec2};
+use crate::text::{self, BLOCK, Face};
+use glam::{Vec2, Vec3, vec2, vec3};
 use miniquad::conf::{AppleGfxApi, Conf, Platform};
 use miniquad::{EventHandler, KeyCode, KeyMods, MouseButton, window};
 use std::collections::HashSet;
@@ -152,6 +153,17 @@ impl App {
     }
 }
 
+/// Lines of fixed width from the top left, each with a dark copy behind it.
+fn table(lines: &[String], screen: Vec2, ui: &mut Batch) {
+    // All of the longest table fits in the window.
+    let size = (screen.y / 36.0).min(screen.x / 24.0).min(18.0);
+    for (i, line) in lines.iter().enumerate() {
+        let pos = vec2(size, screen.y - size * (i as f32 + 1.5));
+        text::print(ui, pos - Vec2::splat(1.5), Face::Mono, size, Vec3::ZERO, line);
+        text::print(ui, pos, Face::Mono, size, vec3(0.9, 0.95, 0.85), line);
+    }
+}
+
 struct Runner {
     app: App,
     frame: Box<dyn FnMut(&mut App) -> Scene>,
@@ -193,13 +205,20 @@ impl EventHandler for Runner {
         }
         let now = Instant::now();
         let app = &mut self.app;
-        app.dt = (now - self.last).as_secs_f32().min(0.05);
+        let passed = (now - self.last).as_secs_f32();
+        app.renderer.profile.record(Stage::Frame, passed * 1000.0);
+        app.dt = passed.min(0.05);
         app.time += app.dt;
         self.last = now;
         app.screen = window::screen_size().into();
         app.pad = self.gamepad.poll();
         app.layers.clear();
+        let called = Instant::now();
         let scene = (self.frame)(app);
+        app.renderer.profile.record(Stage::Game, called.elapsed().as_secs_f32() * 1000.0);
+        if app.renderer.profile.on {
+            table(&app.renderer.profile.lines(), app.screen, &mut app.layers.ui);
+        }
         if let Some(cursor) = &app.cursor {
             cursor.draw(app.mouse, &mut app.layers.ui);
         }
