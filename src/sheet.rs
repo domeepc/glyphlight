@@ -125,8 +125,8 @@ impl Lantern {
     }
 
     /// Uploads what of the image the CPU made for the trace that `work` holds: its maps, unless the GPU draws them,
-    /// and with `Look::shadows` the figures' map, the veils and the air. Before `Gpu::draw_figures`, which draws over
-    /// the figures' map.
+    /// and with `Look::shadows` the figures' map, the veils and the air. Before `Gpu::light`, which draws over the
+    /// figures' map.
     pub fn send(&self, ctx: &mut Context, work: &mut Work) {
         let Some(frame) = work.frame else { return };
         let cpu = !work.light.gpu;
@@ -142,9 +142,11 @@ impl Lantern {
         if cpu && frame.lamp.1 > 0.0 {
             put(ctx, 0, &work.light.lantern);
         }
-        // Asked for even when the GPU draws them, so that no mark is left standing.
-        for (slot, map) in work.light.lamps.changed().filter(|_| cpu) {
-            put(ctx, 1 + slot as u32, map);
+        // On the GPU the marks are left to `Gpu::light`, which draws the marked maps.
+        if cpu {
+            for (slot, map) in work.light.lamps.changed() {
+                put(ctx, 1 + slot as u32, map);
+            }
         }
         if frame.shadows {
             let shade = &mut work.light.shade;
