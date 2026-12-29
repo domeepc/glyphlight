@@ -10,6 +10,7 @@
 use crate::app::{self, App, Config, Cursor, CursorGlyph};
 use crate::audio::Audio;
 use crate::camera::Camera;
+use crate::film::{self, Flight};
 use crate::gamepad::PadState;
 use crate::hair::{self, Fur, Hair};
 use crate::mesh::{Batch, FINE, Material, Vertex};
@@ -771,6 +772,74 @@ pub unsafe extern "C" fn gly_save_frame(app: *mut App, path: *const c_char) -> b
         let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| "the path is not UTF-8")?;
         unsafe { (*app).save_to = Some(path.into()) };
         Ok(())
+    })
+}
+
+// --- Camera flights ---
+
+/// Reads a camera flight, as the editor saves it, held in `n` bytes. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_flight_load(bytes: *const u8, n: usize) -> *mut Flight {
+    tried("gly_flight_load", null_mut(), || {
+        let text = std::str::from_utf8(unsafe { slice(bytes, n) }?).map_err(|_| "a flight is text")?;
+        Ok(given(&FLIGHTS, Flight::parse(text)?))
+    })
+}
+
+/// Frees a flight. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_flight_free(flight: *mut Flight) {
+    unsafe { freed("gly_flight_free", &FLIGHTS, flight) }
+}
+
+/// Seconds from 0 to the last key; -1 on a bad handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_flight_duration(flight: *const Flight) -> f32 {
+    tried("gly_flight_duration", -1.0, || Ok(unsafe { live(&FLIGHTS, flight.cast_mut()) }?.duration()))
+}
+
+/// Puts `scene`'s camera where the flight is `time` seconds in: sets `camera_target` and `zoom`, and turns the view
+/// as `gly_set_turn` does, which stays until set again. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_flight_at(app: *mut App, flight: *const Flight, time: f32, scene: *mut GlyScene) -> bool {
+    done("gly_flight_at", || {
+        let app = some(app)?;
+        let flight = unsafe { live(&FLIGHTS, flight.cast_mut()) }?;
+        let scene = unsafe { get_mut(scene) }?;
+        sane(&[time])?;
+        let camera = flight.at(time, unsafe { (*app).screen });
+        let t = camera.target;
+        scene.camera_target = GlyVec3 { x: t.x, y: t.y, z: t.z };
+        scene.zoom = camera.zoom;
+        unsafe { (*app).turn = camera.turn };
+        Ok(())
+    })
+}
+
+/// Opens the flight editor on the file at `path` (UTF-8, copied), a new one if there is none. While it is open the
+/// camera is its own, the UI layer is dropped, and the keys, buttons, wheel and gamepad read as untouched. False if
+/// one is open already, on a file that is not a flight, which is left alone, and on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_edit_flight(app: *mut App, path: *const c_char) -> bool {
+    done("gly_edit_flight", || {
+        let app = some(app)?;
+        if path.is_null() {
+            return Err("null path");
+        }
+        let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| "the path is not UTF-8")?;
+        film::Editor::open(unsafe { &mut (*app).editor }, path.as_ref()).map_err(|why| {
+            eprintln!("glyphlight: {why}");
+            "the flight was not opened"
+        })
+    })
+}
+
+/// Whether the flight editor is open. False on null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_editing(app: *mut App) -> bool {
+    tried("gly_editing", false, || {
+        let app = some(app)?;
+        Ok(unsafe { (*app).editor.is_some() })
     })
 }
 
@@ -2458,11 +2527,12 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, rigs and poses, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, rigs, poses and flights, a set each, so that no handle passes for another kind.
 static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
 static RIGS: Handles = Mutex::new(BTreeSet::new());
 static POSES: Handles = Mutex::new(BTreeSet::new());
+static FLIGHTS: Handles = Mutex::new(BTreeSet::new());
 
 fn locked(set: &Handles) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
     set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3215,6 +3285,21 @@ mod tests {
             let mut two = [0, 0];
             assert_eq!(list(two.as_mut_ptr(), 2, [1, 2, 3].into_iter()), Ok(3));
             assert_eq!((list(null_mut(), 0, [1].into_iter()), two), (Ok(1), [1, 2]));
+        }
+    }
+
+    #[test]
+    fn flights_load_and_refuse_bad_input() {
+        unsafe {
+            let text = b"glyphlight flight 1\n0 1 2 3 1 0\n2 1 2 3 1 0\n";
+            let flight = gly_flight_load(text.as_ptr(), text.len());
+            assert_eq!(gly_flight_duration(flight), 2.0);
+            assert!(gly_flight_load(text.as_ptr(), 4).is_null() && gly_flight_load(null_mut(), 9).is_null());
+            assert!(!gly_flight_at(null_mut(), flight, 0.0, null_mut()) && !gly_editing(null_mut()));
+            assert!(!gly_edit_flight(null_mut(), c"x".as_ptr()));
+            gly_flight_free(flight);
+            gly_flight_free(flight);
+            assert_eq!(gly_flight_duration(flight), -1.0);
         }
     }
 }

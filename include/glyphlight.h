@@ -377,6 +377,9 @@ typedef struct GlyBatch GlyBatch;
 // Its fields may be changed at any time; what is in the air goes on by them.
 typedef struct GlyEmitter GlyEmitter;
 
+// A way for the camera through the world, by keys in rising time.
+typedef struct GlyFlight GlyFlight;
+
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
 
@@ -769,6 +772,31 @@ bool gly_key_pressed(struct GlyApp *app, uint32_t key);
 // reported on stderr then. False on null or bad UTF-8.
 bool gly_save_frame(struct GlyApp *app,
                     const char *path);
+
+// Reads a camera flight, as the editor saves it, held in `n` bytes. NULL on bad input.
+struct GlyFlight *gly_flight_load(const uint8_t *bytes, size_t n);
+
+// Frees a flight. NULL does nothing.
+void gly_flight_free(struct GlyFlight *flight);
+
+// Seconds from 0 to the last key; -1 on a bad handle.
+float gly_flight_duration(const struct GlyFlight *flight);
+
+// Puts `scene`'s camera where the flight is `time` seconds in: sets `camera_target` and `zoom`, and turns the view
+// as `gly_set_turn` does, which stays until set again. False, and nothing changed, on bad input.
+bool gly_flight_at(struct GlyApp *app,
+                   const struct GlyFlight *flight,
+                   float time,
+                   struct GlyScene *scene);
+
+// Opens the flight editor on the file at `path` (UTF-8, copied), a new one if there is none. While it is open the
+// camera is its own, the UI layer is dropped, and the keys, buttons, wheel and gamepad read as untouched. False if
+// one is open already, on a file that is not a flight, which is left alone, and on bad input.
+bool gly_edit_flight(struct GlyApp *app,
+                     const char *path);
+
+// Whether the flight editor is open. False on null.
+bool gly_editing(struct GlyApp *app);
 
 // Uploads the static world in place of the last: `n` chunks, each a batch and its centre. All is copied. Slow, as
 // the moonlight is traced here. No chunks at all empties the world. False, and nothing changed, on bad input.
