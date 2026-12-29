@@ -27,6 +27,7 @@ pub mod renderer;
 pub mod rig;
 mod ripples;
 mod shade;
+mod sheet;
 pub mod text;
 pub mod trace;
 mod tracer;
