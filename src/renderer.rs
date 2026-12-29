@@ -23,6 +23,7 @@ use super::profile::{Part as Side, Profile, STAGES, Stage};
 use super::rand::Rng;
 use super::ripples::{self, Rings};
 use super::shade;
+use super::sheet::{Lantern, Sheet};
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
 use super::trace::{self, Light, Part};
 use super::tracer::{Frame, LATE, Tracer};
@@ -595,14 +596,9 @@ pub struct Renderer {
     bent: Bent,
     /// `Scene::cut` of the last frame.
     cut: u32,
-    lantern: TextureId,
-    sheet: Sheet,
-    /// `Look::lamps` as `lantern` was last made for it; `sheet.most` may be lower.
-    limit: usize,
-    /// The turn the air is to be listed for, `None` while there are no shafts; the one it was listed for; and `u_tiles`.
+    lantern: Lantern,
+    /// The turn the air is to be listed for, `None` while there are no shafts.
     view: Option<f32>,
-    listed: Option<f32>,
-    tiles: [[f32; 4]; 2],
     moon: TextureId,
     probes: TextureId,
     fog: TextureId,
@@ -918,104 +914,6 @@ pub(super) fn probe_size() -> UVec2 {
     uvec2((probes::SIDE * probes::LAYERS) as u32, (probes::SIDE + deep) as u32)
 }
 
-/// Where `u_lantern` holds what. From row 0 the figures' map and the air of `shade`, then the lamps' lists as
-/// `lamps::table` makes them, a word to a texel in rows as wide as a block, then from row `top` a block for the
-/// lantern's light and each of `most` lamps, `across` to a row: the map, under it that of the panes, under that the
-/// veil. There is room for the maps `trace::FINER`; plain ones start where those would.
-#[derive(Clone, Copy)]
-pub(super) struct Sheet {
-    pub most: u32,
-    pub across: u32,
-    pub top: u32,
-}
-
-impl Sheet {
-    /// Room for a map; the panes' starts that far down, and the veil twice that.
-    pub(super) const MAP: UVec2 =
-        uvec2(trace::LANTERN_SIZE.x * trace::FINER as u32, trace::LANTERN_SIZE.y * trace::FINER as u32);
-    pub(super) const VEIL_AT: u32 = 2 * Self::MAP.y;
-    const BLOCK: UVec2 = uvec2(Self::MAP.x, Self::VEIL_AT + shade::VEIL.y);
-    pub(super) const AIR_AT: u32 = shade::CAST_SIDE as u32;
-
-    pub(super) const LISTS_AT: u32 = Self::AIR_AT + shade::air_size().y;
-
-    /// For `limit` lamps in an image of at most `side` texels a side: in as few columns as they fit, and for fewer
-    /// lamps if they fit in none.
-    fn new(limit: usize, side: u32) -> Self {
-        let columns = (side / Self::BLOCK.x).max(1);
-        // No more than could ever fit, so that nothing overflows.
-        let mut most = limit.min((columns * (side / Self::BLOCK.y)) as usize) as u32;
-        loop {
-            // The longest the table can get.
-            let words = 2 * lamps::STARTS as u32 + most * (8 + 2 * lamps::ENTRIES as u32);
-            let top = Self::LISTS_AT + words.div_ceil(Self::BLOCK.x);
-            let fits = (1..=columns).map(|across| Self { most, across, top }).find(|s| s.size().y <= side);
-            match fits {
-                Some(sheet) => return sheet,
-                None if most == 0 => return Self { most, across: 1, top },
-                None => most -= 1,
-            }
-        }
-    }
-
-    pub fn size(&self) -> UVec2 {
-        uvec2(self.across * Self::BLOCK.x, self.top + (self.most + 1).div_ceil(self.across) * Self::BLOCK.y)
-    }
-
-    /// Where the block of the lantern, 0, or of a lamp's slot and one begins.
-    pub fn block(&self, n: u32) -> UVec2 {
-        uvec2(n % self.across, n / self.across) * Self::BLOCK + uvec2(0, self.top)
-    }
-}
-
-/// Lists which of the `lamps` reach where, see `lamps::table`, and gives `u_tiles`.
-fn list_lamps(ctx: &mut Context, image: TextureId, lamps: &[[f32; 4]], view: Option<f32>) -> [[f32; 4]; 2] {
-    let (mut words, tiles) = lamps::table(lamps, view);
-    let wide = Sheet::BLOCK.x as usize;
-    words.resize(words.len().next_multiple_of(wide), 0);
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    ctx.texture_update_part(image, 0, Sheet::LISTS_AT as i32, wide as i32, (words.len() / wide) as i32, &bytes);
-    tiles
-}
-
-/// `u_lantern` for `limit` lamps, or for as many as the graphics card has room for, all white: nothing in the way.
-fn lamp_sheet(ctx: &mut Context, limit: usize) -> (TextureId, Sheet) {
-    let side = gpu::max_texture();
-    // Only OpenGL can say that an image was too large.
-    #[cfg_attr(target_os = "macos", allow(unused_mut))]
-    let mut sheet = Sheet::new(limit, side);
-    let image = loop {
-        let size = sheet.size();
-        #[cfg(not(target_os = "macos"))]
-        unsafe {
-            gl::glGetError();
-        }
-        // With no pixels given: those of many lamps are more than is worth filling here.
-        let image = ctx.new_render_texture(TextureParams {
-            width: size.x,
-            height: size.y,
-            min_filter: FilterMode::Nearest,
-            mag_filter: FilterMode::Nearest,
-            ..Default::default()
-        });
-        #[cfg(not(target_os = "macos"))]
-        if sheet.most > 0 && unsafe { gl::glGetError() } != 0 {
-            ctx.delete_texture(image);
-            sheet = Sheet::new(sheet.most as usize / 2, side);
-            continue;
-        }
-        break image;
-    };
-    if (sheet.most as usize) < limit {
-        eprintln!("glyphlight: no room for {limit} lamps on this graphics card, {} are obeyed", sheet.most);
-    }
-    let pass = ctx.new_render_pass(image, None);
-    ctx.begin_pass(Some(pass), PassAction::clear_color(1.0, 1.0, 1.0, 1.0));
-    ctx.end_render_pass();
-    // The pass would take the image with it, so it stays.
-    (image, sheet)
-}
-
 /// The moon's map, with the panes' rows if there are any.
 fn moon_map(ctx: &mut Context, light: &Light) -> TextureId {
     light_map(ctx, light.size * uvec2(1, 1 + light.glazed as u32), &light.moon)
@@ -1139,7 +1037,7 @@ impl Renderer {
         #[cfg(not(target_os = "macos"))]
         let mut ctx = window::new_rendering_backend();
         let atlas = bake_atlas(&mut ctx);
-        let (lantern, sheet) = lamp_sheet(&mut ctx, lamps::MOST);
+        let lantern = Lantern::new(&mut ctx, lamps::MOST);
         // Until a wood is loaded, open sky.
         let moon = light_map(&mut ctx, UVec2::ONE, &[0; 4]);
         let probes = light_map(&mut ctx, probe_size(), &vec![0; probe_size().element_product() as usize * 4]);
@@ -1269,7 +1167,8 @@ impl Renderer {
         // Window pixels like the UI, but depth-tested: something held up close still covers the foreground.
         let fore = glyph_pipeline("ui", PipelineParams { color_blend: blend, alpha_blend: unmarked, ..depth });
 
-        let gpu = gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [lantern, fog, probes], sheet));
+        let gpu =
+            gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [lantern.id, fog, probes], lantern.sheet));
         let gpu = gpu.and_then(|made| made.map_err(on_cpu).ok());
         let mut tracer = Tracer::new();
         tracer.work().light.gpu = gpu.is_some();
@@ -1297,11 +1196,7 @@ impl Renderer {
             bent: Bent::default(),
             cut: 0,
             lantern,
-            sheet,
-            limit: lamps::MOST,
             view: None,
-            listed: None,
-            tiles: [[0.0; 4]; 2],
             moon,
             probes,
             fog,
@@ -1329,7 +1224,7 @@ impl Renderer {
                 BufferSource::slice::<Vertex>(&batch.vertices),
             )],
             index_buffer: self.ctx.new_buffer(BufferType::IndexBuffer, usage, BufferSource::slice(&batch.indices)),
-            images: vec![self.lantern, self.moon, self.probes, self.fog],
+            images: vec![self.lantern.id, self.moon, self.probes, self.fog],
         }
     }
 
@@ -1338,7 +1233,7 @@ impl Renderer {
         Bindings {
             vertex_buffers: vec![self.quad, instances],
             index_buffer: self.quad_indices,
-            images: vec![self.atlas, self.lantern, self.moon, self.probes, self.fog],
+            images: vec![self.atlas, self.lantern.id, self.moon, self.probes, self.fog],
         }
     }
 
@@ -1470,16 +1365,17 @@ impl Renderer {
     fn set_limit(&mut self, limit: usize) {
         // Or what of the moon's map is still to go up would be lost with the frame.
         self.upload();
-        let (image, sheet) = lamp_sheet(&mut self.ctx, limit);
+        // The new one first. A pass takes its image with it: the old one goes by `gpu`'s pass, or else by its own.
+        let old = std::mem::replace(&mut self.lantern, Lantern::new(&mut self.ctx, limit));
         match &mut self.gpu {
-            Some(gpu) => gpu.relantern(&mut self.ctx, image, sheet),
-            None => self.ctx.delete_texture(self.lantern),
+            Some(gpu) => gpu.relantern(&mut self.ctx, self.lantern.id, self.lantern.sheet),
+            None => self.ctx.delete_render_pass(old.pass),
         }
-        (self.lantern, self.sheet, self.limit, self.lit) = (image, sheet, limit, None);
+        self.lit = None;
         for chunk in self.chunks.iter_mut().flatten() {
-            chunk.solids.images[0] = self.lantern;
+            chunk.solids.images[0] = self.lantern.id;
             for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
-                loose.images[1] = self.lantern;
+                loose.images[1] = self.lantern.id;
             }
         }
         let work = self.tracer.work();
@@ -1615,7 +1511,7 @@ impl Renderer {
         }
         // Before what the GPU draws, which reads them.
         let lamps = work.light.lamps.uniforms();
-        (self.tiles, self.listed) = (list_lamps(&mut self.ctx, self.lantern, &lamps, self.view), self.view);
+        self.lantern.list(&mut self.ctx, &lamps, self.view);
         // What the GPU draws: the moon's map from the world, then the light that reads it, then the figures on it.
         let drawn = std::mem::take(&mut work.unlit) && self.gpu.is_some();
         let stale = drawn || frame.shadows || work.light.shading.any();
@@ -1632,14 +1528,14 @@ impl Renderer {
             }
             gpu.draw_moon(&mut self.ctx, &mut self.profile, work, self.moon);
             if drawn {
-                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon, self.tiles);
+                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon, self.lantern.tiles);
             }
         }
         let gpu = self.gpu.is_some();
         let finer = if frame.shadows { trace::FINER } else { 1 };
         let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as i32 * finer as i32);
         // A light's map, and under it its panes'.
-        let (image, sheet) = (self.lantern, self.sheet);
+        let (image, sheet) = (self.lantern.id, self.lantern.sheet);
         let put = |ctx: &mut Context, slot: u32, maps: &[u8]| {
             let at = sheet.block(slot).as_ivec2();
             for (map, below) in maps.chunks(trace::MAP * finer * finer).zip([0, Sheet::MAP.y as i32]) {
@@ -1737,7 +1633,7 @@ impl Renderer {
         let work = self.tracer.work();
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
-        work.light.lamps.hold(self.sheet.most as usize);
+        work.light.lamps.hold(self.lantern.sheet.most as usize);
         work.figures = if count(actors) <= FIGURE_TRIANGLES { trace::solids(actors) } else { Vec::new() };
         let shading = frame.glow_shadows && frame.glow > 0.0;
         let dark = shading && count(actors) <= FIGURE_TRIANGLES;
@@ -1819,7 +1715,7 @@ impl Renderer {
         };
 
         let range = look.heights.and_then(Heights::held);
-        if look.lamps != self.limit {
+        if look.lamps != self.lantern.limit {
             self.set_limit(look.lamps);
         }
         if range != self.heights {
@@ -1870,8 +1766,8 @@ impl Renderer {
             ..
         } = &lit;
         // The light is a frame late, the turn is not.
-        if self.listed != self.view {
-            (self.tiles, self.listed) = (list_lamps(&mut self.ctx, self.lantern, lamps, self.view), self.view);
+        if self.lantern.listed != self.view {
+            self.lantern.list(&mut self.ctx, lamps, self.view);
         }
         let (lantern, radius) = traced.lamp;
         // A world taller than the usual map holds is also deeper than the usual depth range; with a range, deep
@@ -1913,8 +1809,8 @@ impl Renderer {
             window: first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
             tall: [*span, stretch, 1.0 / stretch, traced.sun.is_some() as u8 as f32],
             hole: [open.at.x, open.at.y, open.radius, open.height],
-            air: [open.amount, shafts, self.sheet.top as f32, *haze],
-            tiles: self.tiles,
+            air: [open.amount, shafts, self.lantern.sheet.top as f32, *haze],
+            tiles: self.lantern.tiles,
             rings: *rings,
             plants: [bent.x, bent.y, look.plants as u8 as f32, trodden as f32],
             treads,
@@ -2207,20 +2103,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lamps_image_takes_columns_and_then_fewer_lamps() {
-        let usual = Sheet::new(6, 16384);
-        assert_eq!((usual.most, usual.across), (6, 1));
-        for (limit, side, all) in [(60, 4096, true), (usize::MAX, 4096, false), (usize::MAX, 16384, false)] {
-            let sheet = Sheet::new(limit, side);
-            let size = sheet.size();
-            assert!(size.x <= side && size.y <= side && sheet.across > 1, "{limit} in {side}: {size}");
-            assert!((sheet.most as usize == limit) == all && sheet.most > 6, "{limit} in {side}: {}", sheet.most);
-            let end = sheet.block(sheet.most) + uvec2(1, 1);
-            assert!(end.x <= size.x && end.y <= size.y);
-        }
-    }
-
-    #[test]
     fn what_is_faded_is_held_between_none_and_all() {
         assert_eq!([-1.0, 0.25, 7.0, f32::NAN].map(held_shown), [0.0, 0.25, 1.0, 1.0]);
         assert_eq!(faded([1.0, 0.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.75, 0.0]);
@@ -2470,9 +2352,9 @@ mod tests {
                 let low = trace::height(&[figures], (at.as_vec2() + 0.5) * shade::CAST_TEXEL, top, plane);
                 texel[..2].copy_from_slice(&trace::sixteen((low - plane.low) / span));
             }
-            let size = r.sheet.size();
+            let size = r.lantern.sheet.size();
             let mut maps = vec![0u8; size.element_product() as usize * 4];
-            r.ctx.texture_read_pixels(r.lantern, &mut maps);
+            r.ctx.texture_read_pixels(r.lantern.id, &mut maps);
             let rows = maps.chunks(size.x as usize * 4).take(side);
             let cast: Vec<u8> = rows.flat_map(|row| &row[..side * 4]).copied().collect();
             let least = maps_alike(&cast, &expected, side, span, &[true]);
@@ -2604,13 +2486,13 @@ mod tests {
                 println!("phase {phase} moon: {:.3}% of its worst tile alike with the CPU's", least * 100.0);
                 assert!(least >= 0.95, "phase {phase} moon against the CPU's: {least}");
             }
-            let size = r.sheet.size();
+            let size = r.lantern.sheet.size();
             let mut maps = vec![0u8; size.element_product() as usize * 4];
-            r.ctx.texture_read_pixels(r.lantern, &mut maps);
+            r.ctx.texture_read_pixels(r.lantern.id, &mut maps);
             let finer = if shadows { trace::FINER } else { 1 };
             let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as usize * finer);
             let slot = |slot: usize, panes: usize| {
-                let at = (r.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_usizevec2();
+                let at = (r.lantern.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_usizevec2();
                 let rows = maps.chunks(size.x as usize * 4).skip(at.y).take(h);
                 rows.flat_map(|row| &row[at.x * 4..][..w * 4]).copied().collect::<Vec<u8>>()
             };
