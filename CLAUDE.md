@@ -34,7 +34,8 @@ every other language. It came out of The Counting Wood and must serve any game: 
   `ripples.rs`: steps in water. `plants.rs`: what `Batch::plant` grows, and the wind and feet as plants follow them.
   `lamps.rs`: the lights besides the lantern, each with a map like the lantern's.
   `shade.rs`: what `Look::shadows` adds, the figures' fine map, smoke before the lamps and how open the air is.
-  `gpu.rs`: the lantern's and lamps' maps, the mist and the probes drawn by the GPU with `shaders/trace.frag`; the CPU
+  `gpu.rs`: the lantern's, lamps', moon's and figures' maps, the mist and the probes drawn by the GPU with
+  `shaders/trace.frag`; the CPU
   does them all on software OpenGL, on macOS, with `GLYPHLIGHT_TRACE=cpu` and wherever the GPU cannot.
   `tracer.rs`: the thread that traces each frame's light; the next frame uploads it, so light is one frame behind.
   Faster than 60 frames a second, frames do not wait for it (`tracer::LATE`): they keep the light on screen
@@ -110,6 +111,11 @@ The graph does not see GLSL or C, so check these by hand:
   `map_seen`, `fog::fill` and the relighting in `probes.rs`. `Bvh::texels` is the layout it reads, `Probes::unsent`
   and `Probes::pass` what it is told of the probes; `Gpu::draw` fills `u_rings`, which these passes use as they like.
   A new product of light is skipped on the CPU where `Light::gpu` is set.
+- On the GPU the CPU writes only B and A of `u_moon` and of the figures' map, with RG 0: every upload of them must be
+  followed, in the same frame, by drawing the heights again. `Light::shading` says which, `Window::blank` which slots
+  hold none, and `trace::met_at` / `shade` / `shade::fill_cast` have their twin in the `HEIGHTS` part of `trace.frag`.
+  A pipeline that writes RG alone leaves GL's mask so: apply a full one before the pass ends, or the next clear is
+  masked too.
 - `trace.rs` and the shaders: the map layouts (`lantern_ray` and `lamp_seen`; `moon_seen` and `mirrored`), `MIRRORED`.
   `probes.rs` sizes and packing with `probes()`; `fog.rs` and `trace::SLANT` with `lamplit()` in `common.glsl`.
 - `u_toward`, `u_light` and `u_fx.zw` belong to the traced frame (`tracer::Frame`), not to the current `Scene`.
