@@ -462,6 +462,12 @@ impl Gpu {
         ctx.draw(0, 6, 1);
     }
 
+    /// Lets the next draw fail, for the test of falling back while running.
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(super) fn starve(&mut self) {
+        self.most_rows = 0;
+    }
+
     /// Brings the trees' images to what `work` holds, before any of the draws.
     pub(super) fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;

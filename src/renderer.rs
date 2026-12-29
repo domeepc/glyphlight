@@ -2287,6 +2287,103 @@ mod tests {
         1.0 - bad.values().copied().max().unwrap_or(0) as f32 / 1024.0
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn read(r: &mut Renderer, id: TextureId, size: UVec2) -> Vec<u8> {
+        let mut bytes = vec![0; size.element_product() as usize * 4];
+        r.ctx.texture_read_pixels(id, &mut bytes);
+        bytes
+    }
+
+    /// The four products of a trace of light, as bytes.
+    #[cfg(not(target_os = "macos"))]
+    struct Seen {
+        moon: Vec<u8>,
+        /// The lantern's and the lamps': slot, how far it reaches, its map and its panes'.
+        maps: Vec<(usize, f32, [Vec<u8>; 2])>,
+        cast: Vec<u8>,
+        mist: Vec<u8>,
+        /// The fine block and the coarse one.
+        probes: [Vec<u8>; 2],
+    }
+
+    /// The size of the moon's image, as `moon_map` makes it.
+    #[cfg(not(target_os = "macos"))]
+    fn moon_texels(light: &Light) -> UVec2 {
+        light.size * uvec2(1, 1 + light.glazed as u32)
+    }
+
+    /// The lantern and every lamp that stands: slot and reach.
+    #[cfg(not(target_os = "macos"))]
+    fn slots(light: &Light) -> Vec<(usize, f32)> {
+        let lamps = light.lamps.stand().map(|(slot, _, reach)| (slot, reach));
+        [(0, trace::LANTERN_FAR)].into_iter().chain(lamps).collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn map_wide(light: &Light) -> UVec2 {
+        trace::LANTERN_SIZE * if light.lamps.fine { trace::FINER as u32 } else { 1 }
+    }
+
+    /// What the renderer's images hold.
+    #[cfg(not(target_os = "macos"))]
+    fn on_screen(r: &mut Renderer) -> Seen {
+        let light = &r.tracer.work().light;
+        let (moon_size, slots, [w, h]) =
+            (moon_texels(light), slots(light), map_wide(light).to_array().map(|n| n as usize));
+        let moon = read(r, r.moon, moon_size);
+        let size = r.lantern.sheet.size();
+        let all = read(r, r.lantern.id, size);
+        let rect = |at: UVec2, w: usize, h: usize| {
+            let at = at.as_usizevec2();
+            let rows = all.chunks(size.x as usize * 4).skip(at.y).take(h);
+            rows.flat_map(|row| &row[at.x * 4..][..w * 4]).copied().collect::<Vec<u8>>()
+        };
+        let maps = slots.into_iter().map(|(slot, reach)| {
+            let at = r.lantern.sheet.block(slot as u32);
+            (slot, reach, [0, 1].map(|panes| rect(at + uvec2(0, panes * Sheet::MAP.y), w, h)))
+        });
+        let maps = maps.collect();
+        let cast = rect(UVec2::ZERO, shade::CAST_SIDE, shade::CAST_SIDE);
+        let mist = read(r, r.fog, UVec2::splat(fog::SIDE as u32));
+        let mut fine = read(r, r.probes, probe_size());
+        let coarse = fine.split_off(probes::SIDE * probe_size().x as usize * 4);
+        Seen { moon, maps, cast, mist, probes: [fine, coarse] }
+    }
+
+    /// The same where `work` keeps it, `moon` being the moon's map as an image would hold it.
+    #[cfg(not(target_os = "macos"))]
+    fn traced(work: &mut crate::tracer::Work, moon: Vec<u8>) -> Seen {
+        let area = map_wide(&work.light).element_product() as usize * 4;
+        let slots = slots(&work.light);
+        let lit = work.light.lamps.lit();
+        assert_eq!(slots.len(), 1 + lit.len());
+        let all = [work.light.lantern.as_slice()].into_iter().chain(lit.iter().map(|lamp| lamp.map));
+        let held = |map: &[u8], panes: usize| map[panes * area..][..area].to_vec();
+        let maps = slots.into_iter().zip(all).map(|((slot, reach), map)| (slot, reach, [0, 1].map(|p| held(map, p))));
+        let maps = maps.collect();
+        let (cast, mist) = (work.light.shade.cast.clone(), work.mist.texels.to_vec());
+        let probes = [work.light.probe_texels().to_vec(), work.light.deep.texels.to_vec()];
+        Seen { moon, maps, cast, mist, probes }
+    }
+
+    /// Writes patches of a map `wide` texels wide over `map`.
+    #[cfg(not(target_os = "macos"))]
+    fn lay<'a>(map: &mut [u8], wide: usize, patches: impl IntoIterator<Item = &'a ((UVec2, UVec2), Vec<u8>)>) {
+        for ((at, size), texels) in patches {
+            for (y, row) in texels.chunks(size.x as usize * 4).enumerate() {
+                let start = ((at.y as usize + y) * wide + at.x as usize) * 4;
+                map[start..][..row.len()].copy_from_slice(row);
+            }
+        }
+    }
+
+    /// Gives the tracer what streaming has changed, as `relight` does.
+    #[cfg(not(target_os = "macos"))]
+    fn take_changes(r: &mut Renderer) {
+        let changes = std::mem::take(&mut r.changes);
+        changes.into_iter().for_each(|(key, part)| r.tracer.work().light.put(key, part));
+    }
+
     /// The moon's map the renderer holds against one traced here for the same light, the figures' shadows on it
     /// without `Look::shadows`, and with it their own map.
     /// `stale`: a chunk has changed under a whole map, which only a window traces again.
@@ -2300,16 +2397,11 @@ mod tests {
             let own = std::mem::replace(&mut work.light.moon, expected);
             let parts = work.light.patches(rect, work.stood.as_ref());
             expected = std::mem::replace(&mut work.light.moon, own);
-            for ((at, size), texels) in parts {
-                for (y, row) in texels.chunks(size.x as usize * 4).enumerate() {
-                    let start = ((at.y as usize + y) * wide + at.x as usize) * 4;
-                    expected[start..][..row.len()].copy_from_slice(row);
-                }
-            }
+            lay(&mut expected, wide, &parts);
         }
         let span = work.light.span;
-        let mut moon = vec![0u8; expected.len()];
-        r.ctx.texture_read_pixels(r.moon, &mut moon);
+        let size = moon_texels(&work.light);
+        let moon = read(r, r.moon, size);
         let least = maps_alike(&moon, &expected, wide, span, &settled);
         assert!(stale || least >= 0.95, "{what}: moon's map, {least} of its worst tile");
         assert!(expected.as_chunks::<4>().0.iter().any(|t| t[0] > 0), "{what}: nothing shades the ground");
@@ -2328,8 +2420,7 @@ mod tests {
                 texel[..2].copy_from_slice(&trace::sixteen((low - plane.low) / span));
             }
             let size = r.lantern.sheet.size();
-            let mut maps = vec![0u8; size.element_product() as usize * 4];
-            r.ctx.texture_read_pixels(r.lantern.id, &mut maps);
+            let maps = read(r, r.lantern.id, size);
             let rows = maps.chunks(size.x as usize * 4).take(side);
             let cast: Vec<u8> = rows.flat_map(|row| &row[..side * 4]).copied().collect();
             let least = maps_alike(&cast, &expected, side, span, &[true]);
@@ -2345,7 +2436,7 @@ mod tests {
         use crate::tracer::Work;
         let mut chunks = yard();
         let mut r = Renderer::new();
-        assert!(r.gpu.is_some(), "no GPU to compare with");
+        assert!(r.tracer.work().light.gpu, "no GPU to compare with");
         r.look.heights = heights;
         r.load_world(&chunks);
         let mut cpu = Work::default();
@@ -2398,8 +2489,7 @@ mod tests {
                     let key = r.add(Piece::new(vec2(10.0, 5.0), wall()));
                     cpu.light.put(key, Some(Part::new(&wall())));
                 }
-                let changes = std::mem::take(&mut r.changes);
-                changes.into_iter().for_each(|(key, part)| r.tracer.work().light.put(key, part));
+                take_changes(&mut r);
             } else if phase >= 2 {
                 let other = (phase == 3).then(|| {
                     let mut b = Batch::default();
@@ -2444,12 +2534,7 @@ mod tests {
                 if std::mem::take(&mut cpu.redrawn) {
                     seen = cpu.light.moon.clone();
                 }
-                for ((at, size), texels) in &cpu.patches {
-                    for (y, row) in texels.chunks(size.x as usize * 4).enumerate() {
-                        let start = ((at.y as usize + y) * cpu.light.size.x as usize + at.x as usize) * 4;
-                        seen[start..][..row.len()].copy_from_slice(row);
-                    }
-                }
+                lay(&mut seen, cpu.light.size.x as usize, &cpu.patches);
                 r.upload();
                 last = Some(frame);
             }
@@ -2461,26 +2546,12 @@ mod tests {
                 println!("phase {phase} moon: {:.3}% of its worst tile alike with the CPU's", least * 100.0);
                 assert!(least >= 0.95, "phase {phase} moon against the CPU's: {least}");
             }
-            let size = r.lantern.sheet.size();
-            let mut maps = vec![0u8; size.element_product() as usize * 4];
-            r.ctx.texture_read_pixels(r.lantern.id, &mut maps);
-            let finer = if shadows { trace::FINER } else { 1 };
-            let [w, h] = trace::LANTERN_SIZE.to_array().map(|n| n as usize * finer);
-            let slot = |slot: usize, panes: usize| {
-                let at = (r.lantern.sheet.block(slot as u32) + uvec2(0, panes as u32 * Sheet::MAP.y)).as_usizevec2();
-                let rows = maps.chunks(size.x as usize * 4).skip(at.y).take(h);
-                rows.flat_map(|row| &row[at.x * 4..][..w * 4]).copied().collect::<Vec<u8>>()
-            };
-            let held = |map: &[u8], panes: usize| map[panes * w * h * 4..][..w * h * 4].to_vec();
-            let stood: Vec<(usize, f32)> = cpu.light.lamps.stand().map(|(slot, _, reach)| (slot, reach)).collect();
-            let lit = cpu.light.lamps.lit();
-            assert_eq!(lit.len(), lamps.len());
-            let mut all = vec![(0, trace::LANTERN_FAR, cpu.light.lantern.as_slice())];
-            all.extend(stood.iter().zip(&lit).map(|(&(at, reach), lamp)| (at, reach, lamp.map)));
-            for (at, scale, map) in all {
+            let (gpu, cpu) = (on_screen(&mut r), traced(&mut cpu, seen.clone()));
+            assert_eq!(cpu.maps.len(), 1 + lamps.len());
+            for ((at, scale, cpu), (_, _, gpu)) in cpu.maps.iter().zip(&gpu.maps) {
                 for panes in 0..2 {
-                    let (gpu, cpu) = (slot(at, panes), held(map, panes));
-                    let share = near_alike(&gpu, &cpu, scale);
+                    let (gpu, cpu) = (&gpu[panes], &cpu[panes]);
+                    let share = near_alike(gpu, cpu, *scale);
                     // Of the panes' rows BA is a colour, so it must be the same to the byte.
                     println!("phase {phase} map {at} panes {panes}: {:.3}% of texels alike", share * 100.0);
                     assert!(share >= 0.995, "phase {phase} map {at} panes {panes}: {share}");
@@ -2488,19 +2559,10 @@ mod tests {
                     assert!(panes == 1 || cpu.iter().any(|&b| b != 255), "nothing is in map {at}");
                 }
             }
-            let mut mist = vec![0u8; fog::SIDE * fog::SIDE * 4];
-            r.ctx.texture_read_pixels(r.fog, &mut mist);
-            let (share, worst) = alike(&mist, &cpu.mist.texels);
+            let (share, worst) = alike(&gpu.mist, &cpu.mist);
             println!("phase {phase} mist: {:.3}% within 3, worst {worst}", share * 100.0);
-            assert!(share >= 0.995 && mist.iter().any(|&b| b > 8), "mist {share}");
-            let size = probe_size();
-            let mut probes = vec![0u8; size.element_product() as usize * 4];
-            r.ctx.texture_read_pixels(r.probes, &mut probes);
-            let fine = probes::SIDE * size.x as usize * 4;
-            for (name, gpu, cpu) in [
-                ("fine", &probes[..fine], cpu.light.probe_texels()),
-                ("coarse", &probes[fine..], &cpu.light.deep.texels),
-            ] {
+            assert!(share >= 0.995 && gpu.mist.iter().any(|&b| b > 8), "mist {share}");
+            for ((name, gpu), cpu) in ["fine", "coarse"].into_iter().zip(&gpu.probes).zip(&cpu.probes) {
                 let (share, worst) = alike(gpu, cpu);
                 println!("phase {phase} {name} probes: {:.3}% within 3, worst {worst}", share * 100.0);
                 let least = if name == "coarse" { 1.0 } else { 0.995 };
@@ -2527,8 +2589,7 @@ mod tests {
             } else if step == 55 {
                 r.remove(key.unwrap());
             }
-            let changes = std::mem::take(&mut r.changes);
-            changes.into_iter().for_each(|(key, part)| r.tracer.work().light.put(key, part));
+            take_changes(&mut r);
             angle += if step == 70 { 0.5 } else { 0.01 };
             let turn = glam::Quat::from_rotation_z(angle);
             let centre = vec2(8.0 + step as f32 * 0.3, 8.0 + step as f32 * 0.1);
@@ -2554,6 +2615,49 @@ mod tests {
             sky_alike(&mut r, frame, false, &format!("turning, frame {step}"));
         }
         assert!(turns > 5, "the light was to come round, it turned {turns} times");
+
+        // The GPU given up while running: the CPU must trace all of it again and put it in the images. The figure stands
+        // still.
+        let frame = Frame {
+            lamp: (vec3(8.0, 8.0, 1.0), 7.0),
+            colour: LAMP,
+            centre: vec2(8.0, 8.0),
+            time,
+            toward: trace::MOON,
+            shadows: true,
+            sun: Some(vec3(0.3, 0.4, 0.7)),
+            glow: 2.0,
+            ..Default::default()
+        };
+        let mut go = |r: &mut Renderer| {
+            time += 1.0 / 60.0;
+            let work = r.tracer.work();
+            work.frame = Some(Frame { time, ..frame });
+            work.lamps.clone_from(&lamps);
+            work.figures = figure(8.0);
+            work.smoke.clone_from(&smoke);
+            work.run();
+            r.upload();
+        };
+        go(&mut r);
+        go(&mut r);
+        r.gpu.as_mut().unwrap().starve();
+        go(&mut r);
+        let work = r.tracer.work();
+        assert!(!work.light.gpu && work.frame.is_none());
+        work.forget();
+        // More than once, as the lamps take turns at their maps.
+        (0..10).for_each(|_| go(&mut r));
+        let gpu = on_screen(&mut r);
+        let work = r.tracer.work();
+        let moon = work.light.moon.clone();
+        let cpu = traced(work, moon);
+        assert_eq!(cpu.maps.len(), 1 + lamps.len());
+        assert!(gpu.moon == cpu.moon, "after falling back: the moon's map");
+        assert!(gpu.maps == cpu.maps, "after falling back: the lantern's and lamps' maps");
+        assert!(gpu.cast == cpu.cast, "after falling back: the figures' map");
+        assert!(gpu.mist == cpu.mist, "after falling back: the mist");
+        assert!(gpu.probes == cpu.probes, "after falling back: the probes");
     }
 
     /// `both_ways` in a process of its own, as miniquad opens only one window in each: the test `name` runs itself
