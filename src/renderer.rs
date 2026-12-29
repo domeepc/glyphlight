@@ -2339,8 +2339,12 @@ mod tests {
             let shadows = phase == 1;
             if phase >= 4 {
                 if phase == 4 {
+                    // As the renderer does, which a range has made a window already: streaming again would trace
+                    // every probe anew here and only those near the chunk there.
+                    if !r.streamed {
+                        cpu.stream();
+                    }
                     r.remove(1);
-                    cpu.stream();
                     cpu.light.put(1, None);
                     seen = cpu.light.moon.clone();
                 } else {
@@ -2452,7 +2456,8 @@ mod tests {
             ] {
                 let (share, worst) = alike(gpu, cpu);
                 println!("phase {phase} {name} probes: {:.3}% within 3, worst {worst}", share * 100.0);
-                assert!(share >= 0.995 && gpu.iter().step_by(4).any(|&b| b > 8), "{name} probes {share}");
+                let least = if name == "coarse" { 1.0 } else { 0.995 };
+                assert!(share >= least && gpu.iter().step_by(4).any(|&b| b > 8), "{name} probes {share}");
             }
         }
         // The streamed world now walked over, under a turning light, with chunks coming and going, and a leap: every
@@ -2504,21 +2509,39 @@ mod tests {
         assert!(turns > 5, "the light was to come round, it turned {turns} times");
     }
 
-    #[test]
-    #[ignore = "needs a window and a graphics card"]
-    fn the_gpu_draws_the_light_the_cpu_traces() {
+    /// `both_ways` in a process of its own, as miniquad opens only one window in each: the test `name` runs itself
+    /// again, and there opens it.
+    fn in_a_window(name: &str, heights: Option<Heights>) {
         struct Idle;
         impl EventHandler for Idle {
             fn update(&mut self) {}
             fn draw(&mut self) {}
         }
-        start(conf::Conf::default(), || {
-            both_ways(None);
-            println!("with a range");
-            // Far below the yard, so that the map moves well off its lowest point.
-            both_ways(Some(Heights { low: -204.0, high: 40.0 }));
+        const OWN: &str = "GLYPHLIGHT_OWN_WINDOW";
+        if std::env::var_os(OWN).is_none() {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.args([&format!("renderer::tests::{name}"), "--exact", "--ignored", "--nocapture"]).env(OWN, "1");
+            assert!(again.status().unwrap().success(), "{name} failed in its own process, see above");
+            return;
+        }
+        start(conf::Conf::default(), move || {
+            both_ways(heights);
             window::order_quit();
             Box::new(Idle)
         });
+    }
+
+    #[test]
+    #[ignore = "needs a window and a graphics card"]
+    fn the_gpu_draws_the_light_the_cpu_traces() {
+        in_a_window("the_gpu_draws_the_light_the_cpu_traces", None);
+    }
+
+    #[test]
+    #[ignore = "needs a window and a graphics card"]
+    fn the_gpu_draws_the_light_the_cpu_traces_with_a_range() {
+        // Far below the yard, so that the map moves well off its lowest point.
+        let range = Heights { low: -204.0, high: 40.0 };
+        in_a_window("the_gpu_draws_the_light_the_cpu_traces_with_a_range", Some(range));
     }
 }
