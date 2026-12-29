@@ -362,6 +362,50 @@ app.cursor = Some(Cursor { glyphs: vec![mark(7.0, -9.0, b'|', 0.6), mark(3.0, -3
 # }
 ```
 
+## Camera flights
+
+A flight is a way for the camera through the world, for cutscenes. You make it in the game itself:
+`app.edit_flight("intro.txt")` opens the editor on that file, a new one if there is none, and `app.editing()` says
+whether it is open. Call it from a key of your own.
+
+While it is open the game keeps running, but the camera is the editor's, the UI layer is dropped, and your function
+sees no keys, buttons, wheel or gamepad.
+
+| Key | |
+|---|---|
+| WASD, R, F | Fly, up and down; Shift faster |
+| Q, E, right drag | Turn |
+| Wheel, left drag | Zoom, pan |
+| K | Set a key at the playhead, in place of one within 0.05 s; at the end the playhead moves on 2 s |
+| X | Delete the key nearest the playhead |
+| Left, Right, `,`, `.` | Move the playhead, or jump from key to key |
+| `[`, `]` | Move the nearest key and all later ones by 0.1 s |
+| Space | Play or pause |
+| Enter | Save |
+| Escape | Save and leave; stays, saying why, if it cannot write |
+| Backspace | Leave without saving |
+
+Closing the window saves too. A file that is not a flight is refused and left alone.
+
+To play one, load it and put your scene's camera where it says, at a time you count yourself:
+
+```rust
+# use glyphlight::{app::App, film::Flight, renderer::Scene};
+# fn play(app: &App, scene: &mut Scene, flight: &Flight, time: &mut f32) {
+scene.camera = flight.at(*time, app.screen);
+*time += app.dt;
+let over = *time > flight.duration();
+# }
+```
+
+Between keys every number moves smoothly and never past a key, and two equal keys stand still. The turn is not wrapped:
+a key two rounds further on turns twice on the way. The zoom is by the window's height, so a narrow window shows less
+to the sides. A streamed world loads round what your game says: stream it round `flight.at(..).target` while a flight
+plays, and keep in mind that the editor flies wherever you like, past what is loaded.
+
+The file is text: `glyphlight flight 1`, then a line of `time x y z zoom turn` for each of 1 to 4096 keys, times from 0
+and rising, the turn in radians.
+
 ## Fur and hair
 
 ```rust,ignore
