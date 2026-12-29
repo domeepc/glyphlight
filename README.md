@@ -85,13 +85,14 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
   light is soft and throws shadows of the scenery only. A fire made of particles gives light by a lamp.
 - Physics gives no joints of its own; from Rust, `Physics::world` is Rapier itself and has them.
 - A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
-- Gamepads work on Linux only.
+- There is one gamepad: a stick, the D-pad and six buttons. On Windows only pads that speak XInput, as Xbox's do. Not yet
+  tried with a real pad on macOS and Windows.
 
 | System  | State |
 |---------|-------|
 | Linux   | Tested, OpenGL 3.3 |
 | macOS   | On Metal. Built and drawn in CI only |
-| Windows | The library and the Rust demo compile for `windows-gnu`; never run |
+| Windows | Built and tested in CI, without a window; never drawn |
 
 ## Licences
 

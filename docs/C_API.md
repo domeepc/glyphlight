@@ -36,11 +36,11 @@ The static library also needs system frameworks. This command lists them. It was
 cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs
 ```
 
-### Windows (compiles, never run)
+### Windows (only in CI, without a window)
 
-The library was cross-compiled for `x86_64-pc-windows-gnu`. That needs a workaround: `maudio-sys` ships C enums of
+CI builds the library and runs its tests with the Microsoft toolchain. Cross-compiling for `x86_64-pc-windows-gnu` needs a workaround: `maudio-sys` ships C enums of
 the wrong sign for this target, so its `pregen_bindings/miniaudio-*/x86_64-pc-windows-gnu.rs` must first be replaced
-by the `-msvc.rs` file next to it. The Microsoft toolchain should not need this; it was not tried.
+by the `-msvc.rs` file next to it.
 
 With the Microsoft toolchain the build should make `glyphlight.dll` with `glyphlight.dll.lib`, and the static `glyphlight.lib`. Link the first
 import library and put the DLL next to the program. For the static library, run the command above to list what else
@@ -293,7 +293,8 @@ lets it fall.
   takes hundreds of megabytes, as the moonlight starts at the origin.
 - There is one lantern and one great light, sun or moon.
 - Characters 32 to 127 only. Other bytes in text show as `?`.
-- Gamepads work only on Linux.
+- One gamepad, and on Windows only one that speaks XInput, as Xbox's do. Not yet tried with a real pad on macOS and
+  Windows.
 - A ray or a character sees bodies as of the last step. Before the first step it sees none.
 - A cloth of 16 by 16 points is cheap; 32 by 32 lying on things can take several milliseconds a step, and stretches
   more when it moves fast.
