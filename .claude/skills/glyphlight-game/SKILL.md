@@ -108,7 +108,7 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
 - **No sound and no error to handle** → no audio device; the engine prints a line and runs silent. One-shots
   past 32 at once are dropped, and loops are silent until `set_loop` raises them.
 - **Progress lost on close** → nothing saved in the last call → save when `app.closing` is set.
-- **No gamepad on macOS or Windows** → pads are read on Linux only → keep a keyboard path.
+- **A PlayStation or Switch pad does nothing on Windows** → only XInput is read there → keep a keyboard path.
 
 ## Related skills
 

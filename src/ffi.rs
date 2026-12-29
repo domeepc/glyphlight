@@ -283,7 +283,7 @@ pub struct GlyCursorGlyph {
     pub color: GlyVec3,
 }
 
-/// The gamepad. All zero without one, and always outside Linux.
+/// The gamepad. All zero without one.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GlyPad {

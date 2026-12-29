@@ -450,7 +450,7 @@ typedef struct GlyVec2 {
   float y;
 } GlyVec2;
 
-// The gamepad. All zero without one, and always outside Linux.
+// The gamepad. All zero without one.
 typedef struct GlyPad {
   // -1 to 1, y up.
   struct GlyVec2 stick;
