@@ -113,6 +113,10 @@ ids are 64 bits wide.
 | | `gly_key_down` | Whether a key is held |
 | | `gly_key_pressed` | Whether a key went down this frame |
 | | `gly_save_frame` | Saves this frame as a PPM picture |
+| | `gly_set_profile` | Shows where each frame's time goes, and times the graphics card |
+| | `gly_profile` | The time of each stage, -1 while never measured; gives how many stages there are |
+| | `gly_compare` | Measures what each switch of the look now on costs |
+| | `gly_costs` | What `gly_compare` found, 0 entries until it is done |
 | Drawing | `gly_load_world` | Uploads the static world |
 | | `gly_add_chunk` | Adds one chunk of a world too large to load at once, and gives its key |
 | | `gly_remove_chunk` | Takes a chunk out again |
