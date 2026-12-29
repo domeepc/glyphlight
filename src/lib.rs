@@ -10,6 +10,7 @@ pub mod film;
 mod fog;
 pub mod gamepad;
 mod glb;
+mod glow;
 mod gpu;
 pub mod hair;
 mod lamps;

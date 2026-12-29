@@ -41,6 +41,8 @@ pub struct Frame {
     /// `Look::shadows`, and the height of what the camera looks at.
     pub shadows: bool,
     pub height: f32,
+    /// `Look::glow_light`.
+    pub glow: f32,
     /// `Look::deep`: the colour of what comes straight from the great light, to be bounced.
     pub sun: Option<Vec3>,
 }
@@ -125,6 +127,7 @@ impl Work {
             times[stage as usize] += at.elapsed().as_secs_f32() * 1000.0;
             at = Instant::now();
         };
+        self.light.glow_light = frame.glow;
         // Before the figures, whose shadows lie on whichever map this leaves.
         let at_once = std::mem::take(&mut self.at_once);
         self.redrawn |= self.light.fit_span();
@@ -276,6 +279,27 @@ mod tests {
         assert!(!old.fits(&Frame { centre: old.centre + 2.0, ..old }));
         assert!(!old.fits(&Frame { time: old.time - 0.1, ..old }));
         assert!(!old.fits(&Frame { cut: 1, ..old }));
+    }
+
+    #[test]
+    fn a_chunk_taken_away_takes_the_light_it_gave() {
+        let mut b = Batch::default();
+        b.block(vec3(4.0, 4.0, 0.5), Vec3::splat(0.25), 0.0, Vec3::X, Material::Glow);
+        let mut work = Work::default();
+        work.load(Light::new(&[(Vec2::ZERO, b)]));
+        let lit = |work: &mut Work, time: f32, glow: f32| {
+            let centre = vec2(4.0, 4.0);
+            work.frame = Some(Frame { centre, time, glow, toward: crate::trace::MOON, ..Default::default() });
+            work.run();
+            work.light.probe_texels().chunks(4).map(|t| t[0] as u32).sum::<u32>()
+        };
+        assert_eq!(lit(&mut work, 0.0, 0.0), 0);
+        let first = lit(&mut work, 0.1, 1.0);
+        assert!(first > 0);
+        work.light.put(0, None);
+        // It eases out.
+        let after = (0..80).map(|i| lit(&mut work, 0.2 + i as f32 / 60.0, 1.0)).collect::<Vec<_>>();
+        assert!(after[1] > 0 && after[1] < first && after[79] == 0, "{first} {after:?}");
     }
 
     #[test]

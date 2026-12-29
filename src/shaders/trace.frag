@@ -9,7 +9,7 @@ vec2 bytes(float x) {
     return vec2(v >> 8, v & 255) / 255.0;
 }
 
-#if defined(MAPS) || defined(HEIGHTS)
+#if defined(MAPS) || defined(HEIGHTS) || defined(SHINE)
 // [0] the tree over the parts' trees, in `u_moving`: its nodes' first texel, first leaf, triangles' first texel and
 // count. [1] the figures' tree, the same.
 uniform sampler2D u_world;  // the parts' trees, see `Bvh::texels`
@@ -118,7 +118,7 @@ vec2 dyed(vec3 colour) {
 }
 #endif
 
-#if defined(HEIGHTS) || defined(MIST) || defined(RELIT) || defined(RELIT_OUT)
+#if defined(HEIGHTS) || defined(MIST) || defined(RELIT) || defined(RELIT_OUT) || defined(SHINE)
 // What is left of `a` in 0..n, also for `a` below 0, which `%` does not promise.
 ivec2 wrapped(ivec2 a, ivec2 n) {
     ivec2 m = abs(a) % n;
@@ -263,7 +263,7 @@ void main() {
 }
 #endif
 
-#if defined(RELIT) || defined(RELIT_OUT)
+#if defined(RELIT) || defined(RELIT_OUT) || defined(SHINE)
 // [4] the block's first cell, how far the light eases, the number of this update. [5] probes along a side, layers,
 // layers across the image, ground units between probes. [6] how far past the lantern's light a column is still lit by
 // it, then 1 for the coarse block.
@@ -348,8 +348,61 @@ void main() {
 }
 #endif
 
+#ifdef SHINE
+// [1] where the block's table of tiles begins in `u_moving`, the world tile it starts at, and tiles along a side. [2]
+// columns a side of a tile, the height between layers, every how many traces a column takes its turn at the restless,
+// and how far it then eases. A tile is its emitters' first texel, their count and whether
+// it is restless; an emitter is two texels, where and `q`, then its colour and reach.
+uniform sampler2D u_previous; // what glows gave, as it was
+
+void main() {
+    ivec2 origin;
+    ivec3 probe = standing(origin);
+    int side = int(u_rings[5].x);
+    ivec2 cell = ivec2(u_rings[4].xy) + wrapped(probe.xy - ivec2(u_rings[4].xy), ivec2(side));
+    ivec2 tile = ivec2(floor(vec2(cell) / u_rings[2].x)) - ivec2(u_rings[1].yz);
+    int across = int(u_rings[1].w);
+    float ease = u_rings[2].w;
+    bool born = texelFetch(u_hits, ray_at(probe.xy, probe.z, 2) + ivec2(1, 0), 0).w == u_rings[4].w || ease >= 1.0;
+    frag = texelFetch(u_previous, ivec2(gl_FragCoord.xy), 0);
+    if (any(lessThan(tile, ivec2(0))) || any(greaterThanEqual(tile, ivec2(across)))) return;
+    ivec4 list = ivec4(texel(u_moving, int(u_rings[1].x) + tile.y * across + tile.x));
+    if (!born && (list.z == 0 || (probe.x + probe.y + int(u_rings[4].w)) % int(u_rings[2].z) != 0)) {
+        // Off its turn it waits; at rest it is as it was.
+        return;
+    }
+    vec3 p = vec3((vec2(cell) + 0.5) * u_rings[5].w, (float(probe.z) + 0.5) * u_rings[2].y);
+    vec3 sum = vec3(0.0), colour = vec3(0.0);
+    // `glow::Emitter::given`.
+    for (int i = 0; i < min(list.y, MOST); i++) {
+        vec4 a = texel(u_moving, list.x + 2 * i), b = texel(u_moving, list.x + 2 * i + 1);
+        vec3 to = a.xyz - p;
+        float d2 = dot(to, to), reach2 = b.w * b.w;
+        if (d2 >= reach2) continue;
+        float d = sqrt(d2);
+        if (d > SHORT) {
+            vec3 dir = to / d, inv = 1.0 / mix(dir, vec3(1e-9), lessThan(abs(dir), vec3(1e-9)));
+            float far = d - SHORT;
+            bool met = false;
+            world(DARK, p, dir, inv, 0.0, far, met, colour);
+            if (met) continue;
+        }
+        float fade = 1.0 - (d2 / reach2) * (d2 / reach2);
+        sum += b.rgb * (a.w / (d2 + a.w) * fade * fade);
+    }
+    frag = vec4(born ? sum : mix(frag.rgb, sum, ease), 0.0);
+}
+#endif
+
 #ifdef RELIT_OUT
 uniform sampler2D u_previous; // the light
+uniform sampler2D u_shine;    // what glows gives, if `u_rings[6].z`
+
+vec4 lit(ivec2 at) {
+    vec4 light = texelFetch(u_previous, at, 0);
+    if (u_rings[6].z > 0.5) light.rgb += texelFetch(u_shine, at, 0).rgb;
+    return light;
+}
 
 bool buried(ivec2 slot, int k) {
     return texelFetch(u_hits, ray_at(slot, k, 1) + ivec2(1, 0), 0).w > 0.5;
@@ -359,7 +412,7 @@ void main() {
     ivec2 origin;
     ivec3 probe = standing(origin);
     int side = int(u_rings[5].x);
-    vec4 light = texelFetch(u_previous, ivec2(gl_FragCoord.xy), 0);
+    vec4 light = lit(ivec2(gl_FragCoord.xy));
     // Shut in a trunk or a wall, it takes its neighbours' light instead.
     if (buried(probe.xy, probe.z)) {
         vec4 sum = vec4(0.0);
@@ -368,7 +421,7 @@ void main() {
             ivec2 step = i < 2 ? ivec2(i * 2 - 1, 0) : ivec2(0, i * 2 - 5);
             ivec2 by = wrapped(probe.xy + step, ivec2(side));
             if (buried(by, probe.z)) continue;
-            sum += texelFetch(u_previous, origin + by, 0);
+            sum += lit(origin + by);
             clear += 1.0;
         }
         if (clear > 0.0) light = sum / clear;

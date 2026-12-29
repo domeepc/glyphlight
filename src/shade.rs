@@ -213,7 +213,7 @@ impl Shade {
                 let area = run.iter().map(|t| area(t.corners())).sum();
                 put(corners().sum::<Vec3>() / (3 * run.len()) as f32, area);
             } else {
-                run.iter().for_each(|t| points(t.corners(), &mut put));
+                run.iter().for_each(|t| points(t.corners(), POINT, &mut put));
             }
         }
         let (skin, filled) = (&self.skin, &self.filled);
@@ -416,7 +416,7 @@ fn area([a, b, c]: [Vec3; 3]) -> f32 {
 }
 
 /// Hands over a triangle as points with the surface each stands for, cut up while it is large.
-fn points([a, b, c]: [Vec3; 3], put: &mut impl FnMut(Vec3, f32)) {
+pub(super) fn points([a, b, c]: [Vec3; 3], limit: f32, put: &mut impl FnMut(Vec3, f32)) {
     let sides = [(b - c).length_squared(), (c - a).length_squared(), (a - b).length_squared()];
     let longest = if sides[0] >= sides[1].max(sides[2]) { 0 } else { 1 + (sides[2] > sides[1]) as usize };
     // What is larger than the block of air is no figure, and would take long to cut up.
@@ -424,13 +424,13 @@ fn points([a, b, c]: [Vec3; 3], put: &mut impl FnMut(Vec3, f32)) {
     if sides[longest] > 1600.0 || sides[longest].is_nan() {
         return;
     }
-    if sides[longest] <= POINT * POINT {
+    if sides[longest] <= limit * limit {
         return put((a + b + c) / 3.0, area([a, b, c]));
     }
     let (tip, p, q) = [(a, b, c), (b, c, a), (c, a, b)][longest];
     let mid = (p + q) * 0.5;
-    points([tip, p, mid], put);
-    points([tip, mid, q], put);
+    points([tip, p, mid], limit, put);
+    points([tip, mid, q], limit, put);
 }
 
 #[cfg(test)]
@@ -486,7 +486,7 @@ mod tests {
             let mut corners = [open, open + Vec3::X * 0.1, open + Vec3::Z * 2.0];
             corners[i] = Vec3::NAN;
             let mut puts = 0;
-            points(corners, &mut |at, _| {
+            points(corners, POINT, &mut |at, _| {
                 puts += 1;
                 assert!(at.is_nan());
             });

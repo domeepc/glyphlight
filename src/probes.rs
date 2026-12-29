@@ -2,6 +2,7 @@
 //! probes on a world grid round the camera. Each remembers what its rays hit, so that a frame only
 //! relights those points; new rays are cast only for the rows that walking brings in. A second, coarse block
 //! (`Probes::deep`) serves halls and caves, and does a bounded part of its work each frame.
+use super::glow::{Glow, SETTLE, Tiles};
 use super::lamps::Lit;
 use super::trace::{Bvh, LANTERN_FAR, bands, map_light, reaching};
 use glam::{IVec2, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
@@ -42,6 +43,10 @@ struct Shape {
     /// A column is relit every this many frames; and by all but the lantern, every this many.
     turns: usize,
     other_turns: usize,
+    /// Columns a side of a tile that lists what glows within reach of it.
+    tile: i32,
+    /// What glows is followed by a column every this many traces.
+    shines: usize,
 }
 
 const FINE: Shape = Shape {
@@ -56,6 +61,8 @@ const FINE: Shape = Shape {
     again: 6,
     turns: 1,
     other_turns: 4,
+    tile: 8,
+    shines: 2,
 };
 
 const DEEP: Shape = Shape {
@@ -71,6 +78,8 @@ const DEEP: Shape = Shape {
     again: 1,
     turns: 8,
     other_turns: 8,
+    tile: 4,
+    shines: 4,
 };
 
 /// What reaches a point that faces `normal` from all but the lantern.
@@ -95,6 +104,9 @@ struct Probe {
     buried: bool,
     /// Bounced light and open sky, eased.
     light: Vec4,
+    /// What glows gives it, and that eased.
+    aim: Vec3,
+    shine: Vec3,
 }
 
 #[derive(Clone, Default)]
@@ -121,13 +133,16 @@ pub struct Probes {
     /// What the last update went by, for the GPU.
     first: IVec2,
     ease: f32,
+    /// What glows within reach, a tile of columns at a time.
+    pub(super) tiles: Tiles,
 }
 
 impl Default for Probes {
     /// The fine block.
     fn default() -> Self {
         let (first, ease) = (IVec2::ZERO, 1.0);
-        Self { shape: &FINE, columns: Vec::new(), time: 0.0, frame: 0, texels: Vec::new(), gpu: false, first, ease }
+        let (columns, texels, tiles) = Default::default();
+        Self { shape: &FINE, columns, time: 0.0, frame: 0, texels, gpu: false, first, ease, tiles }
     }
 }
 
@@ -240,17 +255,17 @@ impl Probes {
         lamp: (Vec3, f32, Vec3),
         time: f32,
     ) -> &[u8] {
-        self.update_with(trees, map, centre, lamp, None, time)
+        self.update_with(trees, map, centre, lamp, Default::default(), time)
     }
 
-    /// `update`, with what reaches the probes' hits from all but the lantern.
+    /// `update`, with what reaches the probes' hits from all but the lantern, and what glows.
     pub(super) fn update_with<T: Borrow<Bvh> + Sync>(
         &mut self,
         trees: &[T],
         map: &[u8],
         centre: Vec2,
         lamp: (Vec3, f32, Vec3),
-        others: Option<Others>,
+        (others, glow): (Option<Others>, Glow),
         time: f32,
     ) -> &[u8] {
         let shape = self.shape;
@@ -289,7 +304,7 @@ impl Probes {
                     // What was lit eases on to what the new rays find.
                     if !fresh {
                         for (new, old) in probes.iter_mut().zip(&column.probes) {
-                            (new.light, new.other) = (old.light, old.other);
+                            (new.light, new.other, new.aim, new.shine) = (old.light, old.other, old.aim, old.shine);
                         }
                     }
                     if fresh {
@@ -318,16 +333,23 @@ impl Probes {
                 }
             }
         });
+        self.tiles.update(glow, first, (side, shape.step, shape.rise), shape.tile);
+        self.tiles.every = shape.shines;
+        self.tiles.ease = 1.0 - (1.0 - self.ease).powi(shape.shines as i32);
+        if !self.gpu {
+            self.shine(glow.dark);
+        }
         for y in 0..if self.gpu { 0 } else { side } {
             for x in 0..side {
                 for k in 0..layers {
                     let at = |x: usize, y: usize| self.columns[y % side * side + x % side].probes.get(k);
                     // A column that has yet to be traced reads as it was.
                     let Some(probe) = at(x, y) else { continue };
-                    let mut light = probe.light;
+                    let lit = |p: &Probe| p.light + p.shine.extend(0.0);
+                    let mut light = lit(probe);
                     if probe.buried {
                         let by = [at(x + 1, y), at(x + side - 1, y), at(x, y + 1), at(x, y + side - 1)];
-                        let clear: Vec<Vec4> = by.iter().flatten().filter(|p| !p.buried).map(|p| p.light).collect();
+                        let clear: Vec<Vec4> = by.iter().flatten().filter(|p| !p.buried).map(|p| lit(p)).collect();
                         if !clear.is_empty() {
                             light = clear.iter().sum::<Vec4>() / clear.len() as f32;
                         }
@@ -340,6 +362,36 @@ impl Probes {
             }
         }
         &self.texels
+    }
+
+    /// What glows gives the probes past `dark`: worked out where the column is new or its tile's list is, then eased
+    /// while the tile is restless.
+    fn shine(&mut self, dark: &[&Bvh]) {
+        let Self { shape, ref tiles, ref mut columns, frame, .. } = *self;
+        let Tiles { every, ease, .. } = *tiles;
+        bands(columns, shape.side, |row, columns| {
+            for (x, column) in columns.iter_mut().enumerate() {
+                let Some(cell) = column.cell else { continue };
+                let Some(tile) = tiles.of(cell) else { continue };
+                let new = column.born == frame || ease >= 1.0;
+                if !new && tile.restless > 0 && !(x + row + frame).is_multiple_of(every) {
+                    continue;
+                }
+                // Every column has had a turn since the change before this ends.
+                let stale = new || tile.restless as usize + every > SETTLE as usize;
+                let at = (cell.as_vec2() + 0.5) * shape.step;
+                let far = tile.list.iter().fold(0.0f32, |far, e| far.max(e.reach));
+                let near = if stale { reaching(dark, at - far, at + far) } else { Vec::new() };
+                for (k, probe) in column.probes.iter_mut().enumerate() {
+                    if stale {
+                        let p = at.extend((k as f32 + 0.5) * shape.rise);
+                        probe.aim = tile.list.iter().map(|e| e.given(p, &near)).sum();
+                    }
+                    let eases = !new && tile.restless > 0;
+                    probe.shine = if eases { probe.shine.lerp(probe.aim, ease) } else { probe.aim };
+                }
+            }
+        });
     }
 
     /// For `trace.frag`: the block's first cell, side, layers, layers across its image, step and reach past a lamp,
@@ -484,7 +536,7 @@ mod tests {
         let off = (Vec3::ZERO, 0.0, Vec3::ONE);
         let lit = |walls: &[Bvh], others: Option<Others>| {
             let mut probes = Probes::deep();
-            probes.update_with(walls, &[], Vec2::ZERO, off, others, 0.0);
+            probes.update_with(walls, &[], Vec2::ZERO, off, (others, Default::default()), 0.0);
             let at = |p: Vec2| {
                 let slot = (p / DEEP_STEP).floor().as_ivec2().rem_euclid(IVec2::splat(DEEP_SIDE as i32));
                 probes.columns[slot.y as usize * DEEP_SIDE + slot.x as usize].probes[1].light

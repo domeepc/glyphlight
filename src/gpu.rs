@@ -2,6 +2,7 @@
 //! into the images the CPU would otherwise upload, in the same packing. The CPU still builds the trees, casts the
 //! probes' rays and decides what wants drawing, and traces all of it itself where there is no GPU to do it.
 use super::fog;
+use super::glow::Tiles;
 use super::lamps::MOST;
 #[cfg(target_os = "macos")]
 use super::metal::{Bindings, BufferId, Context, Pipeline, PipelineParams, RenderPass, TextureId, UniformsSource};
@@ -241,6 +242,12 @@ pub(super) struct Gpu {
     probes: RenderPass,
     sums: State,
     light: State,
+    /// What glows gives the probes, whether each block has been drawn into it, and where this trace's table of tiles
+    /// begins in `moving`.
+    shine: State,
+    shining: Pipeline,
+    glowed: [bool; 2],
+    tables: [usize; 2],
 }
 
 impl Gpu {
@@ -271,6 +278,7 @@ impl Gpu {
         let maps = pipeline("maps", all)?;
         let mist = [pipeline("mist", all)?, pipeline("mist_out", all)?];
         let relit = [pipeline("relit", all)?, pipeline("relit_out", all)?];
+        let shining = pipeline("shine", all)?;
         let heights = [pipeline("heights", rg)?, pipeline("heights", all)?];
         let turned = [pipeline("turned", rg)?, pipeline("turned", all)?];
         let [lantern, fog, probes] = targets.map(|image| ctx.new_render_pass(image, None));
@@ -296,9 +304,13 @@ impl Gpu {
             probes,
             sums: State::new(ctx, UVec2::splat(fog::SIDE as u32)),
             light: State::new(ctx, super::renderer::probe_size()),
+            shine: State::new(ctx, super::renderer::probe_size()),
+            shining,
+            glowed: [false; 2],
+            tables: [0; 2],
         };
         #[cfg(not(target_os = "macos"))]
-        for pass in [new.lantern, new.fog, new.probes, new.sums.passes[0], new.light.passes[0]] {
+        for pass in [new.lantern, new.fog, new.probes, new.sums.passes[0], new.light.passes[0], new.shine.passes[0]] {
             ctx.begin_pass(Some(pass), PassAction::Nothing);
             let status = unsafe { gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER) };
             ctx.end_render_pass();
@@ -312,6 +324,7 @@ impl Gpu {
     /// Lets go of the last world.
     pub(super) fn clear(&mut self) {
         self.parts.clear();
+        self.glowed = [false; 2];
     }
 
     /// Brings the image of the trees up to the parts `light` says have changed.
@@ -363,7 +376,7 @@ impl Gpu {
     }
 
     /// Writes this trace's `moving`: the tree over the parts' trees, and the figures'. Gives how each is found.
-    fn stand(&mut self, ctx: &mut Context, figures: Option<&Bvh>) -> Result<[[f32; 4]; 2], String> {
+    fn stand(&mut self, ctx: &mut Context, figures: Option<&Bvh>, tiles: [&Tiles; 2]) -> Result<[[f32; 4]; 2], String> {
         let trees: Vec<(&Placed, &Tree)> =
             self.parts.iter().flatten().flat_map(|p| p.trees.iter().map(move |t| (p, t))).collect();
         let mut texels = Vec::new();
@@ -381,6 +394,18 @@ impl Gpu {
         if let Some(figures) = figures.filter(|f| !f.is_empty()) {
             let [nodes, first_leaf, tris] = figures.texels(&mut texels);
             found[1] = [nodes, first_leaf, tris, figures.tris().len()].map(|n| n as f32);
+        }
+        for (block, tiles) in tiles.into_iter().enumerate() {
+            let table = texels.len();
+            self.tables[block] = table;
+            texels.resize(table + tiles.tiles.len(), [0.0; 4]);
+            for (i, tile) in tiles.tiles.iter().enumerate() {
+                let start = texels.len();
+                texels[table + i] = [start as f32, tile.list.len() as f32, tile.restless as f32, 0.0];
+                for e in &tile.list {
+                    texels.extend([e.at.extend(e.q).to_array(), e.color.extend(e.reach).to_array()]);
+                }
+            }
         }
         let rows = texels.len().div_ceil(WIDE) as u32;
         if rows > self.most_rows {
@@ -419,7 +444,8 @@ impl Gpu {
     /// Brings the trees' images to what `work` holds, before any of the draws.
     pub(super) fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;
-        self.found = self.stand(ctx, work.stood.as_ref())?;
+        let tiles = work.light.blocks().map(|block| &block.tiles);
+        self.found = self.stand(ctx, work.stood.as_ref(), tiles)?;
         Ok(())
     }
 
@@ -656,12 +682,15 @@ impl Gpu {
         }
 
         // The probes: the fine block and, when the great light is bounced, the coarse one under it in the images.
-        profile.gpu(Stage::LightProbes);
         let sun = frame.sun.map_or([0.0; 4], |colour| colour.extend(1.0).to_array());
         let target = self.light.size.as_vec2();
         let (pass, now, before) = self.light.turn();
         let mut drawn = Vec::new();
-        for (coarse, block) in work.light.blocks().into_iter().enumerate().take(1 + frame.sun.is_some() as usize) {
+        let mut shone = Vec::new();
+        let blocks = 1 + frame.sun.is_some() as usize;
+        // A block that is left out keeps nothing worth easing from.
+        self.glowed[1] &= blocks == 2;
+        for (coarse, block) in work.light.blocks().into_iter().enumerate().take(blocks) {
             let [update, shape, near] = block.pass();
             let [side, layers, across] = [shape[0], shape[1], shape[2]].map(|n| n as u32);
             for (row, texels) in block.unsent() {
@@ -676,8 +705,33 @@ impl Gpu {
             rings[7] = sun;
             let at = vec2(0.0, (coarse * probes::SIDE) as f32);
             let size = uvec2(side * across, side * layers.div_ceil(across)).as_vec2();
+            // Once anything has glowed, its pass goes on, or columns new to the block would keep what others left.
+            if block.tiles.any() || self.glowed[coarse] {
+                let tiles = &block.tiles;
+                let mut shine = rings;
+                [shine[0], shine[1]] = [top, [self.tables[coarse] as f32, 0.0, 0.0, tiles.across as f32]];
+                [shine[1][1], shine[1][2]] = [tiles.first.x as f32, tiles.first.y as f32];
+                shine[2] = [tiles.tile as f32, tiles.rise, tiles.every as f32, tiles.ease];
+                if !std::mem::replace(&mut self.glowed[coarse], true) {
+                    shine[2][3] = 1.0;
+                }
+                shone.push(((at, size, target), Uniforms { rings: shine, ..base }));
+                rings[6][2] = 1.0;
+            }
             drawn.push(((at, size, target), Uniforms { rings, ..base }));
         }
+        if !shone.is_empty() {
+            profile.gpu(Stage::LightGlow);
+            let (pass, _, before) = self.shine.turn();
+            ctx.begin_pass(Some(pass), PassAction::Nothing);
+            for (rect, uniforms) in shone {
+                let images = [self.world.id, self.moving.id, before, self.hits.id];
+                self.quad(ctx, &self.shining, &images, rect, uniforms);
+            }
+            ctx.end_render_pass();
+        }
+        profile.gpu(Stage::LightProbes);
+        let shine = self.shine.images[self.shine.last];
         ctx.begin_pass(Some(pass), PassAction::Nothing);
         for &(rect, uniforms) in &drawn {
             let images = [self.hits.id, before, self.images[0], moon];
@@ -686,7 +740,7 @@ impl Gpu {
         ctx.end_render_pass();
         ctx.begin_pass(Some(self.probes), PassAction::Nothing);
         for &(rect, uniforms) in &drawn {
-            self.quad(ctx, &self.relit[1], &[now, self.hits.id], rect, uniforms);
+            self.quad(ctx, &self.relit[1], &[now, self.hits.id, shine], rect, uniforms);
         }
         ctx.end_render_pass();
     }

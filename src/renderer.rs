@@ -3,6 +3,7 @@
 //! depth buffer.
 use super::camera::{Camera, TALL};
 use super::fog;
+use super::glow;
 use super::gpu::{self, Gpu};
 use super::lamps;
 pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
@@ -162,6 +163,9 @@ pub struct Look {
     /// Strength of the great light seen in the dust where it comes in, and of the lamps' glow in the air. 0 is none,
     /// 1 usual, at most 4. With `deep` the shafts show indoors only.
     pub shafts: f32,
+    /// Strength of the light that every surface of `mesh::Material::Glow` gives off, black ones aside: 1 usual, at
+    /// most 8, 0 none. It reaches what the probes of bounced light reach, and its shadows are as coarse as they.
+    pub glow_light: f32,
     /// See `Open`.
     pub open: Open,
     /// Plants that answer the wind's direction: all loose glyphs that bend lean the way it blows, gusts run through
@@ -327,6 +331,7 @@ impl Default for Look {
             weather: Weather::default(),
             deep: false,
             shafts: 0.0,
+            glow_light: 1.0,
             open: Open::default(),
             plants: false,
             shadows: false,
@@ -584,7 +589,7 @@ struct Program {
 
 /// Every program there is. For Metal they are translated beforehand, see `tests::shaders_for_metal_are_up_to_date`.
 #[cfg(any(test, not(target_os = "macos")))]
-fn programs() -> [Program; 16] {
+fn programs() -> [Program; 17] {
     const LIGHT: &[&str] = &["u_lantern", "u_moon", "u_probes", "u_fog"];
     const LIT_ATLAS: &[&str] = &["tex0", "u_lantern", "u_moon", "u_probes", "u_fog"];
     const TEXTURES: &[&str] = &["tex0", "tex1", "tex2", "tex3", "tex4"];
@@ -602,6 +607,16 @@ fn programs() -> [Program; 16] {
     );
     let maps = format!("#define MAPS\n{kinds}");
     let heights = "#define HEIGHTS".to_string();
+    let shine = format!(
+        "#define SHINE\nconst int DARK = {};\nconst int HIT = {};\nconst int RAYS = {};\nconst int DEEP_ROW = {};\n\
+         const int MOST = {};\nconst float SHORT = {:?};",
+        trace::DARK,
+        probes::HIT,
+        probes::RAYS,
+        probes::SIDE,
+        glow::MOST,
+        glow::SHORT
+    );
     let mist = format!(
         "#define MIST\nconst int MIST_SIDE = {};\nconst float MIST_STEP = {:?};\nconst int MIST_FINE = {};\n\
          const float MIST_WET = {:?};",
@@ -634,11 +649,12 @@ fn programs() -> [Program; 16] {
         ("ui", glyph, LIT_ATLAS, "#define UI"),
         ("maps", trace, &["u_world", "u_moving"], &maps),
         ("heights", trace, &["u_world", "u_moving"], &heights),
+        ("shine", trace, &["u_world", "u_moving", "u_previous", "u_hits"], &shine),
         ("turned", trace, &["u_previous"], "#define TURNED"),
         ("mist", trace, &["u_lantern", "u_moon", "u_previous"], &mist),
         ("mist_out", trace, &["u_previous"], &mist_out),
         ("relit", trace, &["u_hits", "u_previous", "u_lantern", "u_moon"], &relit),
-        ("relit_out", trace, &["u_previous", "u_hits"], &relit_out),
+        ("relit_out", trace, &["u_previous", "u_hits", "u_shine"], &relit_out),
     ]
     .map(|(name, (vert, frag), images, define)| Program { name, vert, frag, images, define: define.into() })
 }
@@ -1478,7 +1494,7 @@ impl Renderer {
 
     /// Puts the light traced since the last frame on the GPU, if it still fits `now`, or traces it at once. Waits for the
     /// tracer.
-    fn relight(&mut self, now: Frame, actors: &Batch, still: &Batch) -> Lit {
+    fn relight(&mut self, now: Frame, actors: &Batch, still: &Batch, close: &Batch) -> Lit {
         let began = Instant::now();
         self.tracer.work();
         self.profile.lap(Stage::Wait, began);
@@ -1494,7 +1510,7 @@ impl Renderer {
             self.upload();
         }
         if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
-            self.aim(now, actors, still);
+            self.aim(now, actors, still, close);
             self.tracer.work().forget();
             let began = Instant::now();
             self.tracer.work().run();
@@ -1521,13 +1537,17 @@ impl Renderer {
     }
 
     /// Hands a frame and the figures in it to the tracer, with `Look::shadows` what lies still and the smoke too.
-    fn aim(&mut self, frame: Frame, actors: &Batch, still: &Batch) {
+    fn aim(&mut self, frame: Frame, actors: &Batch, still: &Batch, close: &Batch) {
         let count = |b: &Batch| (b.indices.len() - b.shadowless.iter().map(|r| r.len()).sum::<usize>()) / 3;
         let work = self.tracer.work();
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
         work.figures = if count(actors) <= FIGURE_TRIANGLES { trace::solids(actors) } else { Vec::new() };
         work.smoke.clear();
+        work.light.movers.clear();
+        if frame.glow > 0.0 {
+            work.light.movers.extend([actors, still, close].into_iter().flat_map(glow::glowing));
+        }
         if frame.shadows {
             if work.figures.len() + count(still) <= FIGURE_TRIANGLES {
                 work.figures.append(&mut trace::solids(still));
@@ -1607,6 +1627,7 @@ impl Renderer {
             toward: sky.toward,
             weather,
             shadows: look.shadows,
+            glow: held_amount(look.glow_light, 8.0, 0.0),
             height: scene.camera.target.z,
             view: (window * 0.5 / scene.camera.pixels_per_unit()).min(Vec2::splat(40.0)),
             // What `lit()` gives for what comes straight from it.
@@ -1619,7 +1640,7 @@ impl Renderer {
         };
         let held = self.lit.take().filter(still_good);
         let kept = held.is_some();
-        let lit = held.unwrap_or_else(|| self.relight(now, actors, still));
+        let lit = held.unwrap_or_else(|| self.relight(now, actors, still, close));
         let Lit {
             traced,
             toward,
@@ -1898,7 +1919,7 @@ impl Renderer {
         self.lit = Some(lit);
         // Traced while this frame waits for the screen, and used in the next, or the first after that to find it done.
         if !kept {
-            self.aim(now, actors, still);
+            self.aim(now, actors, still, close);
             self.tracer.start();
         }
         self.profile.drawn(began);
@@ -2117,7 +2138,10 @@ mod tests {
         near.block(vec3(6.0, 6.0, 0.8), Vec3::splat(0.5), 0.7, vec3(0.3, 0.6, 0.2), Material::Wood);
         near.block(vec3(8.0, 11.0, 1.0), vec3(1.0, 0.05, 1.0), 0.0, vec3(0.9, 0.9, 0.8), Material::Paper);
         near.block(vec3(5.0, 9.0, 1.0), vec3(0.05, 1.0, 1.0), 0.0, vec3(0.2, 0.5, 1.0), Material::Glass);
+        near.block(vec3(7.0, 7.5, 0.4), Vec3::splat(0.25), 0.2, vec3(1.0, 0.5, 0.1), Material::Glow);
+        near.block(vec3(10.45, 8.0, 0.8), vec3(0.05, 0.3, 0.3), 0.3, vec3(0.2, 1.0, 0.4), Material::Glow);
         let mut roof = Batch::default();
+        roof.block(vec3(8.0, 4.0, 1.0), Vec3::splat(0.15), 0.0, vec3(0.3, 0.4, 1.0), Material::Glow);
         roof.block(vec3(8.0, 4.0, 2.4), vec3(2.0, 1.5, 0.1), 0.0, vec3(0.7, 0.7, 0.7), Material::Wood);
         let mut many = Batch::default();
         let mut rng = Rng::new(5);
@@ -2207,6 +2231,7 @@ mod tests {
     }
 
     fn both_ways() {
+        use crate::mesh::Material;
         use crate::tracer::Work;
         let mut chunks = yard();
         let mut r = Renderer::new();
@@ -2270,6 +2295,7 @@ mod tests {
                     toward: trace::MOON,
                     shadows,
                     sun: Some(vec3(0.3, 0.4, 0.7)),
+                    glow: 2.0,
                     ..Default::default()
                 };
                 // Walking, and then still for the light to settle.
@@ -2278,6 +2304,9 @@ mod tests {
                     work.frame = Some(frame);
                     work.lamps.clone_from(&lamps);
                     work.figures = figure(x);
+                    let mut eyes = Batch::default();
+                    eyes.block(vec3(x, 8.5, 1.4), Vec3::splat(0.1), 0.0, vec3(1.0, 0.2, 0.9), Material::Glow);
+                    work.light.movers = glow::glowing(&eyes);
                     work.smoke.clone_from(&smoke);
                     work.run();
                 }

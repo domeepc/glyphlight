@@ -379,7 +379,6 @@ typedef struct GlyBatch GlyBatch;
 // combed its own way. Unlike `Batch::fur`, `Fur::wind` and `Fur::time` are not used: `grow` is told both.
 typedef struct GlyCoatState GlyCoatState;
 
-// Its fields may be changed at any time; what is in the air goes on by them.
 typedef struct GlyEmitter GlyEmitter;
 
 // A way for the camera through the world, by keys in rising time.
@@ -894,6 +893,11 @@ bool gly_set_weather(struct GlyApp *app, const struct GlyWeather *settings);
 // input.
 bool gly_set_deep(struct GlyApp *app,
                   bool on);
+
+// Sets how strongly what glows lights what is round it: every surface of `GLY_MATERIAL_GLOW` that is not black, 1
+// usual, at most 8, 0 none. False, and nothing changed, if the number is out of range.
+bool gly_set_glow_light(struct GlyApp *app,
+                        float strength);
 
 // Sets how strongly the great light is seen in the dust where it comes in, and lamps glow in the air, from now on:
 // 0 is none, as at the start, 1 usual, at most 4. False, and nothing changed, on bad input.
