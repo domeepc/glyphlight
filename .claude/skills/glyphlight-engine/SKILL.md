@@ -37,7 +37,8 @@ must serve any game, so nothing in it names one.
 6. **Check.** `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, then the pictures below, then
    `graphify update .`. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
    light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card): it compares the
-   maps both ways, frame by frame for a streamed world under a turning light.
+   maps both ways, frame by frame for a streamed world under a turning light. What glows lights the probes by
+   `src/glow.rs` and the `SHINE` pass; `Look::glow_light` is on by default (the one switch that is, since 0.4.0).
 
 ## Patterns
 
