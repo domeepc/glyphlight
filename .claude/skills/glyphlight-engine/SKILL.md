@@ -36,7 +36,8 @@ must serve any game, so nothing in it names one.
    - For other languages: `ffi.rs`, the header, `docs/C_API.md` and `examples/demo.cpp`.
 6. **Check.** `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, then the pictures below, then
    `graphify update .`. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
-   light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card).
+   light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card): it compares the
+   maps both ways, frame by frame for a streamed world under a turning light.
 
 ## Patterns
 
