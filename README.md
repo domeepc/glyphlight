@@ -21,6 +21,8 @@ from C, C++ and any language that can call C.
 - **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
 - **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, scenery as a mesh, a character that
   walks, rays, contacts, joints with limits and motors.
+- **Games for several players**: friends join a host by its address and a key, over an encrypted line that may lose
+  packets, with what it takes to make everyone move smoothly.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
 - **Fur, scales and hair**: locks of strands that hang, swing and blow, and overlapping rows of scales.
@@ -47,7 +49,8 @@ cargo run --example demo
 ```
 
 Walk with WASD or the arrows, drop a ball with Space. P shows the profiler, O measures what each effect
-costs, C opens the camera editor and V plays what you made. `--example fur` shows fur, scales and hair.
+costs, C opens the camera editor and V plays what you made. `--example fur` shows fur, scales and hair,
+and `--example coop -- host` opens a yard that friends can join.
 Building needs Rust, a C compiler and libclang.
 
 ## Use it
@@ -59,7 +62,7 @@ glyphlight = "0.5"
 ```
 
 Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are
-examples in [C++](examples/demo.cpp) and [Python](examples/physics.py).
+examples in [C++](examples/demo.cpp) and Python ([physics](examples/physics.py), [network](examples/net.py)).
 
 A campfire with soft shadows takes a few lines:
 
@@ -85,6 +88,8 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
   `Look::lamps`. The light of `Glow` is soft, and figures shadow it only with `Look::glow_shadows`. A fire made of particles
   gives light by the lamp that `Emitter::lamp()` gives.
 - A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
+- Players find each other by address: there is no lobby, no relay and no way round a router that does not forward the
+  port. When the host leaves, the game ends.
 - There is one gamepad: a stick, the D-pad and six buttons. On Windows only pads that speak XInput, as Xbox's do. Not yet
   tried with a real pad on macOS and Windows.
 

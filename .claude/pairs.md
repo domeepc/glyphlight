@@ -39,6 +39,7 @@ One fact a line, for searching, not for reading whole: `rg -i 'NAME|NAME' .claud
 - With anti-aliasing on, cells and scroll still fall on whole window pixels, so that it never changes which letter is drawn.
 - `on_water()` in `letters.frag` rounds half a pixel down where Rust rounds up, marked `shortcut:`. The Counting Wood has the same fault.
 - For Metal: the image order in `programs()` is the binding numbers; `Uniforms` is buffer 0; the order of the vertex attributes is that of the `in`s. Anything new the renderer asks of miniquad's context must be added to `metal.rs`.
+- `net.rs` guards against panics in `renet` 2.0.1 and `renetcode` 2.0.0 (`sound`, the slice packets in `Link::receive`): read their parsing again when either is updated. A change to what `Link` sends raises `PROTOCOL`.
 - A public type or function that other languages need: `ffi.rs`, the header, `docs/C_API.md` and `examples/demo.cpp`.
 - `tools/figure.py`'s bone and clip names and walking speed, `tests/figure.glb`, the tests in `glb.rs` and the guide's "Animation".
 - What `glb.rs` reads or leaves out, and the export settings in the guide, `figure.py` and `glyphlight-animation`.

@@ -393,6 +393,71 @@ typedef uint32_t GlyMeets;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// How `gly_net_send` sends.
+enum GlySend
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // May be lost and arrive out of order, up to 1200 bytes: for what the next one replaces.
+  GLY_SEND_ONCE,
+  // Arrives, and in the order sent, up to a megabyte (1048576 bytes).
+  GLY_SEND_SURELY,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlySend GlySend;
+#else
+typedef uint32_t GlySend;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// The kinds of `GlyNetEvent`.
+enum GlyNetKind
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // To a host: `peer` came in, and `bytes` is its greeting. To a guest: the host let it in.
+  GLY_NET_KIND_JOINED,
+  // `peer` is gone, `why` says how. For a guest it is the end: free the net and join anew.
+  GLY_NET_KIND_LEFT,
+  // `peer` sent `bytes`.
+  GLY_NET_KIND_MESSAGE,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyNetKind GlyNetKind;
+#else
+typedef uint32_t GlyNetKind;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// Why a peer is gone.
+enum GlyNetWhy
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // It left, or the host put this guest out or closed the game.
+  GLY_NET_WHY_CLOSED,
+  // Nothing was heard of it for ten seconds.
+  GLY_NET_WHY_SILENT,
+  // The host never answered: a wrong address, key or version, or no way through its router.
+  GLY_NET_WHY_NO_ANSWER,
+  // The host has all the guests it takes.
+  GLY_NET_WHY_FULL,
+  // It sent what is no part of the protocol, or too much is waiting for it.
+  GLY_NET_WHY_BROKEN,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyNetWhy GlyNetWhy;
+#else
+typedef uint32_t GlyNetWhy;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // What the caller's function is given each frame.
 typedef struct GlyApp GlyApp;
 
@@ -407,6 +472,12 @@ typedef struct GlyEmitter GlyEmitter;
 
 // A way for the camera through the world, by keys in rising time.
 typedef struct GlyFlight GlyFlight;
+
+// What a guest did and the host has not yet confirmed.
+typedef struct GlyInputs GlyInputs;
+
+// One end of a game over the network.
+typedef struct GlyNet GlyNet;
 
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
@@ -423,6 +494,10 @@ typedef struct GlyPose GlyPose;
 // A skeleton, the solids that hang on it and the clips that move it. Its figures are drawn into `Layers::actors`,
 // where all figures together throw shadows only up to 200,000 triangles.
 typedef struct GlyRig GlyRig;
+
+// Smooths what someone else moves: news of it comes unevenly and is missed, so it is drawn a little in the past,
+// between the two places known on either side.
+typedef struct GlyTrack GlyTrack;
 
 // What window `gly_run` opens.
 typedef struct GlyConfig {
@@ -787,6 +862,19 @@ typedef struct GlyContact {
   uint64_t b;
   bool started;
 } GlyContact;
+
+// What `gly_net_next` tells.
+typedef struct GlyNetEvent {
+  // A `GlyNetKind`.
+  uint32_t kind;
+  // 0 is the host; guests count from 1 in the order they came, and no number is used twice.
+  uint32_t peer;
+  // A `GlyNetWhy`, for `GLY_NET_KIND_LEFT` alone.
+  uint32_t why;
+  // Good until the next `gly_net_next` or `gly_net_free` with this net. From someone else: check it. NULL when empty.
+  const uint8_t *bytes;
+  size_t len;
+} GlyNetEvent;
 
 // Where a bone is in its parent: scaled, then turned, then moved.
 typedef struct GlyTransform {
@@ -1441,6 +1529,99 @@ bool gly_physics_wind(struct GlyPhysics *physics,
 // Takes the oldest contact not yet read. False when there is none (silently), or on null. 1024 are kept.
 bool gly_next_contact(struct GlyPhysics *physics,
                       struct GlyContact *out);
+
+// Writes a new random key into `key`: 64 digits and a NUL. Whoever has it can join. False on null.
+bool gly_net_key(char (*key)[65]);
+
+// Hosts a game for up to `guests` others, 1 to 1024, on a UDP port, 0 for any that is free. Only games with the same
+// `version` meet. The caller's until `gly_net_free`. NULL on bad input or a port in use.
+struct GlyNet *gly_net_host(uint16_t port,
+                            const char *key,
+                            uint64_t version,
+                            uint32_t guests);
+
+// Asks the host at `address` ("192.168.1.5:7777") to be let in, and has it hear `hello`, at most 255 bytes, such as a
+// name. Whether it answers, `gly_net_next` tells. The caller's until `gly_net_free`. NULL on bad input.
+struct GlyNet *gly_net_join(const char *address,
+                            const char *key,
+                            uint64_t version,
+                            const uint8_t *hello,
+                            size_t len);
+
+// Leaves, or closes the game for all, and frees it. NULL does nothing.
+void gly_net_free(struct GlyNet *net);
+
+// The UDP port this end uses, 0 on a bad handle.
+uint16_t gly_net_port(const struct GlyNet *net);
+
+// Takes in what has arrived. Call it once a frame, then `gly_net_next` until it is false.
+bool gly_net_update(struct GlyNet *net);
+
+// Writes what happened next, oldest first. False, silently, when there is no more.
+bool gly_net_next(struct GlyNet *net, struct GlyNetEvent *out);
+
+// Puts a message in line for a peer; `how` is a `GlySend`. False on bad input, and silently when the peer is not there
+// or too much is still waiting for it.
+bool gly_net_send(struct GlyNet *net,
+                  uint32_t peer,
+                  const uint8_t *bytes,
+                  size_t len,
+                  uint32_t how);
+
+// Sends what is in line, up to 8000 bytes to a peer. Call it once a frame, after the last `gly_net_send`.
+bool gly_net_flush(struct GlyNet *net);
+
+// Puts a guest out, or leaves the host. Nothing more is told of that peer. False if it is not there.
+bool gly_net_remove(struct GlyNet *net,
+                    uint32_t peer);
+
+// To try a game on a bad line: what this end sends arrives about `delay` seconds later, 0 to 10, and the share `loss`
+// of it, 0 to 1, never. False on bad input.
+bool gly_net_worsen(struct GlyNet *net,
+                    float delay,
+                    float loss);
+
+// Smooths something that another moves, drawing it `delay` seconds in the past, 0 to 10; 0.1 suits 20 messages a second.
+// The caller's until `gly_track_free`. NULL on bad input.
+struct GlyTrack *gly_track_new(float delay);
+
+// Frees a track. NULL does nothing.
+void gly_track_free(struct GlyTrack *track);
+
+// Tells where it was at `time` seconds on the sender's clock. What is older than the last is left out. False on bad
+// input.
+bool gly_track_push(struct GlyTrack *track,
+                    double time,
+                    struct GlyVec3 position,
+                    struct GlyQuat rotation);
+
+// Lets `dt` seconds pass and writes where to draw it. False on bad input, and silently before the first
+// `gly_track_push`.
+bool gly_track_step(struct GlyTrack *track,
+                    float dt,
+                    struct GlyVec3 *position,
+                    struct GlyQuat *rotation);
+
+// Keeps what a guest did until the host confirms it, to do it again from where the host says. The caller's until
+// `gly_inputs_free`.
+struct GlyInputs *gly_inputs_new(void);
+
+// Frees it. NULL does nothing.
+void gly_inputs_free(struct GlyInputs *inputs);
+
+// Adds one, copied, at most 1200 bytes, and gives its number, from 1. 0 on bad input.
+uint32_t gly_inputs_push(struct GlyInputs *inputs, const uint8_t *bytes, size_t len);
+
+// The host has done all up to `number`: they are let go. False on a bad handle.
+bool gly_inputs_confirm(struct GlyInputs *inputs, uint32_t number);
+
+// Writes the one `index` places after the oldest not yet confirmed; `bytes` are good until the next call with
+// `inputs`. False, silently, past the last.
+bool gly_inputs_get(const struct GlyInputs *inputs,
+                    size_t index,
+                    uint32_t *number,
+                    const uint8_t **bytes,
+                    size_t *len);
 
 // Reads a binary glTF file (`.glb`) held in `n` bytes, which are copied. NULL on bad input.
 struct GlyRig *gly_rig_load(const uint8_t *bytes, size_t n);

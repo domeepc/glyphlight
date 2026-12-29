@@ -678,6 +678,58 @@ File, Export, glTF 2.0, with:
 Figures throw shadows while `layers.actors` holds no more than 200,000 triangles, all of them together.
 `tools/figure.py` makes a small figure to start from (`tests/figure.glb`, walking at 1 unit a second).
 
+## Games for several players
+
+`net` joins a few friends over the network. One of them hosts, in the game or in a program without a window (`Net` and
+`Physics` need none), and decides everything; the others tell it what they do and are told what is so. The engine carries
+bytes: what they mean is yours to say, and to check, as they come from someone else.
+
+```rust,no_run
+use glyphlight::net::{Event, HOST, Key, Net, Send};
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Raise it with every change to the messages or the rules: only like meets like.
+const VERSION: u64 = 1;
+
+let key = Key::random(); // give it to your friends: `key.to_string()`, and back with `text.parse()`
+let mut host = Net::host(7777, &key, VERSION, 7)?;
+let mut guest = Net::join("127.0.0.1:7777", &key, VERSION, b"Ann")?;
+
+// Each frame, on either side: take in, read all, send, flush.
+host.update();
+while let Some(event) = host.next() {
+    match event {
+        Event::Joined { peer, hello } => println!("{peer} is {}", String::from_utf8_lossy(&hello)),
+        Event::Message { peer, bytes } => println!("{peer} sent {} bytes", bytes.len()),
+        Event::Left { peer, why } => println!("{peer} is gone: {why:?}"),
+    }
+}
+host.send(1, b"where everyone is", Send::Once);
+host.flush();
+guest.send(HOST, b"what I do", Send::Once);
+# Ok(())
+# }
+```
+
+- `Send::Once` may be lost, up to 1200 bytes: for what the next one replaces. `Send::Surely` arrives and in order, up to
+  a megabyte: for the world when someone joins, for chat, for what is picked up. Between the two there is no order.
+- A `flush` sends a peer at most 8000 bytes. `Once` goes first, and what of it is beyond that is lost.
+- Friends may join at any time. The host is `HOST` (0) and has no connection to itself; guests count from 1, and one who
+  comes back gets a new number: tell who it is by the greeting. When the host ends, the game ends for all.
+- **Another's figure** is drawn a tenth of a second in the past, so that it moves evenly: `Track::push` what comes, with
+  the host's time, and draw where `Track::step(app.dt)` says. The same serves crates and foes that the host moves.
+- **One's own figure** does not wait. Move it at once by the host's own rule, keep each input in `Inputs` and send its
+  number with it. The host answers with the place it reckons and the last number done: `confirm` that, start from that
+  place and do again what `iter` still gives. Send what is unconfirmed again each time, and a lost packet costs nothing.
+- Send inputs each tick and the state about 20 times a second. Cloth, hair, plants and particles need not be sent.
+- `Net::worsen(0.1, 0.05)` delays and loses what one side sends. Try the game so before your friends do.
+- `Why::NoAnswer` means a wrong address, key or version, or a router in the way: the host does not say which.
+- Outside one local network the host's router must forward the UDP port to it. IPv4 only.
+- Whoever has the key is trusted. They could pose as another guest or flood the host; others can neither join nor read.
+- Set your net to `None` under `app.closing`, which tells the others at once. After ten seconds without a frame they
+  give you up. On Linux a hidden window goes on; on macOS and Windows this was not tried.
+
+`cargo run --example coop -- host` is a whole game of this kind: a yard, a lantern each, and crates to shove.
+
 ## Sound
 
 ```rust,ignore

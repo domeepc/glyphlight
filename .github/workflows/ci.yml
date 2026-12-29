@@ -24,7 +24,7 @@ jobs:
           g++ $flags -o target/demo-shared -Ltarget/debug -lglyphlight
           g++ $flags -o target/demo-static target/debug/libglyphlight.a -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
       - name: Call the library from Python
-        run: python3 examples/physics.py
+        run: python3 examples/physics.py && python3 examples/net.py
   macos:
     runs-on: macos-latest
     steps:

@@ -101,7 +101,7 @@ ids are 64 bits wide.
 
 - Call `gly_run` once in a program. On macOS call it from the main thread.
 - Use a `GlyApp *` only inside the callback, on the thread that runs it.
-- Batches, sounds and physics worlds may be used on any thread, but by one thread at a time.
+- Batches, sounds, physics worlds and nets may be used on any thread, but by one thread at a time.
 - Callbacks must not throw or `longjmp`.
 
 ## Functions
@@ -246,6 +246,26 @@ ids are 64 bits wide.
 | | `gly_cloth_point` | Where a point is |
 | | `gly_cloth_draw` | Models it into a batch |
 | | `gly_physics_wind` | Sets the wind, which blows cloth only |
+| Network | `gly_net_key` | A new random key, 64 digits: whoever has it can join |
+|  | `gly_net_host` | Hosts a game on a UDP port |
+|  | `gly_net_join` | Asks a host to be let in, with a greeting |
+|  | `gly_net_free` | Leaves, or closes the game for all |
+|  | `gly_net_port` | The port in use |
+|  | `gly_net_update` | Takes in what has arrived, once a frame |
+|  | `gly_net_next` | What happened: someone came, left or sent something |
+|  | `gly_net_send` | Puts a message in line for a peer (`GlySend`) |
+|  | `gly_net_flush` | Sends what is in line, once a frame |
+|  | `gly_net_remove` | Puts a guest out |
+|  | `gly_net_worsen` | Delays and loses what is sent, to try a game out |
+| Smoothing | `gly_track_new` | Draws what another moves a little in the past, evenly |
+|  | `gly_track_free` | Frees it |
+|  | `gly_track_push` | Where it was at a time |
+|  | `gly_track_step` | Where to draw it now |
+|  | `gly_inputs_new` | What a guest did and the host has not confirmed |
+|  | `gly_inputs_free` | Frees it |
+|  | `gly_inputs_push` | Adds one and gives its number |
+|  | `gly_inputs_confirm` | Lets go of those up to a number |
+|  | `gly_inputs_get` | One of those left, to do again |
 
 A `GlyRig` and its `GlyPose`s are handles of their own kinds: each call checks that they are live, of the right
 kind, and that the pose has a transform for every bone of the rig. Loading takes the bytes of a `.glb` file, not a
@@ -253,10 +273,31 @@ path; [the guide](GUIDE.md#from-blender) says how to export one. A rig built in 
 there is no call to make clips. Hair from `gly_hair_new` and an emitter from
 `gly_emitter_new` are handles of their own kinds too, as is a coat from `gly_coat_new`. With NULL for the app, `gly_emitter_step` needs no window.
 
+## Network
+
+How such a game is built is in [the guide](GUIDE.md#games-for-several-players), and `examples/net.py` runs both ends. A
+`GlyNet`, a `GlyTrack` and a `GlyInputs` are handles of their own kinds. The `bytes` of a `GlyNetEvent` are borrowed until
+the next `gly_net_next`, and come from someone else: check them before use. `gly_net_host` takes the port as it is
+given, 0 for any that is free.
+
+```c
+char key[65];
+gly_net_key(&key);
+GlyNet *net = gly_net_host(7777, key, 1, 7);
+/* each frame */
+GlyNetEvent event;
+gly_net_update(net);
+while (gly_net_next(net, &event)) { /* event.kind: GLY_NET_KIND_JOINED, _LEFT or _MESSAGE */ }
+gly_net_send(net, 1, state, state_len, GLY_SEND_ONCE);
+gly_net_flush(net);
+```
+
 ## Failure
 
 Bad input never crashes. The call does nothing, writes one line to stderr and returns `false`, `NULL`, 0,
-`GLY_NO_BODY` or `GLY_NO_JOINT`. `gly_ray_cast` and `gly_next_contact` also return `false`, silently, when there is nothing to report.
+`GLY_NO_BODY` or `GLY_NO_JOINT`. `gly_ray_cast`, `gly_next_contact`, `gly_net_next`,
+`gly_track_step` and `gly_inputs_get` also return `false`, silently, when there is nothing to report, and so do
+`gly_net_send` and `gly_net_remove` for a peer that is gone.
 
 Refused input includes:
 
@@ -274,6 +315,8 @@ Refused input includes:
   a weight outside 0.01 to 1000, a stiffness outside 0 to 60
 - a point outside its cloth, a body id passed as a cloth, a cloth held by a cloth
 - wind longer than 50
+- a key that is not 64 hexadecimal digits, a greeting over 255 bytes, more than 1024 guests, a message over 1200 bytes
+  (`GLY_SEND_ONCE`) or 1048576 (`GLY_SEND_SURELY`), an input over 1200
 - a flight whose text is not one (see the guide, "Camera flights"), and `gly_edit_flight` on such a file or while the
   editor is open
 - a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
