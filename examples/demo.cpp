@@ -1,12 +1,16 @@
 // A courtyard at night, through the C interface alone: a walker with a lantern among falling balls, and a banner.
 //
 // Walk with WASD or the arrows, Space drops another ball, Escape leaves.
+// C opens the camera flight editor on flight.txt, V plays that file (and stops it).
 // demo --shot <file.ppm> [<width>x<height>] saves one picture and exits.
 #include "glyphlight.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 namespace {
@@ -37,6 +41,8 @@ struct Demo {
     uint64_t walker = GLY_NO_BODY;
     uint64_t banner = GLY_NO_BODY;
     float clock = 0.0f;  // Seconds gone by, for the gusts.
+    GlyFlight *flight = nullptr;  // The one being played.
+    float flown = 0.0f;           // Seconds into it.
     std::vector<Ball> balls;
     unsigned seed = 11;
 
@@ -51,6 +57,7 @@ struct Demo {
     Demo(const Demo &) = delete;
     Demo &operator=(const Demo &) = delete;
     ~Demo() {
+        gly_flight_free(flight);
         gly_sound_free(tap);
         gly_batch_free(ground);
         gly_physics_free(physics);
@@ -264,6 +271,19 @@ struct Demo {
             gly_set_profile(app, profiled = true);
             gly_compare(app);
         }
+        const bool edit = gly_key_pressed(app, GLY_KEY_C);
+        const bool play = gly_key_pressed(app, GLY_KEY_V);
+        if ((edit || play) && flight) {
+            gly_set_turn(app, 0.0f);
+            gly_flight_free(flight);
+            flight = nullptr;
+        } else if (play) {
+            std::ifstream file("flight.txt", std::ios::binary);
+            const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            flight = gly_flight_load(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+            flown = 0.0f;
+        }
+        if (edit) gly_edit_flight(app, "flight.txt");
         if (gly_key_pressed(app, GLY_KEY_ESCAPE)) gly_quit(app);
 
         const float length = std::hypot(right, away);
@@ -304,6 +324,15 @@ struct Demo {
         scene->lantern_radius = 9.0f;
         scene->moonlight = 1.1f;
         scene->cut_away = 1.0f;
+        if (flight) {
+            gly_flight_at(app, flight, flown, scene);
+            flown += dt;
+            if (flown > gly_flight_duration(flight)) {
+                gly_flight_free(flight);
+                flight = nullptr;
+                gly_set_turn(app, 0.0f);
+            }
+        }
     }
 };
 
