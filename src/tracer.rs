@@ -2,12 +2,14 @@
 //! readies the next frame. All that is traced goes over to the thread and comes back with the
 //! results, so that only one of the two ever holds it.
 use super::fog;
+use super::profile::{COUNT, Stage};
 use super::renderer::{Lamp, Weather};
 use super::shade::Puff;
 use super::trace::{Bvh, Light, Tri};
 use super::weather::Drops;
 use glam::{IVec2, UVec2, Vec2, Vec3};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::Instant;
 
 /// Figures further from the camera's target than this throw no moon shadows: they are off screen.
 const SHADOW_REACH: f32 = 16.0;
@@ -74,6 +76,8 @@ pub struct Work {
     /// Set by `forget`: the next map must not lag behind.
     at_once: bool,
     pub drops: Drops,
+    /// Milliseconds the last trace spent on each stage, until taken.
+    pub times: Option<[f32; COUNT]>,
 }
 
 impl Work {
@@ -104,6 +108,11 @@ impl Work {
         let Some(frame @ Frame { lamp: (from, radius), colour, centre, time, turn, toward, .. }) = self.frame else {
             return;
         };
+        let (mut times, mut at) = ([0.0; COUNT], Instant::now());
+        let mut lap = |stage: Stage| {
+            times[stage as usize] += at.elapsed().as_secs_f32() * 1000.0;
+            at = Instant::now();
+        };
         // Before the figures, whose shadows lie on whichever map this leaves.
         let at_once = std::mem::take(&mut self.at_once);
         self.redrawn |= self.light.fit_span();
@@ -117,25 +126,35 @@ impl Work {
         } else {
             self.patches.extend(touched.into_iter().flat_map(|slot| self.light.tile(slot)));
         }
+        lap(Stage::World);
         self.drops.fall(&self.light, &frame);
+        lap(Stage::Weather);
         let figures = Bvh::new(std::mem::take(&mut self.figures));
+        lap(Stage::Figures);
         self.light.lamps.fine = frame.shadows;
         if radius > 0.0 {
             self.light.trace_lantern(from, radius, &figures);
+            lap(Stage::Lantern);
             fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
+            lap(Stage::Mist);
         }
         self.light.trace_lamps(&self.lamps, &figures, centre, time);
+        lap(Stage::Lamps);
         self.light.trace_blocks(centre, (from, radius, colour), time, frame.sun);
+        lap(Stage::Probes);
         // Put back the wood where figures stood, then shade where they stand now, unless they have a map of their own.
         let now = self.light.shadowed(&figures, centre, SHADOW_REACH).filter(|_| !frame.shadows);
         if frame.shadows {
             self.light.trace_shade(&figures, &self.smoke, centre.extend(frame.height), (from, radius), at_once);
+            lap(Stage::Shade);
         }
         for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
             let Some(rect) = rect else { continue };
             self.patches.extend(self.light.patches(rect, figures));
         }
         self.shaded = now;
+        lap(Stage::Figures);
+        self.times = Some(times);
     }
 }
 

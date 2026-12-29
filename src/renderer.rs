@@ -17,6 +17,7 @@ use super::metal::{
 use super::particles::Met;
 use super::plants::{Bent, TREADS};
 use super::probes;
+use super::profile::{Part as Side, Profile, STAGES, Stage};
 use super::rand::Rng;
 use super::ripples::{self, Rings};
 use super::shade;
@@ -25,6 +26,7 @@ use super::trace::{self, Light, Part};
 use super::tracer::{Frame, LATE, Tracer};
 use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
 use miniquad::*;
+use std::time::Instant;
 
 #[cfg(not(target_os = "macos"))]
 type Context = Box<dyn RenderingBackend>;
@@ -513,6 +515,8 @@ pub struct Renderer {
     /// Where the feet of figures besides `Scene::player` are, for `Look::plants`: set it anew each frame. Those near
     /// the camera's target tread down what they stand on, and it rises again behind them.
     pub walkers: Vec<Vec3>,
+    /// Where each frame's time goes.
+    pub profile: Profile,
     ctx: Context,
     solid: Pipeline,
     cells: Pipeline,
@@ -1097,6 +1101,7 @@ impl Renderer {
             blur,
             compose,
             grids: None,
+            profile: Profile::default(),
         }
     }
 
@@ -1299,6 +1304,22 @@ impl Renderer {
 
     /// Puts what was last traced on the GPU.
     fn upload(&mut self) {
+        let began = Instant::now();
+        self.upload_traced();
+        self.profile.lap(Stage::Upload, began);
+    }
+
+    /// Takes the times of a trace not yet counted.
+    fn count_trace(&mut self) {
+        let Some(times) = self.tracer.work().times.take() else { return };
+        for &(stage, _, part) in STAGES {
+            if part == Side::Trace {
+                self.profile.record(stage, times[stage as usize]);
+            }
+        }
+    }
+
+    fn upload_traced(&mut self) {
         let work = self.tracer.work();
         let Some(frame) = work.frame else { return };
         if std::mem::take(&mut work.redrawn) {
@@ -1351,6 +1372,10 @@ impl Renderer {
     /// Puts the light traced since the last frame on the GPU, if it still fits `now`, or traces it at once. Waits for the
     /// tracer.
     fn relight(&mut self, now: Frame, actors: &Batch, still: &Batch) -> Lit {
+        let began = Instant::now();
+        self.tracer.work();
+        self.profile.lap(Stage::Wait, began);
+        self.count_trace();
         self.upload();
         // The tracer is at home now.
         for (key, part) in self.changes.drain(..) {
@@ -1364,7 +1389,10 @@ impl Renderer {
         if !self.tracer.work().frame.is_some_and(|traced| traced.fits(&now)) {
             self.aim(now, actors, still);
             self.tracer.work().forget();
+            let began = Instant::now();
             self.tracer.work().run();
+            self.profile.lap(Stage::Wait, began);
+            self.count_trace();
             self.upload();
         }
         let work = self.tracer.work();
@@ -1411,7 +1439,9 @@ impl Renderer {
 
     pub fn draw(&mut self, scene: &Scene, layers: &Layers) {
         let Layers { actors, still, close, ui } = layers;
-        let look = self.look;
+        let began = Instant::now();
+        let mut look = self.look;
+        self.profile.step(&mut look);
         // Anti-aliasing draws everything but the words at twice the size; `compose` averages it down.
         // shortcut: `bright` takes four taps each way, so above 720 high it now skips pixels; add taps if small glows shimmer.
         let scale = if look.antialias { 2.0 } else { 1.0 };
@@ -1554,7 +1584,7 @@ impl Renderer {
         let soft =
             soft_order(soft.copied().collect(), far).map(|g| (self.bind_glyphs(&g, BufferUsage::Stream), g.len()));
 
-        let ctx = &mut self.ctx;
+        let (ctx, profile) = (&mut self.ctx, &mut self.profile);
         let (_, grids, post) = self.grids.as_ref().unwrap();
         let chunks = || self.chunks.iter().flatten();
         let sees = |c: &Chunk, at: Vec2| scene.camera.sees_up_to(at, c.radius, c.tall);
@@ -1589,6 +1619,7 @@ impl Renderer {
             _ => true,
         };
         let layer = |i: usize| [0.0, 1.0, 1.0, 1.0, 2.0, 3.0][i];
+        profile.gpu(Stage::Grids);
         for i in (0..6).filter(used) {
             let (grid, (corner, first, _)) = (&grids[i], snapped[i]);
             ctx.begin_pass(Some(grid.pass), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
@@ -1624,6 +1655,7 @@ impl Renderer {
             ctx.end_render_pass();
         }
 
+        profile.gpu(Stage::Scene);
         ctx.begin_pass(Some(post.scene), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
         ctx.apply_pipeline(&self.cells);
         // What is mirrored goes twice, first only its depth: it is seen through, and would show what lies behind it.
@@ -1673,6 +1705,7 @@ impl Renderer {
             }));
             ctx.draw(0, 6, 1);
         }
+        profile.gpu(Stage::Glyphs);
         ctx.apply_pipeline(&self.glyph);
         // The last number is `u_grid.w` to `glyph.vert`: 0 the world's, 1 what moves, 3 rain and snow, 4 drops off water.
         let moving = [(&actor_glyphs, actors.glyphs.len()), (&still_glyphs, still.glyphs.len())];
@@ -1706,6 +1739,7 @@ impl Renderer {
             (post.glow[1], &self.blur, &post.blur[0], steps[0]),
             (post.glow[0], &self.blur, &post.blur[1], steps[1]),
         ];
+        profile.gpu(Stage::Bloom);
         for (pass, pipeline, bindings, step) in stages {
             ctx.begin_pass(Some(pass), PassAction::Nothing);
             ctx.apply_pipeline(pipeline);
@@ -1721,6 +1755,7 @@ impl Renderer {
 
         // Words, bars and papers go on after, clean of any glow, in the window's own pixels.
         let plain = Uniforms { view: [0.0, 0.0, window.x, window.y], ..frame };
+        profile.gpu(Stage::Window);
         ctx.begin_default_pass(PassAction::clear_color(0.0, 0.0, 0.0, 1.0));
         ctx.apply_pipeline(&self.compose);
         ctx.apply_bindings(&post.compose);
@@ -1732,6 +1767,7 @@ impl Renderer {
         ctx.apply_uniforms(UniformsSource::table(&plain));
         ctx.draw(0, 6, ui.glyphs.len() as i32);
         ctx.end_render_pass();
+        profile.gpu_end();
         ctx.commit_frame();
 
         for buffer in [
@@ -1758,6 +1794,7 @@ impl Renderer {
             self.aim(now, actors, still);
             self.tracer.start();
         }
+        self.profile.drawn(began);
     }
 
     /// Reads back the frame just drawn as top-down RGB rows.
