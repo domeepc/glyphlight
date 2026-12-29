@@ -374,6 +374,11 @@ typedef struct GlyApp GlyApp;
 
 typedef struct GlyBatch GlyBatch;
 
+// Fur made of strands, or scales: planted once on a shape and kept, so that every strand stays where it grows however
+// the shape is bent, and fur swings behind as it moves. One belongs to one body, or better one to each limb, each
+// combed its own way. Unlike `Batch::fur`, `Fur::wind` and `Fur::time` are not used: `grow` is told both.
+typedef struct GlyCoatState GlyCoatState;
+
 // Its fields may be changed at any time; what is in the air goes on by them.
 typedef struct GlyEmitter GlyEmitter;
 
@@ -601,6 +606,16 @@ typedef struct GlyFur {
   struct GlyVec3 wind;
   float time;
 } GlyFur;
+
+// A coat of strands or scales for `gly_coat_new`. Start from `gly_coat_default`.
+typedef struct GlyCoat {
+  // Its `wind` and `time` are not used: `gly_coat_grow` is told both.
+  struct GlyFur fur;
+  // How far the strands of a lock draw together at the tips, 0 to 1.
+  float clump;
+  // 0 is hair, 1 scales, `fur.length` long and `fur.thick` wide.
+  uint32_t kind;
+} GlyCoat;
 
 // Where a lock of hair grows, from the middle of the head, and the way it grows there, of any length above zero.
 typedef struct GlyRoot {
@@ -1090,6 +1105,27 @@ struct GlyFur gly_fur_default(void);
 bool gly_batch_fur(struct GlyBatch *batch,
                    size_t from,
                    const struct GlyFur *fur);
+
+// A coat of hair: `gly_fur_default`, clumped.
+struct GlyCoat gly_coat_default(void);
+
+// Plants a coat of strands or scales on every triangle from the index `from` on, the shape at rest. The caller's until
+// `gly_coat_free`. NULL on bad input, or above 200000 strands, scales or rows of scales over its triangles.
+struct GlyCoatState *gly_coat_new(const struct GlyBatch *batch,
+                                  size_t from,
+                                  const struct GlyCoat *def);
+
+// Frees a coat. NULL does nothing.
+void gly_coat_free(struct GlyCoatState *coat);
+
+// Grows a coat on its shape as it now is, after `dt` more seconds in a `wind` of at most 50: call it each frame, on
+// the shape modelled anew from the index `from` on, as it was planted but bent as you like. It darkens the shape itself
+// under hair. False, and nothing added, on bad input or if the batch holds too few triangles from there.
+bool gly_coat_grow(struct GlyCoatState *coat,
+                   struct GlyBatch *batch,
+                   size_t from,
+                   float dt,
+                   struct GlyVec3 wind);
 
 // Writes up to `n` roots for a head shaped like an ellipsoid of `radii`, whose face looks along `face`, combed back from
 // it. Gives how many it wrote, or 0 on bad input.
