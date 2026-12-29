@@ -598,7 +598,7 @@ pub struct Light {
     moved: bool,
     /// By chunk, empty where one has been taken away.
     parts: Vec<Option<Part>>,
-    /// The maps, mist and probes are drawn by `gpu`, so no rays are cast for them here.
+    /// The maps, mist and probes are drawn by `gpu`, so no rays are cast for them here. Nothing else says so.
     pub(super) gpu: bool,
     /// Keys of the parts changed since the GPU last took them.
     pub(super) fresh: Vec<usize>,

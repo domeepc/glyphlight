@@ -1270,15 +1270,15 @@ impl Renderer {
         // Waited for first: `Light::new` traces too, on the same threads.
         let work = self.tracer.work();
         let toward = held_toward(self.look.sky.toward);
-        work.load(Light::lit_within(chunks, toward, self.gpu.is_some(), self.heights));
-        if let Some(gpu) = &mut self.gpu {
+        let gpu = work.light.gpu;
+        work.load(Light::lit_within(chunks, toward, gpu, self.heights));
+        // At once, so that a world too large for it is traced on the CPU from the start.
+        let synced = self.gpu.as_mut().map_or(Ok(()), |gpu| {
             gpu.clear();
-            // At once, so that a world too large for it is traced on the CPU from the start.
-            if let Err(why) = gpu.sync(&mut self.ctx, &mut work.light) {
-                on_cpu(why);
-                self.gpu = None;
-                work.light.fall_back();
-            }
+            gpu.sync(&mut self.ctx, &mut work.light)
+        });
+        if let Err(why) = synced {
+            self.fall_back(why);
         }
         self.new_moon();
         let work = self.tracer.work();
@@ -1396,6 +1396,18 @@ impl Renderer {
         work.light.shade.resend();
     }
 
+    /// Gives the GPU up for good, and has all of it traced again, on the CPU.
+    fn fall_back(&mut self, why: String) {
+        on_cpu(why);
+        self.gpu = None;
+        let work = self.tracer.work();
+        work.light.fall_back();
+        // The frame is forgotten, so that `relight` traces it again.
+        (work.frame, work.redrawn) = (None, true);
+        work.forget();
+        work.light.lamps.drop_maps();
+    }
+
     /// Puts the moon's map as the tracer has it in a new image.
     fn new_moon(&mut self) {
         // The new one first: given the old one's name, miniquad would think it still bound, and bind nothing.
@@ -1411,7 +1423,7 @@ impl Renderer {
         self.new_moon();
         let light = &mut self.tracer.work().light;
         // The heights the GPU drew went with the old one.
-        light.shading.all = light.gpu;
+        light.shading.all = true;
         self.glazed = light.glazed;
         self.rebind();
     }
@@ -1509,7 +1521,7 @@ impl Renderer {
         let Some(frame) = work.frame else { return };
         if std::mem::take(&mut work.redrawn) {
             self.ctx.texture_update(self.moon, &work.light.moon);
-            work.light.shading.all = work.light.gpu;
+            work.light.shading.all = true;
         }
         for ((first, size), texels) in &work.patches {
             let [x, y, w, h] = [first.x, first.y, size.x, size.y].map(|n| n as i32);
@@ -1518,42 +1530,23 @@ impl Renderer {
         // Before what the GPU draws, which reads them.
         let lamps = work.light.lamps.uniforms();
         self.lantern.list(&mut self.ctx, &lamps, self.view);
-        // What the GPU draws: the moon's map from the world, then the light that reads it, then the figures on it.
-        let drawn = std::mem::take(&mut work.unlit) && self.gpu.is_some();
-        let stale = drawn || frame.shadows || work.light.shading.any();
-        if let Some(gpu) = self.gpu.as_mut().filter(|_| stale) {
-            if let Err(why) = gpu.ready(&mut self.ctx, work) {
-                on_cpu(why);
-                self.gpu = None;
-                // The frame is forgotten, so that `relight` traces it again, all of it, on the CPU.
-                work.light.fall_back();
-                (work.frame, work.redrawn) = (None, true);
-                work.forget();
-                work.light.lamps.drop_maps();
-                return;
-            }
-            gpu.draw_moon(&mut self.ctx, &mut self.profile, work, self.moon);
-            if drawn {
-                gpu.draw(&mut self.ctx, &mut self.profile, work, self.moon, &self.lantern);
-            }
-        }
-        let gpu = self.gpu.is_some();
         self.lantern.send(&mut self.ctx, work);
-        if frame.lamp.1 > 0.0 && !gpu {
+        // Over what has just been uploaded, or the CPU's mist and probes beside it.
+        if let Some(gpu) = &mut self.gpu {
+            if let Err(why) = gpu.light(&mut self.ctx, &mut self.profile, work, self.moon, &self.lantern) {
+                self.fall_back(why);
+            }
+            return;
+        }
+        if frame.lamp.1 > 0.0 {
             self.ctx.texture_update(self.fog, &work.mist.texels);
         }
         let fine = probes::SIDE as i32;
         let across = probe_size().x as i32;
-        if !gpu {
-            self.ctx.texture_update_part(self.probes, 0, 0, across, fine, work.light.probe_texels());
-        }
-        if frame.sun.is_some() && !gpu {
+        self.ctx.texture_update_part(self.probes, 0, 0, across, fine, work.light.probe_texels());
+        if frame.sun.is_some() {
             let deep = probe_size().y as i32 - fine;
             self.ctx.texture_update_part(self.probes, 0, fine, across, deep, &work.light.deep.texels);
-        }
-        // Over the figures' map as just uploaded.
-        if let Some(gpu) = self.gpu.as_mut().filter(|_| stale) {
-            gpu.draw_figures(&mut self.ctx, &mut self.profile, work, &self.lantern);
         }
     }
 
@@ -2616,8 +2609,7 @@ mod tests {
         }
         assert!(turns > 5, "the light was to come round, it turned {turns} times");
 
-        // The GPU given up while running: the CPU must trace all of it again and put it in the images. The figure stands
-        // still.
+        // The GPU given up while running: the CPU must trace all of it again and put it in the images.
         let frame = Frame {
             lamp: (vec3(8.0, 8.0, 1.0), 7.0),
             colour: LAMP,
@@ -2629,25 +2621,28 @@ mod tests {
             glow: 2.0,
             ..Default::default()
         };
-        let mut go = |r: &mut Renderer| {
+        let mut go = |r: &mut Renderer, y: f32| {
             time += 1.0 / 60.0;
             let work = r.tracer.work();
             work.frame = Some(Frame { time, ..frame });
             work.lamps.clone_from(&lamps);
-            work.figures = figure(8.0);
+            let mut b = Batch::default();
+            b.block(vec3(8.0, y, 0.6), vec3(0.2, 0.2, 0.6), 0.4, Vec3::ONE, Material::Wood);
+            work.figures = trace::solids(&b);
             work.smoke.clone_from(&smoke);
             work.run();
             r.upload();
         };
-        go(&mut r);
-        go(&mut r);
+        go(&mut r, 2.0);
+        go(&mut r, 2.0);
         r.gpu.as_mut().unwrap().starve();
-        go(&mut r);
+        // Stepping away in the very frame that fails, clear of the smoke: the row left must still be cleared in the image.
+        go(&mut r, 13.0);
         let work = r.tracer.work();
         assert!(!work.light.gpu && work.frame.is_none());
         work.forget();
         // More than once, as the lamps take turns at their maps.
-        (0..10).for_each(|_| go(&mut r));
+        (0..10).for_each(|_| go(&mut r, 13.0));
         let gpu = on_screen(&mut r);
         let work = r.tracer.work();
         let moon = work.light.moon.clone();

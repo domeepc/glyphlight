@@ -468,8 +468,32 @@ impl Gpu {
         self.most_rows = 0;
     }
 
+    /// Draws all that a trace has left to the GPU, over what of it has just been uploaded: the moon's map from the world,
+    /// the light that reads it, then the figures. An error is why it cannot, and then nothing has been drawn.
+    pub(super) fn light(
+        &mut self,
+        ctx: &mut Context,
+        profile: &mut Profile,
+        work: &mut Work,
+        moon: TextureId,
+        lantern: &Lantern,
+    ) -> Result<(), String> {
+        let Some(frame) = work.frame else { return Ok(()) };
+        let drawn = std::mem::take(&mut work.unlit);
+        if !(drawn || frame.shadows || work.light.shading.any()) {
+            return Ok(());
+        }
+        self.ready(ctx, work)?;
+        self.draw_moon(ctx, profile, work, moon);
+        if drawn {
+            self.draw(ctx, profile, work, moon, lantern);
+        }
+        self.draw_figures(ctx, profile, work, lantern);
+        Ok(())
+    }
+
     /// Brings the trees' images to what `work` holds, before any of the draws.
-    pub(super) fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
+    fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;
         let [fine, deep] = work.light.blocks().map(|block| std::mem::take(&mut block.tiles));
         let found = self.stand(ctx, work.stood.as_ref(), work.glow_figures(), [&fine, &deep]);
@@ -517,7 +541,7 @@ impl Gpu {
     }
 
     /// Draws what of the moon's map the CPU has left to be drawn, from the world alone.
-    pub(super) fn draw_moon(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId) {
+    fn draw_moon(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId) {
         let shading = std::mem::take(&mut work.light.shading);
         let old = work.rects[0];
         if !shading.any() && old.is_none() {
@@ -604,7 +628,7 @@ impl Gpu {
 
     /// Lays the figures' shadows on the moon's map, or with `Look::shadows` draws their own, whose rows the CPU has
     /// just uploaded.
-    pub(super) fn draw_figures(&mut self, ctx: &mut Context, profile: &mut Profile, work: &Work, lantern: &Lantern) {
+    fn draw_figures(&mut self, ctx: &mut Context, profile: &mut Profile, work: &Work, lantern: &Lantern) {
         let Some(frame) = work.frame else { return };
         let light = &work.light;
         let figures = work.stood.as_ref().filter(|f| !f.is_empty());
@@ -652,14 +676,7 @@ impl Gpu {
     }
 
     /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
-    pub(super) fn draw(
-        &mut self,
-        ctx: &mut Context,
-        profile: &mut Profile,
-        work: &mut Work,
-        moon: TextureId,
-        lantern: &Lantern,
-    ) {
+    fn draw(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId, lantern: &Lantern) {
         let Some(frame) = work.frame else { return };
         let [top, figures, shading] = self.found;
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
