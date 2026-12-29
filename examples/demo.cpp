@@ -257,6 +257,13 @@ struct Demo {
             if (input.frame == 215) drop_ball(3.2f);
         }
         if (gly_key_pressed(app, GLY_KEY_SPACE)) drop_ball(6.0f);
+        // P shows where each frame's time goes, O measures what each switch of the look costs.
+        static bool profiled = false;
+        if (gly_key_pressed(app, GLY_KEY_P)) gly_set_profile(app, profiled = !profiled);
+        if (gly_key_pressed(app, GLY_KEY_O)) {
+            gly_set_profile(app, profiled = true);
+            gly_compare(app);
+        }
         if (gly_key_pressed(app, GLY_KEY_ESCAPE)) gly_quit(app);
 
         const float length = std::hypot(right, away);
