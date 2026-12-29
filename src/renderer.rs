@@ -2208,6 +2208,8 @@ mod tests {
     }
 
     /// Blocks of every kind of stuff round (8, 8), in three chunks, the last so large that the trees' image must grow.
+    // Not on macOS, from here on: `metal.rs` cannot read a texture back.
+    #[cfg(not(target_os = "macos"))]
     fn yard() -> Vec<(Vec2, Batch)> {
         use crate::mesh::Material;
         let mut near = Batch::default();
@@ -2232,6 +2234,7 @@ mod tests {
     }
 
     /// The share of a map's texels whose two distances agree to 0.02 units.
+    #[cfg(not(target_os = "macos"))]
     fn near_alike(gpu: &[u8], cpu: &[u8], scale: f32) -> f32 {
         let read = |t: &[u8], at: usize| u16::from_be_bytes([t[at], t[at + 1]]) as f32 / 65535.0 * scale;
         let alike = gpu.as_chunks::<4>().0.iter().zip(cpu.as_chunks::<4>().0);
@@ -2240,6 +2243,7 @@ mod tests {
     }
 
     /// The share of bytes within 3 of each other, and the farthest apart.
+    #[cfg(not(target_os = "macos"))]
     fn alike(gpu: &[u8], cpu: &[u8]) -> (f32, u8) {
         let off: Vec<u8> = gpu.iter().zip(cpu).map(|(g, c)| g.abs_diff(*c)).collect();
         let within = off.iter().filter(|&&d| d <= 3).count() as f32 / cpu.len() as f32;
@@ -2248,6 +2252,7 @@ mod tests {
 
     /// The least share, of any square of 32 texels a side, that agrees: a tile left undrawn or drawn late shows.
     /// Heights in RG are compared to 0.02 units, B and A to the byte.
+    #[cfg(not(target_os = "macos"))]
     fn maps_alike(gpu: &[u8], cpu: &[u8], wide: usize, span: f32, settled: &[bool]) -> f32 {
         let read = |t: &[u8]| u16::from_be_bytes([t[0], t[1]]) as f32 / 65535.0 * span;
         let mut bad = std::collections::HashMap::new();
@@ -2262,6 +2267,7 @@ mod tests {
     /// The moon's map the renderer holds against one traced here for the same light, the figures' shadows on it
     /// without `Look::shadows`, and with it their own map.
     /// `stale`: a chunk has changed under a whole map, which only a window traces again.
+    #[cfg(not(target_os = "macos"))]
     fn sky_alike(r: &mut Renderer, frame: Frame, stale: bool, what: &str) -> Vec<u8> {
         let work = r.tracer.work();
         let (mut expected, settled) = work.light.traced_here();
@@ -2310,6 +2316,7 @@ mod tests {
         moon
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn both_ways(heights: Option<Heights>) {
         use crate::mesh::Material;
         use crate::tracer::Work;
@@ -2511,6 +2518,7 @@ mod tests {
 
     /// `both_ways` in a process of its own, as miniquad opens only one window in each: the test `name` runs itself
     /// again, and there opens it.
+    #[cfg(not(target_os = "macos"))]
     fn in_a_window(name: &str, heights: Option<Heights>) {
         struct Idle;
         impl EventHandler for Idle {
@@ -2531,12 +2539,14 @@ mod tests {
         });
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore = "needs a window and a graphics card"]
     fn the_gpu_draws_the_light_the_cpu_traces() {
         in_a_window("the_gpu_draws_the_light_the_cpu_traces", None);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore = "needs a window and a graphics card"]
     fn the_gpu_draws_the_light_the_cpu_traces_with_a_range() {
