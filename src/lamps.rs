@@ -39,6 +39,8 @@ struct Slot {
 pub struct Lamps {
     /// `Look::shadows`: the maps, and the lantern's, are `FINER`.
     pub(super) fine: bool,
+    /// The GPU casts the maps: only say which want it.
+    pub(super) gpu: bool,
     slots: [Slot; MOST],
     time: Option<f32>,
 }
@@ -144,14 +146,18 @@ impl Lamps {
                         .collect();
                     let (map, panes) = slot.bare.split_at_mut(size);
                     let map = if channel == PANES { panes } else { map };
-                    cast(map, slot.from, slot.reach, slot.reach, &trees, channel);
+                    if !self.gpu {
+                        cast(map, slot.from, slot.reach, slot.reach, &trees, channel);
+                    }
                 }
             }
             let shaded =
                 !figures.is_empty() && (slot.from.clamp(figures.lo(), figures.hi()) - slot.from).length() < slot.reach;
             if traced || shaded || slot.shaded {
-                slot.shown.clone_from(&slot.bare);
-                if shaded {
+                if !self.gpu {
+                    slot.shown.clone_from(&slot.bare);
+                }
+                if shaded && !self.gpu {
                     cast(&mut slot.shown[..size], slot.from, slot.reach, slot.reach, &[(figures, CARRIED)], 0);
                 }
                 (slot.shaded, slot.fresh) = (shaded, true);

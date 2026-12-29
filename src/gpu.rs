@@ -1,0 +1,525 @@
+//! The lantern's and the lamps' maps, the mist and the probes drawn by the graphics card, with `shaders/trace.frag`,
+//! into the images the CPU would otherwise upload, in the same packing. The CPU still builds the trees, casts the
+//! probes' rays and decides what wants drawing, and traces all of it itself where there is no GPU to do it.
+use super::fog;
+use super::lamps::MOST;
+#[cfg(target_os = "macos")]
+use super::metal::{Bindings, BufferId, Context, Pipeline, PipelineParams, RenderPass, TextureId, UniformsSource};
+use super::probes;
+use super::profile::{Profile, Stage};
+use super::renderer::{Uniforms, try_shader};
+use super::trace::{self, Bvh, Light};
+use super::tracer::Work;
+use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2};
+use miniquad::*;
+
+#[cfg(not(target_os = "macos"))]
+type Context = Box<dyn RenderingBackend>;
+
+// Names of OpenGL's that miniquad leaves out.
+#[cfg(not(target_os = "macos"))]
+const GL_RENDERER: u32 = 0x1F01;
+#[cfg(not(target_os = "macos"))]
+const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
+#[cfg(not(target_os = "macos"))]
+const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+
+/// Texels to a row of the trees' images, as `texel` in `trace.frag`.
+const WIDE: usize = 2048;
+/// The image of what the probes' rays hit: the fine block's columns, and the coarse one's in the rows under them.
+const HITS: UVec2 = uvec2(
+    (probes::SIDE * probes::RAYS * probes::HIT) as u32,
+    (probes::SIDE * probes::LAYERS + probes::DEEP_SIDE * probes::DEEP_LAYERS) as u32,
+);
+
+/// Whether the GPU should trace: as `GLYPHLIGHT_TRACE` says, `cpu` or `gpu`, and without it wherever `renderer` is a
+/// graphics card. On macOS only when asked, until the shaders have been seen at work there.
+fn chosen(asked: Option<&str>, renderer: &str) -> bool {
+    let software = ["llvmpipe", "softpipe", "SwiftShader", "GDI Generic", "Microsoft Basic"];
+    match asked {
+        Some("cpu") => false,
+        Some("gpu") => true,
+        _ => !cfg!(target_os = "macos") && !software.iter().any(|name| renderer.contains(name)),
+    }
+}
+
+pub(super) fn wanted() -> bool {
+    #[cfg(target_os = "macos")]
+    let renderer = String::new();
+    #[cfg(not(target_os = "macos"))]
+    let renderer = unsafe {
+        let name = gl::glGetString(GL_RENDERER);
+        if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name.cast()).to_string_lossy().into() }
+    };
+    chosen(std::env::var("GLYPHLIGHT_TRACE").ok().as_deref(), &renderer)
+}
+
+/// An image of floats, four to a texel, `WIDE` or less, which only the GPU reads. miniquad has none.
+struct Floats {
+    id: TextureId,
+    size: UVec2,
+    #[cfg(not(target_os = "macos"))]
+    raw: gl::GLuint,
+}
+
+impl Floats {
+    #[cfg(target_os = "macos")]
+    fn new(ctx: &mut Context, size: UVec2) -> Self {
+        Self { id: ctx.new_float_texture(size.x, size.y), size }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn new(_: &mut Context, size: UVec2) -> Self {
+        let mut raw = 0;
+        unsafe { gl::glGenTextures(1, &mut raw) };
+        let id = TextureId::from_raw_id(RawId::OpenGl(raw));
+        let mut new = Self { id, size, raw };
+        new.bound(|| unsafe {
+            for filter in [gl::GL_TEXTURE_MIN_FILTER, gl::GL_TEXTURE_MAG_FILTER] {
+                gl::glTexParameteri(gl::GL_TEXTURE_2D, filter, gl::GL_NEAREST as i32);
+            }
+        });
+        new.resize_to(size.y);
+        new
+    }
+
+    /// Does `work` with this image bound, and leaves miniquad's idea of what is bound true.
+    #[cfg(not(target_os = "macos"))]
+    fn bound(&self, work: impl FnOnce()) {
+        unsafe {
+            let (mut unit, mut was) = (0, 0);
+            gl::glGetIntegerv(GL_ACTIVE_TEXTURE, &mut unit);
+            gl::glActiveTexture(gl::GL_TEXTURE0);
+            gl::glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut was);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, self.raw);
+            work();
+            gl::glBindTexture(gl::GL_TEXTURE_2D, was as u32);
+            gl::glActiveTexture(unit as u32);
+        }
+    }
+
+    /// Makes it `height` rows. What it held is lost.
+    #[cfg(not(target_os = "macos"))]
+    fn resize_to(&mut self, height: u32) {
+        self.size.y = height;
+        let [w, h] = self.size.as_ivec2().to_array();
+        self.bound(|| unsafe {
+            let none = std::ptr::null();
+            gl::glTexImage2D(gl::GL_TEXTURE_2D, 0, gl::GL_RGBA32F as i32, w, h, 0, gl::GL_RGBA, gl::GL_FLOAT, none);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn grow(&mut self, ctx: &mut Context, height: u32) {
+        ctx.delete_texture(self.id);
+        *self = Self::new(ctx, uvec2(self.size.x, height));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn grow(&mut self, _: &mut Context, height: u32) {
+        // Under the same name, which miniquad holds to.
+        self.resize_to(height);
+    }
+
+    fn write(&mut self, ctx: &mut Context, at: UVec2, size: UVec2, texels: &[[f32; 4]]) {
+        assert!(texels.len() == size.element_product() as usize && (at + size).cmple(self.size).all());
+        let [x, y] = at.as_ivec2().to_array();
+        let [w, h] = size.as_ivec2().to_array();
+        #[cfg(target_os = "macos")]
+        ctx.texture_update_floats(self.id, x, y, w, h, texels);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ctx;
+            self.bound(|| unsafe {
+                let from = texels.as_ptr().cast();
+                gl::glTexSubImage2D(gl::GL_TEXTURE_2D, 0, x, y, w, h, gl::GL_RGBA, gl::GL_FLOAT, from);
+            });
+        }
+    }
+
+    /// Whole rows from `row` on, the last filled out.
+    fn write_rows(&mut self, ctx: &mut Context, row: u32, texels: &mut Vec<[f32; 4]>) {
+        texels.resize(texels.len().next_multiple_of(WIDE), [0.0; 4]);
+        let size = uvec2(WIDE as u32, (texels.len() / WIDE) as u32);
+        self.write(ctx, uvec2(0, row), size, texels);
+    }
+}
+
+/// One tree of a part in `world`, its places counted from the part's first texel.
+struct Tree {
+    nodes: usize,
+    first_leaf: usize,
+    tris: usize,
+    count: usize,
+    lo: Vec3,
+    hi: Vec3,
+    kind: u32,
+}
+
+/// Where a part's trees lie in `world`.
+struct Placed {
+    row: usize,
+    rows: usize,
+    trees: Vec<Tree>,
+}
+
+/// The first of `rows` free rows in a row, of `height`.
+fn room(parts: &[Option<Placed>], rows: usize, height: usize) -> Option<usize> {
+    let mut taken: Vec<(usize, usize)> = parts.iter().flatten().map(|p| (p.row, p.rows)).collect();
+    taken.sort_unstable();
+    let mut at = 0;
+    for (row, held) in taken {
+        if row >= at + rows {
+            break;
+        }
+        at = at.max(row + held);
+    }
+    (at + rows <= height).then_some(at)
+}
+
+/// The two images a sum eases between, and which was written last.
+struct State {
+    images: [TextureId; 2],
+    passes: [RenderPass; 2],
+    last: usize,
+    size: UVec2,
+}
+
+impl State {
+    fn new(ctx: &mut Context, size: UVec2) -> Self {
+        let images = [(); 2].map(|()| {
+            ctx.new_render_texture(TextureParams {
+                width: size.x,
+                height: size.y,
+                format: TextureFormat::RGBA16F,
+                min_filter: FilterMode::Nearest,
+                mag_filter: FilterMode::Nearest,
+                ..Default::default()
+            })
+        });
+        let passes = images.map(|image| {
+            let pass = ctx.new_render_pass(image, None);
+            ctx.begin_pass(Some(pass), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
+            ctx.end_render_pass();
+            pass
+        });
+        Self { images, passes, last: 0, size }
+    }
+
+    /// The image to draw into, and the one before it.
+    fn turn(&mut self) -> (RenderPass, TextureId, TextureId) {
+        self.last ^= 1;
+        (self.passes[self.last], self.images[self.last], self.images[self.last ^ 1])
+    }
+}
+
+pub(super) struct Gpu {
+    quad: (BufferId, BufferId),
+    world: Floats,
+    moving: Floats,
+    hits: Floats,
+    /// By key, as `Light` has its parts.
+    parts: Vec<Option<Placed>>,
+    most_rows: u32,
+    maps: Pipeline,
+    mist: [Pipeline; 2],
+    relit: [Pipeline; 2],
+    /// The renderer's `u_lantern`, `u_fog` and `u_probes`, and the passes that draw into them.
+    images: [TextureId; 3],
+    lantern: RenderPass,
+    fog: RenderPass,
+    probes: RenderPass,
+    sums: State,
+    light: State,
+}
+
+impl Gpu {
+    /// `targets` are the renderer's images of the maps, the mist and the probes. An error is why this graphics card
+    /// cannot.
+    pub(super) fn new(ctx: &mut Context, quad: (BufferId, BufferId), targets: [TextureId; 3]) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let most_rows: u32 = 16384;
+        #[cfg(not(target_os = "macos"))]
+        let most_rows = {
+            let mut most = 0;
+            unsafe { gl::glGetIntegerv(gl::GL_MAX_TEXTURE_SIZE, &mut most) };
+            if (most as u32) < HITS.x {
+                return Err(format!("textures go only to {most} texels a side"));
+            }
+            most as u32
+        };
+        let mut pipeline = |name: &str| -> Result<Pipeline, String> {
+            let shader = try_shader(ctx, name)?;
+            Ok(ctx.new_pipeline(
+                &[BufferLayout::default()],
+                &[VertexAttribute::new("corner", VertexFormat::Float2)],
+                shader,
+                PipelineParams::default(),
+            ))
+        };
+        let maps = pipeline("maps")?;
+        let mist = [pipeline("mist")?, pipeline("mist_out")?];
+        let relit = [pipeline("relit")?, pipeline("relit_out")?];
+        let [lantern, fog, probes] = targets.map(|image| ctx.new_render_pass(image, None));
+        let image = |ctx: &mut Context, size: UVec2| Floats::new(ctx, size);
+        let new = Self {
+            quad,
+            world: image(ctx, uvec2(WIDE as u32, 64)),
+            moving: image(ctx, uvec2(WIDE as u32, 64)),
+            hits: image(ctx, HITS),
+            parts: Vec::new(),
+            most_rows,
+            maps,
+            mist,
+            relit,
+            images: targets,
+            lantern,
+            fog,
+            probes,
+            sums: State::new(ctx, UVec2::splat(fog::SIDE as u32)),
+            light: State::new(ctx, super::renderer::probe_size()),
+        };
+        #[cfg(not(target_os = "macos"))]
+        for pass in [new.lantern, new.fog, new.probes, new.sums.passes[0], new.light.passes[0]] {
+            ctx.begin_pass(Some(pass), PassAction::Nothing);
+            let status = unsafe { gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER) };
+            ctx.end_render_pass();
+            if status != gl::GL_FRAMEBUFFER_COMPLETE {
+                return Err(format!("it cannot draw into the light's images (framebuffer status {status:#x})"));
+            }
+        }
+        Ok(new)
+    }
+
+    /// Lets go of the last world.
+    pub(super) fn clear(&mut self) {
+        self.parts.clear();
+    }
+
+    /// Brings the image of the trees up to the parts `light` says have changed.
+    pub(super) fn sync(&mut self, ctx: &mut Context, light: &mut Light) -> Result<(), String> {
+        let mut fresh = std::mem::take(&mut light.fresh);
+        fresh.sort_unstable();
+        fresh.dedup();
+        // Those gone first, so that what comes may have their rows.
+        for &key in &fresh {
+            if let Some(old) = self.parts.get_mut(key) {
+                *old = None;
+            }
+        }
+        for key in fresh {
+            let Some(part) = light.part(key) else { continue };
+            let mut texels = Vec::new();
+            let trees: Vec<Tree> = part
+                .trees()
+                .into_iter()
+                .filter(|(tree, _)| !tree.is_empty())
+                .map(|(tree, kind)| {
+                    let [nodes, first_leaf, tris] = tree.texels(&mut texels);
+                    let count = tree.tris().len();
+                    Tree { nodes, first_leaf, tris, count, lo: tree.lo(), hi: tree.hi(), kind }
+                })
+                .collect();
+            if trees.is_empty() {
+                continue;
+            }
+            let rows = texels.len().div_ceil(WIDE);
+            let Some(row) = room(&self.parts, rows, self.world.size.y as usize) else {
+                let height = (self.world.size.y * 2).max(self.world.size.y + rows as u32).min(self.most_rows);
+                if height == self.world.size.y {
+                    return Err(format!("the world needs more than its {height} rows of texture"));
+                }
+                // Growing loses what it held, so all is written anew.
+                self.world.grow(ctx, height);
+                self.parts.clear();
+                light.fresh = light.keys().collect();
+                return self.sync(ctx, light);
+            };
+            if key >= self.parts.len() {
+                self.parts.resize_with(key + 1, || None);
+            }
+            self.parts[key] = Some(Placed { row, rows, trees });
+            self.world.write_rows(ctx, row as u32, &mut texels);
+        }
+        Ok(())
+    }
+
+    /// Writes this trace's `moving`: the tree over the parts' trees, and the figures'. Gives how each is found.
+    fn stand(&mut self, ctx: &mut Context, figures: Option<&Bvh>) -> Result<[[f32; 4]; 2], String> {
+        let trees: Vec<(&Placed, &Tree)> =
+            self.parts.iter().flatten().flat_map(|p| p.trees.iter().map(move |t| (p, t))).collect();
+        let mut texels = Vec::new();
+        let top = Bvh::over(trees.iter().map(|(_, t)| (t.lo, t.hi)));
+        let [nodes, first_leaf, tris] = top.texels(&mut texels);
+        // In the tree's order now: each entry is told which tree it stands for.
+        for (k, entry) in top.tris().iter().enumerate() {
+            let (part, tree) = trees[entry.color().x as usize];
+            let at = tris + 3 * k;
+            texels[at][3] = tree.kind as f32;
+            texels[at + 1][3] = part.row as f32;
+            texels[at + 2] = [tree.nodes, tree.first_leaf, tree.tris, tree.count].map(|n| n as f32);
+        }
+        let mut found = [[nodes, first_leaf, tris, trees.len()].map(|n| n as f32), [0.0; 4]];
+        if let Some(figures) = figures.filter(|f| !f.is_empty()) {
+            let [nodes, first_leaf, tris] = figures.texels(&mut texels);
+            found[1] = [nodes, first_leaf, tris, figures.tris().len()].map(|n| n as f32);
+        }
+        let rows = texels.len().div_ceil(WIDE) as u32;
+        if rows > self.most_rows {
+            return Err("the figures are more than a texture holds".into());
+        }
+        if rows > self.moving.size.y {
+            self.moving.grow(ctx, rows.next_power_of_two().min(self.most_rows));
+        }
+        self.moving.write_rows(ctx, 0, &mut texels);
+        Ok(found)
+    }
+
+    /// One quad over the rectangle at `at` of the target of the pass, `target` texels large.
+    fn quad(
+        &self,
+        ctx: &mut Context,
+        pipeline: &Pipeline,
+        images: &[TextureId],
+        (at, size, target): (Vec2, Vec2, Vec2),
+        uniforms: Uniforms,
+    ) {
+        ctx.apply_pipeline(pipeline);
+        ctx.apply_bindings(&Bindings {
+            vertex_buffers: vec![self.quad.0],
+            index_buffer: self.quad.1,
+            images: images.to_vec(),
+        });
+        ctx.apply_uniforms(UniformsSource::table(&Uniforms {
+            view: [at.x, at.y, target.x, target.y],
+            cell: [size.x, size.y, 0.0, 0.0],
+            ..uniforms
+        }));
+        ctx.draw(0, 6, 1);
+    }
+
+    /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
+    pub(super) fn draw(
+        &mut self,
+        ctx: &mut Context,
+        profile: &mut Profile,
+        work: &mut Work,
+        moon: TextureId,
+    ) -> Result<(), String> {
+        let Some(frame) = work.frame else { return Ok(()) };
+        self.sync(ctx, &mut work.light)?;
+        let [top, figures] = self.stand(ctx, work.stood.as_ref())?;
+        let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
+        let light = &work.light;
+        let (lamps, used) = light.lamps.uniforms();
+        let (from, radius) = frame.lamp;
+        let radius = radius.min(trace::LANTERN_FAR);
+        let wrap = light.first.rem_euclid(light.size.as_ivec2().max(IVec2::ONE));
+        let base = Uniforms {
+            light: from.extend(radius).to_array(),
+            toward: light.toward.extend(0.0).to_array(),
+            snow: [0.0, 0.0, light.glazed as u8 as f32, 0.0],
+            window: light.first.as_vec2().extend(wrap.x as f32).extend(wrap.y as f32).to_array(),
+            tall: [if light.span > 0.0 { light.span } else { trace::MOON_SPAN }, 0.0, 0.0, 0.0],
+            air: [0.0, 0.0, used as f32, 0.0],
+            lamps,
+            shade: [frame.shadows as u8 as f32, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+
+        // Maps: the lantern's, then those of the lamps that want it, each with its panes far below.
+        profile.gpu(Stage::LightMaps);
+        let finer = if frame.shadows { trace::FINER } else { 1 };
+        let size = (trace::LANTERN_SIZE * finer as u32).as_vec2();
+        let target = super::renderer::lantern_size().as_vec2();
+        let lantern = (radius > 0.0).then_some((0, from, radius, trace::LANTERN_FAR, 0.2));
+        let stood = light.lamps.stand().filter(|(slot, ..)| changed.contains(slot));
+        ctx.begin_pass(Some(self.lantern), PassAction::Nothing);
+        for (slot, from, radius, scale, near) in lantern.into_iter().chain(stood.map(|(s, at, r)| (s, at, r, r, 0.4))) {
+            for panes in 0..1 + light.glazed as usize {
+                let mut rings = base.rings;
+                [rings[0], rings[1], rings[2]] = [top, figures, from.extend(radius).to_array()];
+                rings[3] = [scale, near, panes as f32, 0.0];
+                let at = vec2(0.0, size.y * (slot + panes * (1 + MOST)) as f32);
+                let images = [self.world.id, self.moving.id];
+                self.quad(ctx, &self.maps, &images, (at, size, target), Uniforms { rings, ..base });
+            }
+        }
+        ctx.end_render_pass();
+
+        // The mist, summed into one state from the other, then packed into the image the shaders read.
+        if let Some((first, slant, ease)) = work.misted {
+            profile.gpu(Stage::LightMist);
+            let mut rings = base.rings;
+            rings[2] = from.extend(radius).to_array();
+            rings[3] = [first.x as f32, first.y as f32, slant.x, slant.y];
+            rings[4] = [ease, 0.0, 0.0, 0.0];
+            let (pass, now, before) = self.sums.turn();
+            let all = (Vec2::ZERO, self.sums.size.as_vec2(), self.sums.size.as_vec2());
+            ctx.begin_pass(Some(pass), PassAction::Nothing);
+            self.quad(ctx, &self.mist[0], &[self.images[0], moon, before], all, Uniforms { rings, ..base });
+            ctx.end_render_pass();
+            ctx.begin_pass(Some(self.fog), PassAction::Nothing);
+            self.quad(ctx, &self.mist[1], &[now], all, base);
+            ctx.end_render_pass();
+        }
+
+        // The probes: the fine block and, when the great light is bounced, the coarse one under it in the images.
+        profile.gpu(Stage::LightProbes);
+        let sun = frame.sun.map_or([0.0; 4], |colour| colour.extend(1.0).to_array());
+        let target = self.light.size.as_vec2();
+        let (pass, now, before) = self.light.turn();
+        let mut drawn = Vec::new();
+        for (coarse, block) in work.light.blocks().into_iter().enumerate().take(1 + frame.sun.is_some() as usize) {
+            let [update, shape, near] = block.pass();
+            let [side, layers, across] = [shape[0], shape[1], shape[2]].map(|n| n as u32);
+            for (row, texels) in block.unsent() {
+                let base = coarse as u32 * (probes::SIDE * probes::LAYERS) as u32;
+                let size = uvec2(side * (probes::RAYS * probes::HIT) as u32, layers);
+                self.hits.write(ctx, uvec2(0, base + row as u32 * layers), size, &texels);
+            }
+            let mut rings = base.rings;
+            rings[2] = from.extend(radius).to_array();
+            rings[3] = frame.colour.extend(0.0).to_array();
+            [rings[4], rings[5], rings[6]] = [update, shape, [near[0], coarse as f32, 0.0, 0.0]];
+            rings[7] = sun;
+            let at = vec2(0.0, (coarse * probes::SIDE) as f32);
+            let size = uvec2(side * across, side * layers.div_ceil(across)).as_vec2();
+            drawn.push(((at, size, target), Uniforms { rings, ..base }));
+        }
+        ctx.begin_pass(Some(pass), PassAction::Nothing);
+        for &(rect, uniforms) in &drawn {
+            let images = [self.hits.id, before, self.images[0], moon];
+            self.quad(ctx, &self.relit[0], &images, rect, uniforms);
+        }
+        ctx.end_render_pass();
+        ctx.begin_pass(Some(self.probes), PassAction::Nothing);
+        for &(rect, uniforms) in &drawn {
+            self.quad(ctx, &self.relit[1], &[now, self.hits.id], rect, uniforms);
+        }
+        ctx.end_render_pass();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_is_traced_on_the_cpu_unless_asked() {
+        assert!(!chosen(None, "llvmpipe (LLVM 19.1.7, 256 bits)"));
+        assert!(!chosen(Some("cpu"), "NVIDIA GeForce"));
+        assert!(chosen(Some("gpu"), "llvmpipe"));
+        assert_eq!(chosen(None, "AMD Radeon"), !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn a_part_takes_the_first_rows_free_for_it() {
+        let held = |row, rows| Some(Placed { row, rows, trees: Vec::new() });
+        let parts = [held(4, 2), None, held(0, 2)];
+        assert_eq!(room(&parts, 2, 16), Some(2));
+        assert_eq!(room(&parts, 3, 16), Some(6));
+        assert_eq!(room(&parts, 3, 8), None);
+    }
+}

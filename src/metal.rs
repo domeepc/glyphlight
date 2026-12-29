@@ -308,14 +308,15 @@ impl Context {
         unsafe { msg_send![buffer.0, release] }
     }
 
-    fn texture(&mut self, params: TextureParams, usage: u64) -> TextureId {
+    /// `of` is a pixel format that miniquad has no name for.
+    fn texture(&mut self, params: TextureParams, of: Option<u64>, usage: u64) -> TextureId {
         let TextureParams { width, height, .. } = params;
-        let format = match params.format {
+        let format = of.unwrap_or_else(|| match params.format {
             TextureFormat::RGBA8 => MTLPixelFormat::RGBA8Unorm,
             TextureFormat::RGBA16F => MTLPixelFormat::RGBA16Float,
             TextureFormat::Depth32 => MTLPixelFormat::Depth32Float,
             other => panic!("no textures of {other:?}"),
-        };
+        } as u64);
         let levels = if params.allocate_mipmaps { width.max(height).ilog2() + 1 } else { 1 };
         let filter = |f: FilterMode| {
             (match f {
@@ -335,7 +336,7 @@ impl Context {
         } as u64;
         unsafe {
             let wanted: ObjcId = msg_send![class!(MTLTextureDescriptor), new];
-            let _: () = msg_send![wanted, setPixelFormat: format as u64];
+            let _: () = msg_send![wanted, setPixelFormat: format];
             let _: () = msg_send![wanted, setWidth: width as u64];
             let _: () = msg_send![wanted, setHeight: height as u64];
             let _: () = msg_send![wanted, setMipmapLevelCount: levels as u64];
@@ -343,7 +344,7 @@ impl Context {
             let _: () = msg_send![wanted, setUsage: usage];
             let texture: ObjcId = msg_send![self.device, newTextureWithDescriptor: wanted];
             let _: () = msg_send![wanted, release];
-            assert!(texture != nil, "no {width}x{height} texture of {format:?}");
+            assert!(texture != nil, "no {width}x{height} texture of format {format}");
 
             let wanted: ObjcId = msg_send![class!(MTLSamplerDescriptor), new];
             let _: () = msg_send![wanted, setMinFilter: filter(params.min_filter)];
@@ -358,13 +359,21 @@ impl Context {
     }
 
     pub fn new_texture_from_data_and_format(&mut self, bytes: &[u8], params: TextureParams) -> TextureId {
-        let texture = self.texture(params, MTLTextureUsage::ShaderRead as u64);
+        let texture = self.texture(params, None, MTLTextureUsage::ShaderRead as u64);
         self.texture_update(texture, bytes);
         texture
     }
 
     pub fn new_render_texture(&mut self, params: TextureParams) -> TextureId {
-        self.texture(params, MTLTextureUsage::ShaderRead as u64 | MTLTextureUsage::RenderTarget as u64)
+        self.texture(params, None, MTLTextureUsage::ShaderRead as u64 | MTLTextureUsage::RenderTarget as u64)
+    }
+
+    /// Four floats a texel, read texel by texel.
+    pub fn new_float_texture(&mut self, width: u32, height: u32) -> TextureId {
+        let nearest = FilterMode::Nearest;
+        let params = TextureParams { width, height, min_filter: nearest, mag_filter: nearest, ..Default::default() };
+        // MTLPixelFormatRGBA32Float.
+        self.texture(params, Some(125), MTLTextureUsage::ShaderRead as u64)
     }
 
     pub fn delete_texture(&mut self, texture: TextureId) {
@@ -402,6 +411,15 @@ impl Context {
     /// Four bytes to a texel.
     pub fn texture_update_part(&mut self, texture: TextureId, x: i32, y: i32, w: i32, h: i32, bytes: &[u8]) {
         assert_eq!(bytes.len(), (w * h * 4) as usize);
+        self.copy_in(texture, (x, y, w, h), bytes);
+    }
+
+    pub fn texture_update_floats(&mut self, texture: TextureId, x: i32, y: i32, w: i32, h: i32, texels: &[[f32; 4]]) {
+        assert_eq!(texels.len(), (w * h) as usize);
+        self.copy_in(texture, (x, y, w, h), BufferSource::slice(texels).0);
+    }
+
+    fn copy_in(&mut self, texture: TextureId, (x, y, w, h): (i32, i32, i32, i32), bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -409,7 +427,7 @@ impl Context {
         self.copy(|encoder| unsafe {
             msg_send![encoder, copyFromBuffer: from.0
                 sourceOffset: 0u64
-                sourceBytesPerRow: w as u64 * 4
+                sourceBytesPerRow: bytes.len() as u64 / h as u64
                 sourceBytesPerImage: bytes.len() as u64
                 sourceSize: MTLSize { width: w as u64, height: h as u64, depth: 1 }
                 toTexture: texture.texture

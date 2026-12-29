@@ -75,6 +75,13 @@ pub struct Work {
     pub redrawn: bool,
     /// Set by `forget`: the next map must not lag behind.
     at_once: bool,
+    /// The figures' tree of the last trace, and of its mist what `fog::begin` gave; `None` with the lantern out.
+    pub stood: Option<Bvh>,
+    pub misted: Option<(IVec2, Vec2, f32)>,
+    /// The patches before this one only put back the world.
+    pub figured: usize,
+    /// A trace the GPU has yet to draw the light of.
+    pub unlit: bool,
     pub drops: Drops,
     /// Milliseconds the last trace spent on each stage, until taken.
     pub times: Option<[f32; COUNT]>,
@@ -83,7 +90,9 @@ pub struct Work {
 impl Work {
     /// Forgets the last wood.
     pub fn load(&mut self, light: Light) {
+        let gpu = self.light.gpu;
         (self.light, self.frame, self.shaded, self.redrawn) = (light, None, None, false);
+        self.light.gpu = gpu;
         self.patches.clear();
         self.drops.clear();
     }
@@ -133,9 +142,16 @@ impl Work {
         lap(Stage::Figures);
         self.light.lamps.fine = frame.shadows;
         if radius > 0.0 {
-            self.light.trace_lantern(from, radius, &figures);
-            lap(Stage::Lantern);
-            fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
+            if !self.light.gpu {
+                self.light.trace_lantern(from, radius, &figures);
+                lap(Stage::Lantern);
+            }
+            if !self.light.gpu {
+                fog::fill(&self.light, (from, radius), &mut self.mist, time, turn);
+            }
+        }
+        self.misted = (self.light.gpu && radius > 0.0).then(|| fog::begin(from.truncate(), &mut self.mist, time, turn));
+        if radius > 0.0 {
             lap(Stage::Mist);
         }
         self.light.trace_lamps(&self.lamps, &figures, centre, time);
@@ -149,11 +165,15 @@ impl Work {
             lap(Stage::Shade);
         }
         for (rect, figures) in [(self.shaded, None), (now, Some(&figures))] {
+            if figures.is_some() {
+                self.figured = self.patches.len();
+            }
             let Some(rect) = rect else { continue };
             self.patches.extend(self.light.patches(rect, figures));
         }
         self.shaded = now;
         lap(Stage::Figures);
+        (self.stood, self.unlit) = (Some(figures), true);
         self.times = Some(times);
     }
 }

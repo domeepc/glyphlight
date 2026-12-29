@@ -6153,3 +6153,1561 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Uniforms& _35 [[buff
     return out;
 }
 
+//@ maps.vert 64084a14d4f30e8c
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ maps.frag 79463fe316808dbc
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+float4 texel(texture2d<float> s, sampler sSmplr, thread const int& i)
+{
+    return s.read(uint2(int2(i & 2047, i >> 11)), 0);
+}
+
+static inline __attribute__((always_inline))
+float enter(texture2d<float> s, sampler sSmplr, thread const int& node, thread const float3& from, thread const float3& inv, thread const float& near, thread const float& far)
+{
+    int param = node;
+    float3 lo = texel(s, sSmplr, param).xyz;
+    int param_1 = node + 1;
+    float3 hi = texel(s, sSmplr, param_1).xyz;
+    bool3 back = inv < float3(0.0);
+    float3 a = (select(lo, hi, back) - from) * inv;
+    float3 b = (select(hi, lo, back) - from) * inv;
+    float t0 = fast::max(fast::max(a.x, a.y), fast::max(a.z, near));
+    float t1 = fast::min(fast::min(b.x, b.y), fast::min(b.z, far));
+    return (t0 <= t1) ? t0 : 1000000015047466219876688855040.0;
+}
+
+static inline __attribute__((always_inline))
+bool down(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread int& at, thread uint& left, thread const float3& from, thread const float3& inv, thread const float& near, thread const float& far)
+{
+    int l = (2 * at) + 1;
+    int param = nodes + (2 * l);
+    float3 param_1 = from;
+    float3 param_2 = inv;
+    float param_3 = near;
+    float param_4 = far;
+    float tl = enter(s, sSmplr, param, param_1, param_2, param_3, param_4);
+    int param_5 = (nodes + (2 * l)) + 2;
+    float3 param_6 = from;
+    float3 param_7 = inv;
+    float param_8 = near;
+    float param_9 = far;
+    float tr = enter(s, sSmplr, param_5, param_6, param_7, param_8, param_9);
+    bool a = tl < 1000000015047466219876688855040.0;
+    bool b = tr < 1000000015047466219876688855040.0;
+    if ((!a) && (!b))
+    {
+        return false;
+    }
+    bool _276;
+    if (b)
+    {
+        _276 = (!a) || (tr < tl);
+    }
+    else
+    {
+        _276 = b;
+    }
+    at = l + int(_276);
+    left = (left << uint(1)) | uint(a && b);
+    return true;
+}
+
+static inline __attribute__((always_inline))
+bool back(thread int& at, thread uint& left)
+{
+    if (left == 0u)
+    {
+        return false;
+    }
+    while ((left & 1u) == 0u)
+    {
+        at = (at - 1) / 2;
+        left = left >> uint(1);
+    }
+    left ^= 1u;
+    at = ((at - 1) ^ 1) + 1;
+    return true;
+}
+
+static inline __attribute__((always_inline))
+void tree(texture2d<float> s, sampler sSmplr, thread const int& nodes, thread const int& leaf, thread const int& tris, thread const int& count, thread const float3& from, thread const float3& dir, thread const float3& inv, thread const float& near, thread float& far, thread bool& met, thread float3& colour)
+{
+    int at = 0;
+    uint left = 0u;
+    for (int n = 0; n < 4096; n++)
+    {
+        if (at >= leaf)
+        {
+            int first = (at - leaf) * 4;
+            for (int k = first; k < min((first + 4), count); k++)
+            {
+                int param = tris + (3 * k);
+                float4 a = texel(s, sSmplr, param);
+                int param_1 = (tris + (3 * k)) + 1;
+                float4 ab = texel(s, sSmplr, param_1);
+                int param_2 = (tris + (3 * k)) + 2;
+                float4 ac = texel(s, sSmplr, param_2);
+                float3 p = cross(dir, ac.xyz);
+                float over = 1.0 / dot(ab.xyz, p);
+                float3 o = from - a.xyz;
+                float u = dot(o, p) * over;
+                float3 q = cross(o, ab.xyz);
+                float v = dot(dir, q) * over;
+                float d = dot(ac.xyz, q) * over;
+                bool _392 = (u >= 0.0) && (v >= 0.0);
+                bool _399;
+                if (_392)
+                {
+                    _399 = (u + v) <= 1.0;
+                }
+                else
+                {
+                    _399 = _392;
+                }
+                if ((_399 && (d > near)) && (d < far))
+                {
+                    far = d;
+                    met = true;
+                    colour = float3(a.w, ab.w, ac.w);
+                }
+            }
+        }
+        else
+        {
+            int param_3 = nodes;
+            int param_4 = at;
+            uint param_5 = left;
+            float3 param_6 = from;
+            float3 param_7 = inv;
+            float param_8 = near;
+            float param_9 = far;
+            bool _436 = down(s, sSmplr, param_3, param_4, param_5, param_6, param_7, param_8, param_9);
+            at = param_4;
+            left = param_5;
+            if (_436)
+            {
+                continue;
+            }
+        }
+        int param_10 = at;
+        uint param_11 = left;
+        bool _446 = back(param_10, param_11);
+        at = param_10;
+        left = param_11;
+        if (!_446)
+        {
+            return;
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+void world(thread const int& mask, thread const float3& from, thread const float3& dir, thread const float3& inv, thread const float& near, thread float& far, thread bool& met, thread float3& colour, constant Uniforms& _466, texture2d<float> u_moving, sampler u_movingSmplr, texture2d<float> u_world, sampler u_worldSmplr)
+{
+    int4 top = int4(_466.u_rings[0]);
+    bool _474 = top.w == 0;
+    bool _492;
+    if (!_474)
+    {
+        int param = top.x;
+        float3 param_1 = from;
+        float3 param_2 = inv;
+        float param_3 = near;
+        float param_4 = far;
+        _492 = enter(u_moving, u_movingSmplr, param, param_1, param_2, param_3, param_4) == 1000000015047466219876688855040.0;
+    }
+    else
+    {
+        _492 = _474;
+    }
+    if (_492)
+    {
+        return;
+    }
+    int at = 0;
+    uint left = 0u;
+    for (int n = 0; n < 4096; n++)
+    {
+        if (at >= top.y)
+        {
+            int first = (at - top.y) * 4;
+            for (int k = first; k < min((first + 4), top.w); k++)
+            {
+                int i = top.z + (3 * k);
+                int param_5 = i;
+                float4 a = texel(u_moving, u_movingSmplr, param_5);
+                if ((int(a.w) & mask) == 0)
+                {
+                    continue;
+                }
+                int param_6 = i + 1;
+                int base = int(texel(u_moving, u_movingSmplr, param_6).w) * 2048;
+                int param_7 = i + 2;
+                float4 c = texel(u_moving, u_movingSmplr, param_7);
+                int nodes = base + int(c.x);
+                int param_8 = nodes;
+                float3 param_9 = from;
+                float3 param_10 = inv;
+                float param_11 = near;
+                float param_12 = far;
+                if (enter(u_world, u_worldSmplr, param_8, param_9, param_10, param_11, param_12) < 1000000015047466219876688855040.0)
+                {
+                    int param_13 = nodes;
+                    int param_14 = int(c.y);
+                    int param_15 = base + int(c.z);
+                    int param_16 = int(c.w);
+                    float3 param_17 = from;
+                    float3 param_18 = dir;
+                    float3 param_19 = inv;
+                    float param_20 = near;
+                    float param_21 = far;
+                    bool param_22 = met;
+                    float3 param_23 = colour;
+                    tree(u_world, u_worldSmplr, param_13, param_14, param_15, param_16, param_17, param_18, param_19, param_20, param_21, param_22, param_23);
+                    far = param_21;
+                    met = param_22;
+                    colour = param_23;
+                }
+            }
+        }
+        else
+        {
+            int param_24 = top.x;
+            int param_25 = at;
+            uint param_26 = left;
+            float3 param_27 = from;
+            float3 param_28 = inv;
+            float param_29 = near;
+            float param_30 = far;
+            bool _638 = down(u_moving, u_movingSmplr, param_24, param_25, param_26, param_27, param_28, param_29, param_30);
+            at = param_25;
+            left = param_26;
+            if (_638)
+            {
+                continue;
+            }
+        }
+        int param_31 = at;
+        uint param_32 = left;
+        bool _648 = back(param_31, param_32);
+        at = param_31;
+        left = param_32;
+        if (!_648)
+        {
+            return;
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+float2 bytes(thread const float& x)
+{
+    int v = int(fast::clamp(x, 0.0, 1.0) * 65535.0);
+    return float2(float(v >> 8), float(v & 255)) / float2(255.0);
+}
+
+fragment main0_out main0(constant Uniforms& _466 [[buffer(0)]], texture2d<float> u_world [[texture(0)]], texture2d<float> u_moving [[texture(1)]], sampler u_worldSmplr [[sampler(0)]], sampler u_movingSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    int2 at = int2(gl_FragCoord.xy - _466.u_view.xy);
+    float2 size = _466.u_cell.xy;
+    float s = (((float(at.y) + 0.5) / size.y) * 2.0) - 1.0;
+    float z = s * abs(s);
+    float turn = ((float(at.x) + 0.5) / size.x) * 6.283185482025146484375;
+    float3 dir = float3(float2(cos(turn), sin(turn)) * sqrt(1.0 - (z * z)), z);
+    float3 inv = float3(1.0) / select(dir, float3(9.999999717180685365747194737196e-10), abs(dir) < float3(9.999999717180685365747194737196e-10));
+    float3 from = _466.u_rings[2].xyz;
+    float scale = _466.u_rings[3].x;
+    float _737;
+    if (z < 0.0)
+    {
+        _737 = fast::min(_466.u_rings[2].w, (from.z + 0.300000011920928955078125) / (-z));
+    }
+    else
+    {
+        _737 = _466.u_rings[2].w;
+    }
+    float far = _737;
+    bool met = false;
+    float3 colour = float3(0.0);
+    if (_466.u_rings[3].z > 0.5)
+    {
+        int param = 16;
+        float3 param_1 = from;
+        float3 param_2 = dir;
+        float3 param_3 = inv;
+        float param_4 = 0.0500000007450580596923828125;
+        float param_5 = far;
+        bool param_6 = met;
+        float3 param_7 = colour;
+        world(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, _466, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+        far = param_5;
+        met = param_6;
+        colour = param_7;
+        int3 c = int3((fast::clamp(colour, float3(0.0), float3(1.0)) * float3(31.0, 63.0, 31.0)) + float3(0.5));
+        int n = ((c.x << 11) | (c.y << 5)) | c.z;
+        float4 _810;
+        if (met)
+        {
+            float param_8 = far / scale;
+            _810 = float4(bytes(param_8), float2(float(n >> 8), float(n & 255)) / float2(255.0));
+        }
+        else
+        {
+            _810 = float4(1.0);
+        }
+        out.frag = _810;
+        return out;
+    }
+    float paper = far;
+    int param_9 = 1;
+    float3 param_10 = from;
+    float3 param_11 = dir;
+    float3 param_12 = inv;
+    float param_13 = _466.u_rings[3].y;
+    float param_14 = far;
+    bool param_15 = met;
+    float3 param_16 = colour;
+    world(param_9, param_10, param_11, param_12, param_13, param_14, param_15, param_16, _466, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+    far = param_14;
+    met = param_15;
+    colour = param_16;
+    int4 figures = int4(_466.u_rings[1]);
+    bool _864 = figures.w > 0;
+    bool _880;
+    if (_864)
+    {
+        int param_17 = figures.x;
+        float3 param_18 = from;
+        float3 param_19 = inv;
+        float param_20 = 0.699999988079071044921875;
+        float param_21 = far;
+        _880 = enter(u_moving, u_movingSmplr, param_17, param_18, param_19, param_20, param_21) < 1000000015047466219876688855040.0;
+    }
+    else
+    {
+        _880 = _864;
+    }
+    if (_880)
+    {
+        int param_22 = figures.x;
+        int param_23 = figures.y;
+        int param_24 = figures.z;
+        int param_25 = figures.w;
+        float3 param_26 = from;
+        float3 param_27 = dir;
+        float3 param_28 = inv;
+        float param_29 = 0.699999988079071044921875;
+        float param_30 = far;
+        bool param_31 = met;
+        float3 param_32 = colour;
+        tree(u_moving, u_movingSmplr, param_22, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32);
+        far = param_30;
+        met = param_31;
+        colour = param_32;
+    }
+    bool thin = false;
+    int param_33 = 8;
+    float3 param_34 = from;
+    float3 param_35 = dir;
+    float3 param_36 = inv;
+    float param_37 = 0.0500000007450580596923828125;
+    float param_38 = paper;
+    bool param_39 = thin;
+    float3 param_40 = colour;
+    world(param_33, param_34, param_35, param_36, param_37, param_38, param_39, param_40, _466, u_moving, u_movingSmplr, u_world, u_worldSmplr);
+    paper = param_38;
+    thin = param_39;
+    colour = param_40;
+    float2 _932;
+    if (met)
+    {
+        float param_41 = far / scale;
+        _932 = bytes(param_41);
+    }
+    else
+    {
+        _932 = float2(1.0);
+    }
+    float2 _944;
+    if (thin)
+    {
+        float param_42 = paper / scale;
+        _944 = bytes(param_42);
+    }
+    else
+    {
+        _944 = float2(1.0);
+    }
+    out.frag = float4(_932, _944);
+    return out;
+}
+
+//@ mist.vert f78ad4f331d62431
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ mist.frag fb4ad2b8d5fdc3a8
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+int2 wrapped(thread const int2& a, thread const int& n)
+{
+    int2 m = abs(a) % int2(n);
+    bool _199 = a.x < 0;
+    bool _205;
+    if (_199)
+    {
+        _205 = m.x > 0;
+    }
+    else
+    {
+        _205 = _199;
+    }
+    int _206;
+    if (_205)
+    {
+        _206 = n - m.x;
+    }
+    else
+    {
+        _206 = m.x;
+    }
+    bool _219 = a.y < 0;
+    bool _225;
+    if (_219)
+    {
+        _225 = m.y > 0;
+    }
+    else
+    {
+        _225 = _219;
+    }
+    int _226;
+    if (_225)
+    {
+        _226 = n - m.y;
+    }
+    else
+    {
+        _226 = m.y;
+    }
+    return int2(_206, _226);
+}
+
+static inline __attribute__((always_inline))
+float2 map_size(constant Uniforms& _91)
+{
+    return float2(256.0, 64.0) * ((_91.u_shade.x > 0.5) ? 2.0 : 1.0);
+}
+
+static inline __attribute__((always_inline))
+float2 toward_at(thread const float3& dir, constant Uniforms& _91)
+{
+    return (float2(precise::atan2(dir.y, dir.x) / 6.283185482025146484375, 0.5 + ((0.5 * sign(dir.z)) * sqrt(abs(dir.z)))) * map_size(_91)) - float2(0.5);
+}
+
+static inline __attribute__((always_inline))
+float4 map_at(thread const float2& at, thread const int& map, constant Uniforms& _91, texture2d<float> u_lantern, sampler u_lanternSmplr)
+{
+    float2 size = map_size(_91);
+    int2 p = int2(int(mod(at.x, size.x)), int(fast::clamp(at.y, 0.0, size.y - 1.0) + (float(map) * size.y)));
+    return u_lantern.read(uint2(p), 0);
+}
+
+static inline __attribute__((always_inline))
+float sixteen(thread const float2& rg)
+{
+    return ((rg.x * 65280.0) + (rg.y * 255.0)) / 65535.0;
+}
+
+static inline __attribute__((always_inline))
+float seen_once(thread const float3& dir, thread const float& d, thread const int& map, thread const float& far, constant Uniforms& _91, texture2d<float> u_lantern, sampler u_lanternSmplr)
+{
+    float3 param = dir;
+    float2 param_1 = floor(toward_at(param, _91) + float2(0.5));
+    int param_2 = map;
+    float4 t = map_at(param_1, param_2, _91, u_lantern, u_lanternSmplr);
+    float2 param_3 = t.xy;
+    float blocker = sixteen(param_3) * far;
+    float2 param_4 = t.zw;
+    float paper = sixteen(param_4);
+    bool _266 = paper < 1.0;
+    bool _276;
+    if (_266)
+    {
+        _276 = d > ((paper * far) + 0.0500000007450580596923828125);
+    }
+    else
+    {
+        _276 = _266;
+    }
+    float through = _276 ? 0.4000000059604644775390625 : 1.0;
+    return (1.0 - fast::clamp(((d - blocker) - 0.0500000007450580596923828125) / 0.25, 0.0, 1.0)) * through;
+}
+
+static inline __attribute__((always_inline))
+int2 moon_size(constant Uniforms& _91, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    return int2(u_moon.get_width(), u_moon.get_height()) / int2(1, (_91.u_snow.z > 0.5) ? 2 : 1);
+}
+
+static inline __attribute__((always_inline))
+bool mapped(thread const float2& p, thread int2& from, constant Uniforms& _91, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    from = int2(floor(p / float2(0.125))) - int2(_91.u_window.xy);
+    bool _306 = all(from >= int2(0));
+    bool _313;
+    if (_306)
+    {
+        _313 = all(from < moon_size(_91, u_moon, u_moonSmplr));
+    }
+    else
+    {
+        _313 = _306;
+    }
+    return _313;
+}
+
+static inline __attribute__((always_inline))
+int2 held(thread const int2& from, constant Uniforms& _91, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    return (from + int2(_91.u_window.zw)) % moon_size(_91, u_moon, u_moonSmplr);
+}
+
+static inline __attribute__((always_inline))
+float damp_at(thread const float2& p, constant Uniforms& _91, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    float2 param = p;
+    int2 param_1;
+    bool _320 = mapped(param, param_1, _91, u_moon, u_moonSmplr);
+    int2 from = param_1;
+    float _322;
+    if (_320)
+    {
+        int2 param_2 = from;
+        _322 = u_moon.read(uint2(held(param_2, _91, u_moon, u_moonSmplr)), 0).w;
+    }
+    else
+    {
+        _322 = 0.0;
+    }
+    return _322;
+}
+
+fragment main0_out main0(constant Uniforms& _91 [[buffer(0)]], texture2d<float> u_lantern [[texture(0)]], texture2d<float> u_moon [[texture(1)]], texture2d<float> u_previous [[texture(2)]], sampler u_lanternSmplr [[sampler(0)]], sampler u_moonSmplr [[sampler(1)]], sampler u_previousSmplr [[sampler(2)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    int2 slot = int2(gl_FragCoord.xy);
+    int2 first = int2(_91.u_rings[3].xy);
+    int2 param = slot - first;
+    int param_1 = 88;
+    int2 cell = first + wrapped(param, param_1);
+    float2 ground = (float2(cell) + float2(0.5)) * 0.300000011920928955078125;
+    float2 slant = _91.u_rings[3].zw;
+    float3 from = _91.u_rings[2].xyz;
+    float radius = _91.u_rings[2].w;
+    float rise = 0.25;
+    float sum = 0.0;
+    float4 kept = float4(0.0);
+    for (int k = 7; k >= 0; k--)
+    {
+        float z = (float(k) + 0.5) * rise;
+        float2 p = ground - (slant * z);
+        float2 off = p - from.xy;
+        if (dot(off, off) < (radius * radius))
+        {
+            float3 to = float3(p, z) - from;
+            float d = fast::max(length(to), 0.00999999977648258209228515625);
+            float3 param_2 = to / float3(d);
+            float param_3 = d;
+            int param_4 = 0;
+            float param_5 = 16.0;
+            float lit = powr(fast::max(1.0 - (d / radius), 0.0), 1.7000000476837158203125) * seen_once(param_2, param_3, param_4, param_5, _91, u_lantern, u_lanternSmplr);
+            float2 param_6 = p;
+            sum += ((((lit * (1.0 - (z / 2.0))) * (1.0 + (1.39999997615814208984375 * damp_at(param_6, _91, u_moon, u_moonSmplr)))) * rise) * 2.0);
+        }
+        if ((k % 2) == 0)
+        {
+            kept[k / 2] = sum;
+        }
+    }
+    float ease = _91.u_rings[4].x;
+    float4 _486;
+    if (ease < 1.0)
+    {
+        _486 = mix(u_previous.read(uint2(slot), 0), kept, float4(ease));
+    }
+    else
+    {
+        _486 = kept;
+    }
+    out.frag = _486;
+    return out;
+}
+
+//@ mist_out.vert 10be8a65de89ef97
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ mist_out.frag 306b64cb93d10c16
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+fragment main0_out main0(texture2d<float> u_previous [[texture(0)]], sampler u_previousSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    out.frag = sqrt(fast::min(u_previous.read(uint2(int2(gl_FragCoord.xy)), 0) * 0.14000000059604644775390625, float4(1.0)));
+    return out;
+}
+
+//@ relit.vert a25cf1804f1cf28e
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ relit.frag f5151a9eb68bbff2
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+int3 standing(thread int2& origin, constant Uniforms& _123, thread float4& gl_FragCoord)
+{
+    int2 at = int2(gl_FragCoord.xy - _123.u_view.xy);
+    int side = int(_123.u_rings[5].x);
+    int2 block = at / int2(side);
+    origin = int2(_123.u_view.xy) + (block * int2(side));
+    return int3(at - (block * int2(side)), block.x + (block.y * int(_123.u_rings[5].z)));
+}
+
+static inline __attribute__((always_inline))
+int2 wrapped(thread const int2& a, thread const int& n)
+{
+    int2 m = abs(a) % int2(n);
+    bool _318 = a.x < 0;
+    bool _324;
+    if (_318)
+    {
+        _324 = m.x > 0;
+    }
+    else
+    {
+        _324 = _318;
+    }
+    int _325;
+    if (_324)
+    {
+        _325 = n - m.x;
+    }
+    else
+    {
+        _325 = m.x;
+    }
+    bool _338 = a.y < 0;
+    bool _344;
+    if (_338)
+    {
+        _344 = m.y > 0;
+    }
+    else
+    {
+        _344 = _338;
+    }
+    int _345;
+    if (_344)
+    {
+        _345 = n - m.y;
+    }
+    else
+    {
+        _345 = m.y;
+    }
+    return int2(_325, _345);
+}
+
+static inline __attribute__((always_inline))
+int2 ray_at(thread const int2& slot, thread const int& k, thread const int& i, constant Uniforms& _123)
+{
+    int base = (_123.u_rings[6].y > 0.5) ? 288 : 0;
+    return int2(((slot.x * 16) + i) * 3, (base + (slot.y * int(_123.u_rings[5].y))) + k);
+}
+
+static inline __attribute__((always_inline))
+float2 map_size(constant Uniforms& _123)
+{
+    return float2(256.0, 64.0) * ((_123.u_shade.x > 0.5) ? 2.0 : 1.0);
+}
+
+static inline __attribute__((always_inline))
+float2 toward_at(thread const float3& dir, constant Uniforms& _123)
+{
+    return (float2(precise::atan2(dir.y, dir.x) / 6.283185482025146484375, 0.5 + ((0.5 * sign(dir.z)) * sqrt(abs(dir.z)))) * map_size(_123)) - float2(0.5);
+}
+
+static inline __attribute__((always_inline))
+float4 map_at(thread const float2& at, thread const int& map, constant Uniforms& _123, texture2d<float> u_lantern, sampler u_lanternSmplr)
+{
+    float2 size = map_size(_123);
+    int2 p = int2(int(mod(at.x, size.x)), int(fast::clamp(at.y, 0.0, size.y - 1.0) + (float(map) * size.y)));
+    return u_lantern.read(uint2(p), 0);
+}
+
+static inline __attribute__((always_inline))
+float sixteen(thread const float2& rg)
+{
+    return ((rg.x * 65280.0) + (rg.y * 255.0)) / 65535.0;
+}
+
+static inline __attribute__((always_inline))
+float3 dye(thread const float2& ba)
+{
+    int n = (int((ba.x * 255.0) + 0.5) * 256) + int((ba.y * 255.0) + 0.5);
+    return float3(float(n >> 11) / 31.0, float((n >> 5) & 63) / 63.0, float(n & 31) / 31.0);
+}
+
+static inline __attribute__((always_inline))
+float3 stained(thread const float3& dir, thread const float& d, thread const int& map, thread const float& far, constant Uniforms& _123, texture2d<float> u_lantern, sampler u_lanternSmplr)
+{
+    if (_123.u_snow.z < 0.5)
+    {
+        return float3(1.0);
+    }
+    float3 param = dir;
+    float2 param_1 = floor(toward_at(param, _123) + float2(0.5));
+    int param_2 = (map + 6) + 1;
+    float4 t = map_at(param_1, param_2, _123, u_lantern, u_lanternSmplr);
+    float2 param_3 = t.xy;
+    float pane = sixteen(param_3);
+    bool _263 = pane < 0.999000012874603271484375;
+    bool _273;
+    if (_263)
+    {
+        _273 = d > ((pane * far) + 0.0500000007450580596923828125);
+    }
+    else
+    {
+        _273 = _263;
+    }
+    float3 _274;
+    if (_273)
+    {
+        float2 param_4 = t.zw;
+        _274 = dye(param_4);
+    }
+    else
+    {
+        _274 = float3(1.0);
+    }
+    return _274;
+}
+
+static inline __attribute__((always_inline))
+float seen_once(thread const float3& dir, thread const float& d, thread const int& map, thread const float& far, constant Uniforms& _123, texture2d<float> u_lantern, sampler u_lanternSmplr)
+{
+    float3 param = dir;
+    float2 param_1 = floor(toward_at(param, _123) + float2(0.5));
+    int param_2 = map;
+    float4 t = map_at(param_1, param_2, _123, u_lantern, u_lanternSmplr);
+    float2 param_3 = t.xy;
+    float blocker = sixteen(param_3) * far;
+    float2 param_4 = t.zw;
+    float paper = sixteen(param_4);
+    bool _384 = paper < 1.0;
+    bool _393;
+    if (_384)
+    {
+        _393 = d > ((paper * far) + 0.0500000007450580596923828125);
+    }
+    else
+    {
+        _393 = _384;
+    }
+    float through = _393 ? 0.4000000059604644775390625 : 1.0;
+    return (1.0 - fast::clamp(((d - blocker) - 0.0500000007450580596923828125) / 0.25, 0.0, 1.0)) * through;
+}
+
+static inline __attribute__((always_inline))
+float3 given(thread const float3& p, thread const float3& n, thread const float3& at, thread const float& radius, thread const int& map, thread const float& far, constant Uniforms& _123, texture2d<float> u_lantern, sampler u_lanternSmplr)
+{
+    float3 to = at - p;
+    float square = dot(n, to);
+    float d2 = dot(to, to);
+    bool _522 = square <= 0.0;
+    bool _531;
+    if (!_522)
+    {
+        _531 = d2 >= (radius * radius);
+    }
+    else
+    {
+        _531 = _522;
+    }
+    if (_531)
+    {
+        return float3(0.0);
+    }
+    float d = sqrt(d2);
+    float3 dir = (-to) / float3(d);
+    float3 param = dir;
+    float param_1 = d;
+    int param_2 = map;
+    float param_3 = far;
+    float3 param_4 = dir;
+    float param_5 = d;
+    int param_6 = map;
+    float param_7 = far;
+    return stained(param, param_1, param_2, param_3, _123, u_lantern, u_lanternSmplr) * (((seen_once(param_4, param_5, param_6, param_7, _123, u_lantern, u_lanternSmplr) * powr(1.0 - (d / radius), 1.7000000476837158203125)) * square) / fast::max(d, 0.001000000047497451305389404296875));
+}
+
+static inline __attribute__((always_inline))
+int2 moon_size(constant Uniforms& _123, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    return int2(u_moon.get_width(), u_moon.get_height()) / int2(1, (_123.u_snow.z > 0.5) ? 2 : 1);
+}
+
+static inline __attribute__((always_inline))
+bool mapped(thread const float2& p, thread int2& from, constant Uniforms& _123, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    from = int2(floor(p / float2(0.125))) - int2(_123.u_window.xy);
+    bool _423 = all(from >= int2(0));
+    bool _430;
+    if (_423)
+    {
+        _430 = all(from < moon_size(_123, u_moon, u_moonSmplr));
+    }
+    else
+    {
+        _430 = _423;
+    }
+    return _430;
+}
+
+static inline __attribute__((always_inline))
+int2 held(thread const int2& from, constant Uniforms& _123, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    return (from + int2(_123.u_window.zw)) % moon_size(_123, u_moon, u_moonSmplr);
+}
+
+static inline __attribute__((always_inline))
+float3 sunned(thread const float3& p, constant Uniforms& _123, texture2d<float> u_moon, sampler u_moonSmplr)
+{
+    float2 param = p.xy - ((_123.u_toward.xy / float2(_123.u_toward.z)) * p.z);
+    int2 param_1;
+    bool _596 = mapped(param, param_1, _123, u_moon, u_moonSmplr);
+    int2 from = param_1;
+    if (!_596)
+    {
+        return float3(1.0);
+    }
+    int2 param_2 = from;
+    int2 at = held(param_2, _123, u_moon, u_moonSmplr);
+    float2 param_3 = u_moon.read(uint2(at), 0).xy;
+    float low = (sixteen(param_3) * _123.u_tall.x) + (-2.0);
+    float3 sun = float3(fast::clamp(((p.z - low) + 0.300000011920928955078125) / 0.23999999463558197021484375, 0.0, 1.0));
+    if (_123.u_snow.z > 0.5)
+    {
+        float4 t = u_moon.read(uint2((at + int2(0, moon_size(_123, u_moon, u_moonSmplr).y))), 0);
+        float2 param_4 = t.xy;
+        if (p.z < (((sixteen(param_4) * _123.u_tall.x) + (-2.0)) - 0.180000007152557373046875))
+        {
+            float2 param_5 = t.zw;
+            sun *= dye(param_5);
+        }
+    }
+    return sun;
+}
+
+fragment main0_out main0(constant Uniforms& _123 [[buffer(0)]], texture2d<float> u_hits [[texture(0)]], texture2d<float> u_previous [[texture(1)]], texture2d<float> u_lantern [[texture(2)]], texture2d<float> u_moon [[texture(3)]], sampler u_hitsSmplr [[sampler(0)]], sampler u_previousSmplr [[sampler(1)]], sampler u_lanternSmplr [[sampler(2)]], sampler u_moonSmplr [[sampler(3)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    int2 param;
+    int3 _672 = standing(param, _123, gl_FragCoord);
+    int2 origin = param;
+    int3 probe = _672;
+    int side = int(_123.u_rings[5].x);
+    int2 first = int2(_123.u_rings[4].xy);
+    int2 param_1 = probe.xy - first;
+    int param_2 = side;
+    float2 column = (float2(first + wrapped(param_1, param_2)) + float2(0.5)) * _123.u_rings[5].w;
+    float3 from = _123.u_rings[2].xyz;
+    float radius = _123.u_rings[2].w;
+    bool _712 = radius > 0.0;
+    bool _724;
+    if (_712)
+    {
+        _724 = distance(column, from.xy) < (radius + _123.u_rings[6].x);
+    }
+    else
+    {
+        _724 = _712;
+    }
+    bool near = _724;
+    float3 back_light = float3(0.0);
+    float3 other = float3(0.0);
+    for (int i = 0; i < 16; i++)
+    {
+        int2 param_3 = probe.xy;
+        int param_4 = probe.z;
+        int param_5 = i;
+        int2 q = ray_at(param_3, param_4, param_5, _123);
+        float4 hit = u_hits.read(uint2(q), 0);
+        if (hit.w < 0.0)
+        {
+            continue;
+        }
+        float3 n = u_hits.read(uint2((q + int2(1, 0))), 0).xyz;
+        float3 albedo = u_hits.read(uint2((q + int2(2, 0))), 0).xyz;
+        if (near)
+        {
+            float3 param_6 = hit.xyz;
+            float3 param_7 = n;
+            float3 param_8 = from;
+            float param_9 = radius;
+            int param_10 = 0;
+            float param_11 = 16.0;
+            back_light += (albedo * given(param_6, param_7, param_8, param_9, param_10, param_11, _123, u_lantern, u_lanternSmplr));
+        }
+        float3 got = float3(0.0);
+        for (int l = 0; l < int(_123.u_air.z); l++)
+        {
+            float4 at = _123.u_lamps[2 * l];
+            float4 colour = _123.u_lamps[(2 * l) + 1];
+            float3 param_12 = hit.xyz;
+            float3 param_13 = n;
+            float3 param_14 = at.xyz;
+            float param_15 = at.w;
+            int param_16 = l + 1;
+            float param_17 = colour.w;
+            got += (colour.xyz * given(param_12, param_13, param_14, param_15, param_16, param_17, _123, u_lantern, u_lanternSmplr));
+        }
+        float facing = fast::max(dot(n, fast::normalize(_123.u_toward.xyz)), 0.0);
+        if ((_123.u_rings[7].w > 0.5) && (facing > 0.0))
+        {
+            float3 param_18 = hit.xyz;
+            got += ((_123.u_rings[7].xyz * facing) * sunned(param_18, _123, u_moon, u_moonSmplr));
+        }
+        other += (albedo * got);
+    }
+    int2 param_19 = probe.xy;
+    int param_20 = probe.z;
+    int param_21 = 0;
+    float open = u_hits.read(uint2((ray_at(param_19, param_20, param_21, _123) + int2(1, 0))), 0).w;
+    float4 now = float4(((back_light * _123.u_rings[3].xyz) + other) / float3(16.0), open);
+    int2 param_22 = probe.xy;
+    int param_23 = probe.z;
+    int param_24 = 2;
+    float stamp = u_hits.read(uint2((ray_at(param_22, param_23, param_24, _123) + int2(1, 0))), 0).w;
+    float ease = _123.u_rings[4].z;
+    bool _928 = ease < 1.0;
+    bool _935;
+    if (_928)
+    {
+        _935 = stamp != _123.u_rings[4].w;
+    }
+    else
+    {
+        _935 = _928;
+    }
+    float4 _936;
+    if (_935)
+    {
+        _936 = mix(u_previous.read(uint2(int2(gl_FragCoord.xy)), 0), now, float4(ease));
+    }
+    else
+    {
+        _936 = now;
+    }
+    out.frag = _936;
+    return out;
+}
+
+//@ relit_out.vert 4b52cb10f31fb796
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 corner [[attribute(0)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _24 [[buffer(0)]])
+{
+    main0_out out = {};
+    bool loose = false;
+    float2 at = _24.u_view.xy + (float2(in.corner.x + 0.5, in.corner.y) * _24.u_cell.xy);
+    out.gl_Position = float4(((at / _24.u_view.zw) * 2.0) - float2(1.0), 0.0, 1.0);
+    out.gl_Position.z = (out.gl_Position.z + out.gl_Position.w) * 0.5;       // Adjust clip-space for Metal
+    out.gl_Position.y = -(out.gl_Position.y);    // Invert Y-axis for Metal
+    return out;
+}
+
+//@ relit_out.frag 28267318f80db953
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Uniforms
+{
+    float4 u_view;
+    float4 u_light;
+    float4 u_player;
+    float4 u_mood;
+    float4 u_cell;
+    float4 u_grid;
+    float4 u_fx;
+    float4 u_lamp;
+    float4 u_sky;
+    float4 u_turn;
+    float4 u_toward;
+    float4 u_direct;
+    float4 u_open;
+    float4 u_wind;
+    float4 u_snow;
+    float4 u_window;
+    float4 u_tall;
+    float4 u_hole;
+    float4 u_air;
+    float4 u_lamps[12];
+    float4 u_rings[32];
+    float4 u_plants;
+    float4 u_treads[64];
+    float4 u_shade;
+};
+
+struct main0_out
+{
+    float4 frag [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+int3 standing(thread int2& origin, thread float4& gl_FragCoord, constant Uniforms& _104)
+{
+    int2 at = int2(gl_FragCoord.xy - _104.u_view.xy);
+    int side = int(_104.u_rings[5].x);
+    int2 block = at / int2(side);
+    origin = int2(_104.u_view.xy) + (block * int2(side));
+    return int3(at - (block * int2(side)), block.x + (block.y * int(_104.u_rings[5].z)));
+}
+
+static inline __attribute__((always_inline))
+int2 ray_at(thread const int2& slot, thread const int& k, thread const int& i, constant Uniforms& _104)
+{
+    int base = (_104.u_rings[6].y > 0.5) ? 288 : 0;
+    return int2(((slot.x * 16) + i) * 3, (base + (slot.y * int(_104.u_rings[5].y))) + k);
+}
+
+static inline __attribute__((always_inline))
+bool buried(thread const int2& slot, thread const int& k, constant Uniforms& _104, texture2d<float> u_hits, sampler u_hitsSmplr)
+{
+    int2 param = slot;
+    int param_1 = k;
+    int param_2 = 1;
+    return u_hits.read(uint2((ray_at(param, param_1, param_2, _104) + int2(1, 0))), 0).w > 0.5;
+}
+
+static inline __attribute__((always_inline))
+int2 wrapped(thread const int2& a, thread const int& n)
+{
+    int2 m = abs(a) % int2(n);
+    bool _46 = a.x < 0;
+    bool _52;
+    if (_46)
+    {
+        _52 = m.x > 0;
+    }
+    else
+    {
+        _52 = _46;
+    }
+    int _53;
+    if (_52)
+    {
+        _53 = n - m.x;
+    }
+    else
+    {
+        _53 = m.x;
+    }
+    bool _67 = a.y < 0;
+    bool _73;
+    if (_67)
+    {
+        _73 = m.y > 0;
+    }
+    else
+    {
+        _73 = _67;
+    }
+    int _74;
+    if (_73)
+    {
+        _74 = n - m.y;
+    }
+    else
+    {
+        _74 = m.y;
+    }
+    return int2(_53, _74);
+}
+
+fragment main0_out main0(constant Uniforms& _104 [[buffer(0)]], texture2d<float> u_previous [[texture(0)]], texture2d<float> u_hits [[texture(1)]], sampler u_previousSmplr [[sampler(0)]], sampler u_hitsSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    bool loose = false;
+    int2 param;
+    int3 _207 = standing(param, gl_FragCoord, _104);
+    int2 origin = param;
+    int3 probe = _207;
+    int side = int(_104.u_rings[5].x);
+    float4 light = u_previous.read(uint2(int2(gl_FragCoord.xy)), 0);
+    int2 param_1 = probe.xy;
+    int param_2 = probe.z;
+    if (buried(param_1, param_2, _104, u_hits, u_hitsSmplr))
+    {
+        float4 sum = float4(0.0);
+        float clear = 0.0;
+        int2 _249;
+        for (int i = 0; i < 4; i++)
+        {
+            if (i < 2)
+            {
+                _249 = int2((i * 2) - 1, 0);
+            }
+            else
+            {
+                _249 = int2(0, (i * 2) - 5);
+            }
+            int2 _step = _249;
+            int2 param_3 = probe.xy + _step;
+            int param_4 = side;
+            int2 by = wrapped(param_3, param_4);
+            int2 param_5 = by;
+            int param_6 = probe.z;
+            if (buried(param_5, param_6, _104, u_hits, u_hitsSmplr))
+            {
+                continue;
+            }
+            sum += u_previous.read(uint2((origin + by)), 0);
+            clear += 1.0;
+        }
+        if (clear > 0.0)
+        {
+            light = sum / float4(clear);
+        }
+    }
+    out.frag = float4(sqrt(fast::min(light.xyz, float3(1.0))), light.w);
+    return out;
+}
+

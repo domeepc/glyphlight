@@ -21,7 +21,9 @@ pub const DEEP_RISE: f32 = 2.0;
 /// Layers side by side in its image; the rest lie below.
 pub const DEEP_ACROSS: usize = 9;
 /// Rays from each probe: the first half upward, the second the same downward.
-const RAYS: usize = 16;
+pub(super) const RAYS: usize = 16;
+/// Texels that tell the GPU of what one ray hit.
+pub(super) const HIT: usize = 3;
 
 /// The size and pace of a block.
 struct Shape {
@@ -102,6 +104,9 @@ struct Column {
     /// A chunk has come or gone near it.
     stale: bool,
     probes: Vec<Probe>,
+    /// The frame its cell was new in, and whether the GPU has yet to hear what its rays hit.
+    born: usize,
+    unsent: bool,
 }
 
 /// Columns lie by world cell modulo the side, so that one keeps its place while the block moves.
@@ -111,13 +116,24 @@ pub struct Probes {
     time: f32,
     frame: usize,
     pub(super) texels: Vec<u8>,
+    /// The GPU relights: no image is made here.
+    pub(super) gpu: bool,
+    /// What the last update went by, for the GPU.
+    first: IVec2,
+    ease: f32,
 }
 
 impl Default for Probes {
     /// The fine block.
     fn default() -> Self {
-        Self { shape: &FINE, columns: Vec::new(), time: 0.0, frame: 0, texels: Vec::new() }
+        let (first, ease) = (IVec2::ZERO, 1.0);
+        Self { shape: &FINE, columns: Vec::new(), time: 0.0, frame: 0, texels: Vec::new(), gpu: false, first, ease }
     }
+}
+
+/// An update's number as a float holds it exactly.
+fn stamp(frame: usize) -> f32 {
+    (frame % (1 << 20)) as f32
 }
 
 fn ray(i: usize) -> Vec3 {
@@ -245,6 +261,8 @@ impl Probes {
             if since.is_finite() { 1.0 - 0.8f32.powf(since.clamp(0.0, 0.25) * 60.0 * shape.turns as f32) } else { 1.0 };
         self.time = time;
         self.frame += 1;
+        // The GPU relights every probe each time, so it eases by one frame's worth.
+        self.ease = if since.is_finite() { 1.0 - 0.8f32.powf(since.clamp(0.0, 0.25) * 60.0) } else { 1.0 };
         let frame = self.frame;
         self.columns.resize(side * side, Column::default());
         // With nothing held yet, or after `forget`, all is done in one go.
@@ -252,6 +270,7 @@ impl Probes {
         let width = side * across;
         self.texels.resize(width * side * layers.div_ceil(across) * 4, 0);
         let first = (centre / shape.step).floor().as_ivec2() - side as i32 / 2;
+        self.first = first;
         let all: Vec<&Bvh> = trees.iter().map(Borrow::borrow).collect();
         bands(&mut self.columns, side, |row, columns| {
             let (mut new, mut again) = (0, 0);
@@ -273,7 +292,10 @@ impl Probes {
                             (new.light, new.other) = (old.light, old.other);
                         }
                     }
-                    (column.cell, column.probes, column.stale) = (Some(cell), probes, false);
+                    if fresh {
+                        column.born = frame;
+                    }
+                    (column.cell, column.probes, column.stale, column.unsent) = (Some(cell), probes, false, true);
                 }
                 if !fresh && !whole && !(x + row + frame).is_multiple_of(shape.turns) {
                     continue;
@@ -296,7 +318,7 @@ impl Probes {
                 }
             }
         });
-        for y in 0..side {
+        for y in 0..if self.gpu { 0 } else { side } {
             for x in 0..side {
                 for k in 0..layers {
                     let at = |x: usize, y: usize| self.columns[y % side * side + x % side].probes.get(k);
@@ -318,6 +340,49 @@ impl Probes {
             }
         }
         &self.texels
+    }
+
+    /// For `trace.frag`: the block's first cell, side, layers, layers across its image, step and reach past a lamp,
+    /// how far the light eases, and the number of this update.
+    pub(super) fn pass(&self) -> [[f32; 4]; 3] {
+        let Shape { side, layers, across, step, near, .. } = *self.shape;
+        [
+            [self.first.x as f32, self.first.y as f32, self.ease, stamp(self.frame)],
+            [side as f32, layers as f32, across as f32, step],
+            [near, 0.0, 0.0, 0.0],
+        ]
+    }
+
+    /// The rows of the block whose rays have hit something new since last asked, each with what the GPU is to know of
+    /// them: `layers` rows of texels, `side` columns of `RAYS` threes. A three is where (w -1 if nothing is hit), the
+    /// face's normal, and its colour; in the w of the normals, of the first ray the open sky, of the second whether the
+    /// probe is buried, of the third when its column was new.
+    pub(super) fn unsent(&mut self) -> Vec<(usize, Vec<[f32; 4]>)> {
+        let Shape { side, layers, .. } = *self.shape;
+        let mut out = Vec::new();
+        for (row, columns) in self.columns.chunks_mut(side).enumerate() {
+            if !columns.iter().any(|c| c.unsent) {
+                continue;
+            }
+            let wide = side * RAYS * HIT;
+            let mut texels = vec![[0.0; 4]; wide * layers];
+            for (x, column) in columns.iter_mut().enumerate() {
+                column.unsent = false;
+                for k in 0..layers {
+                    let into = &mut texels[k * wide + x * RAYS * HIT..][..RAYS * HIT];
+                    into.iter_mut().step_by(HIT).for_each(|t| t[3] = -1.0);
+                    let Some(probe) = column.probes.get(k) else { continue };
+                    for (three, hit) in into.as_chunks_mut::<HIT>().0.iter_mut().zip(probe.hits) {
+                        let Some(hit) = hit else { continue };
+                        *three = [hit.pos, hit.normal, hit.albedo].map(|v| v.extend(0.0).into());
+                    }
+                    [into[1][3], into[HIT + 1][3], into[2 * HIT + 1][3]] =
+                        [probe.open, probe.buried as u8 as f32, stamp(column.born)];
+                }
+            }
+            out.push((row, texels));
+        }
+        out
     }
 
     /// The open sky over the ground at `p`, by the nearest probe of the lowest layer. All where none is.
