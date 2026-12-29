@@ -179,6 +179,11 @@ The lantern is `Scene::lantern`: a place and how far it reaches; 0 is out. Rays 
 one frame later. When the whole picture changes, as in a cut between scenes, change `Scene::cut`, and the light is
 traced at once.
 
+The graphics card traces the lantern's and the lamps' shadows, the mist and the bounced light; the rest is traced on the
+processor. On macOS, on software OpenGL, and where the card cannot, the processor traces all of it, saying why on
+stderr in the last case. The environment variable `GLYPHLIGHT_TRACE` set to `cpu` or `gpu` overrides the choice. Both
+give the same picture but for a letter here and there; only `cpu` gives the same bytes on every machine.
+
 `app.renderer.look` holds the switches:
 
 | Field | Default | |
@@ -287,7 +292,7 @@ on its bed. The newest 32 rings are kept. They go by `Scene::time`, so they stop
 `app.renderer.profile.on = true` (`gly_set_profile`) writes over the picture where each frame's time goes, in smoothed
 milliseconds: the main thread's work a frame, the tracing thread's a trace (above 60 frames a second not every frame has
 one) and the graphics card's a frame, which is measured only while `on` and never on macOS. `profile.get(Stage::Draw)`
-gives one of them; `game` is your own function.
+gives one of them; `game` is your own function. The stages named `light` are what the graphics card traces.
 
 `profile.compare()` (`gly_compare`) finds what each switch of `look` now on costs, by switching it off and on again, 90
 frames at a time: with four on, about 800 frames. `profile.costs()` (`gly_costs`), also in the table, then has for each
