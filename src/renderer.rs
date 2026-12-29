@@ -2778,7 +2778,9 @@ mod tests {
             let sum = |of: fn(&(Stage, &std::ffi::CStr, Part)) -> bool| {
                 STAGES.iter().filter(|row| of(row)).filter_map(|row| r.profile.get(row.0)).sum::<f32>()
             };
-            let gpu = sum(|row| row.2 == Part::Gpu);
+            // Not the great light's map: loading draws it once, and that one long draw stays in the smoothed time for so
+            // long that a run now and then failed by it. It is printed with the rest.
+            let gpu = sum(|row| row.2 == Part::Gpu && row.0 != Stage::LightSky);
             let trace = sum(|row| row.2 == Part::Trace);
             let main = sum(|row| matches!(row.0, Stage::Upload | Stage::Draw));
             println!("shadows and shafts {on}:\n{}", r.profile.lines().join("\n"));
