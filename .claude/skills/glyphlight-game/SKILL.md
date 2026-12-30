@@ -4,7 +4,7 @@ description: >
   Makes a game with the Glyphlight engine: opening the window with app::run, the frame loop, keyboard,
   mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, multiplayer, saving frames
   and the C interface. Start here; it says which other Glyphlight skill to load. Use for "make a game
-  with glyphlight", "move the player", "follow camera", "add sound", "call it from C or Python". Not for
+  with glyphlight", "move the player", "follow camera", "add a menu", "settings screen", "add sound", "call it from C or Python". Not for
   lighting and the look (glyphlight-visuals), bodies and cloth (glyphlight-physics) or changing the
   engine itself (glyphlight-engine).
 ---
@@ -18,7 +18,7 @@ frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bod
 
 ## When to use
 
-- Starting a game, or adding input, camera, world loading, text, sound or saving.
+- Starting a game, or adding input, camera, world loading, text, menus, sound or saving.
 - Calling the engine from C, C++ or another language.
 
 **Not this skill:** light and materials, simulation, engine internals.
@@ -80,6 +80,13 @@ fn hear(app: &App, camera: &Camera, sound: &Arc<[f32]>, at: Vec3) {
 Walk along `camera.right()` and `camera.away()` (times the steer), so that a turned view still steers as the
 screen shows. `camera.project(point)` gives window pixels with y up, the same as `app.mouse`.
 
+### Menus
+
+`ui::Ui` is immediate mode: keep one in the game and every frame call `ui.begin(app)`, the panels of the open page
+(`ui.panel(place, columns, |ui| ..)` with `button`, `checkbox`, `slider`, `list`, `text`, `row`), then `ui.end(app)`.
+`ui.back()` is Escape or the pad's east button; `wants_keys` and `wants_mouse` say when to leave input alone. Pages are
+an enum of the game's. Start from `examples/menu.rs`. Guide: "Menus".
+
 ### Cutscenes
 
 `app.edit_flight(path)` (`gly_edit_flight`) opens the in-engine camera editor; bind it to a debug key. Play what it
@@ -98,6 +105,7 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
 
 - **A second `app::run` returns an error** → one window per program → make menus and levels states inside the
   one frame function.
+- **`wants_keys` stays true after the menu closed** → `begin` and `end` were not called → call them every frame.
 - **Figures vanish after one frame** → `app.layers` are empty each frame → push everything that moves anew.
 - **Characters on the player flicker as he walks** → `Scene::player` is not his position → set it each frame.
 - **Ball or walker does nothing on the first frame** → physics queries see the last step → call `step` first
