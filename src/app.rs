@@ -58,14 +58,12 @@ impl<T: Copy + Eq + Hash> Keys<T> {
     }
 }
 
-/// What was typed since the last frame, in order, key repeat included: `Ui` alone reads it.
+/// What was typed since the last frame, in order, key repeat included: `Ui` alone reads it, from `App` or, with a window
+/// loop of your own, from `ui::Controls`.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Stroke {
-    Key {
-        key: KeyCode,
-        shift: bool,
-        repeat: bool,
-    },
+pub enum Stroke {
+    /// A key that went down. `repeat` is set for those the keyboard sends again while it is held.
+    Key { key: KeyCode, shift: bool, repeat: bool },
     /// 32 to 126, as the keyboard's layout gives it.
     Char(u8),
 }

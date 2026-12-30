@@ -50,19 +50,38 @@ impl Default for Style {
     }
 }
 
-/// The part of `App` that is read. The C interface may not borrow a whole `App`, and a test has none.
+/// What a frame's menus read, for `Ui::start`: the part of `App` that `Ui::begin` takes. With a window loop of your own,
+/// fill it from your events.
 #[derive(Clone, Copy)]
-pub(crate) struct Given<'a> {
-    pub(crate) frame: u64,
-    pub(crate) dt: f32,
-    pub(crate) screen: Vec2,
-    pub(crate) mouse: Vec2,
-    pub(crate) wheel: f32,
-    /// The left button, as `held`.
-    pub(crate) clicked: bool,
-    pub(crate) held: bool,
-    pub(crate) pad: PadState,
-    pub(crate) strokes: &'a [Stroke],
+pub struct Controls<'a> {
+    /// Counts up by one a frame. A `Ui` that missed a frame forgets the page it showed.
+    pub frame: u64,
+    /// Seconds since the last frame.
+    pub dt: f32,
+    /// The window in pixels.
+    pub screen: Vec2,
+    /// The pointer in window pixels, y up.
+    pub mouse: Vec2,
+    /// How far the wheel turned since the last frame, up positive.
+    pub wheel: f32,
+    /// The left button went down since the last frame.
+    pub clicked: bool,
+    /// The left button is down.
+    pub held: bool,
+    /// The pad as it is now; all default without one.
+    pub pad: PadState,
+    /// Keys and characters since the last frame, in order.
+    pub strokes: &'a [Stroke],
+}
+
+/// Where a widget of the last finished frame lies, in window pixels, y up.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Placed {
+    pub min: Vec2,
+    pub max: Vec2,
+    /// Left and right of what sets a value: a slider's track, and for other widgets the whole of it.
+    pub track: (f32, f32),
+    pub focused: bool,
 }
 
 /// What a key or the pad asks for.
@@ -116,6 +135,8 @@ struct Widget {
     id: Id,
     panel: usize,
     rect: Rect,
+    /// As `Placed::track`.
+    track: (f32, f32),
     /// A text field: a mouse that only moves does not take the focus from it.
     typing: bool,
     /// Of a list: the first item shown, and the chosen one.
@@ -170,6 +191,10 @@ pub struct Ui {
     /// Of the open panel: its first glyph and widget.
     first: (usize, usize),
     place: Vec2,
+    /// Of the open panel, set by `panel_at`: the middle of its top edge.
+    top: Option<Vec2>,
+    /// The widget `focus` asked for.
+    wanted: Option<usize>,
     columns: usize,
     focus: Option<Id>,
     acts: VecDeque<Act>,
@@ -195,7 +220,7 @@ impl Ui {
     /// Takes the frame's input. Call `begin` and `end` once every frame, also with no menu open: that is how the `Ui`
     /// learns that a page went away and what the pad already held.
     pub fn begin(&mut self, app: &App) {
-        self.start(&Given {
+        self.start(&Controls {
             frame: app.frame,
             dt: app.dt,
             screen: app.screen,
@@ -218,6 +243,30 @@ impl Ui {
     pub fn panel(&mut self, place: Vec2, columns: usize, f: impl FnOnce(&mut Ui)) {
         let opened = self.open_panel(place, columns);
         self.within(opened, Part::Panel, f);
+    }
+
+    /// A `panel` that hangs from `top`, the middle of its top edge in window pixels, for a page that is laid out round
+    /// other things. It too is kept inside the window. Its first widget starts 0.6 of a character under `top`.
+    pub fn panel_at(&mut self, top: Vec2, columns: usize, f: impl FnOnce(&mut Ui)) {
+        let opened = self.open_panel(Vec2::ZERO, columns);
+        self.top = opened.is_ok().then_some(top);
+        self.within(opened, Part::Panel, f);
+    }
+
+    /// The widgets of the last finished frame, in the order they were called: for a game that draws its menus itself. It
+    /// gives `finish` a batch it throws away and paints at these.
+    pub fn widgets(&self) -> impl Iterator<Item = Placed> {
+        self.last.iter().map(|w| Placed {
+            min: w.rect.min,
+            max: w.rect.max,
+            track: w.track,
+            focused: Some(w.id) == self.focus,
+        })
+    }
+
+    /// Focuses the widget `nth` in the order of the calls when this frame is finished, or the last one.
+    pub fn focus(&mut self, nth: usize) {
+        self.wanted = Some(nth);
     }
 
     /// The widgets in `f` side by side, `cells` of them sharing the width.
@@ -272,6 +321,10 @@ impl Ui {
         let control = slot.width - name;
         let number = if control >= 10 { 6 } else { 0 };
         let track = control - number;
+        if let Some(widget) = self.now.last_mut() {
+            let cells = Rect::cells(slot.x + name, slot.y, track, LINE);
+            widget.track = (cells.min.x, cells.max.x);
+        }
         let stepped = step > 0.0 && step.is_finite();
         let held = |v: f32| if v.is_nan() { lo } else { v.clamp(lo, hi) };
         let mut moved = None;
@@ -486,7 +539,8 @@ impl Ui {
         self.wants_keys
     }
 
-    pub(crate) fn start(&mut self, given: &Given) {
+    /// `begin` for a window loop of your own: panels and widgets follow, then `finish`.
+    pub fn start(&mut self, given: &Controls) {
         if self.open {
             said(Err("begin without end"));
         }
@@ -583,8 +637,9 @@ impl Ui {
         (self.pad, self.mouse, self.frame, self.wheel) = (given.pad, given.mouse, given.frame, given.wheel);
     }
 
-    /// Moves the focus by what no widget took and adds the frame's panels to `out`.
-    pub(crate) fn finish(&mut self, out: &mut Batch) -> Result<(), &'static str> {
+    /// `end` for a window loop of your own: moves the focus by what no widget took and adds the frame's panels to `out`,
+    /// in window pixels. An error says what was wrong with the calls since `start`.
+    pub fn finish(&mut self, out: &mut Batch) -> Result<(), &'static str> {
         if !self.open {
             return Err("end without begin");
         }
@@ -593,6 +648,9 @@ impl Ui {
             self.close(part)?;
         }
         self.open = false;
+        if let Some(wanted) = self.wanted.take().and_then(|n| self.now.get(n).or(self.now.last())) {
+            self.focus = Some(wanted.id);
+        }
         match self.now.iter().position(|w| Some(w.id) == self.focus) {
             Some(mut at) => {
                 while let Some(&act) = self.acts.front().filter(|a| a.is_way()) {
@@ -630,6 +688,7 @@ impl Ui {
             return Err("a panel inside a panel");
         }
         self.first = (self.batch.glyphs.len(), self.now.len());
+        self.top = None;
         self.place = place;
         self.columns = columns.clamp(1, WIDEST);
         let width = self.columns;
@@ -664,7 +723,10 @@ impl Ui {
         let fit = self.screen / size;
         let scale = (self.style.size * self.screen.min_element() / 720.0).min(fit.min_element()).max(0.0);
         let place = if self.place.is_finite() { self.place.clamp(Vec2::ZERO, Vec2::ONE) } else { Vec2::splat(0.5) };
-        let corner = place * (self.screen - size * scale);
+        let corner = match self.top.take() {
+            Some(top) => (top - vec2(size.x * 0.5, size.y) * scale).min(self.screen - size * scale).max(Vec2::ZERO),
+            None => place * (self.screen - size * scale),
+        };
         // The top left, from which the layout counts.
         let origin = corner + vec2(0.0, size.y * scale);
         for glyph in &mut self.batch.glyphs[self.first.0..] {
@@ -678,6 +740,7 @@ impl Ui {
         }
         for widget in &mut self.now[self.first.1..] {
             widget.rect = Rect { min: origin + widget.rect.min * scale, max: origin + widget.rect.max * scale };
+            widget.track = (origin.x + widget.track.0 * scale, origin.x + widget.track.1 * scale);
         }
         let rect = Rect { min: corner, max: corner + size * scale };
         let mut back = Batch::default();
@@ -720,7 +783,8 @@ impl Ui {
         let id = (hash, self.now.iter().filter(|w| w.id.0 == hash).count());
         let before = self.last.iter().find(|w| w.id == id).copied();
         let rect = Rect::cells(x, y, width, height);
-        self.now.push(Widget { id, panel: self.panels.len(), rect, typing, scroll: 0, at: 0 });
+        let track = (rect.min.x, rect.max.x);
+        self.now.push(Widget { id, panel: self.panels.len(), rect, track, typing, scroll: 0, at: 0 });
         Some(Slot { x, width, y, id, focused: self.focus == Some(id), before })
     }
 
@@ -846,13 +910,13 @@ mod tests {
     /// A window and its input, one frame a `run`. Strokes, the click and the wheel last one frame.
     struct Test {
         ui: Ui,
-        given: Given<'static>,
+        given: Controls<'static>,
         strokes: Vec<Stroke>,
     }
 
     impl Test {
         fn new() -> Self {
-            let given = Given {
+            let given = Controls {
                 frame: 0,
                 dt: 0.1,
                 screen: vec2(1280.0, 720.0),
@@ -868,7 +932,7 @@ mod tests {
 
         fn run<T>(&mut self, f: impl FnOnce(&mut Ui) -> T) -> (T, Batch) {
             self.given.frame += 1;
-            self.ui.start(&Given { strokes: &self.strokes, ..self.given });
+            self.ui.start(&Controls { strokes: &self.strokes, ..self.given });
             let out = f(&mut self.ui);
             let mut batch = Batch::default();
             self.ui.finish(&mut batch).unwrap();
@@ -1280,5 +1344,40 @@ mod tests {
         t.ui.open_panel(Vec2::ZERO, 10).unwrap();
         assert!(t.ui.finish(&mut out).is_err(), "a panel left open");
         assert!(t.ui.finish(&mut out).is_err());
+    }
+
+    #[test]
+    fn a_game_can_paint_the_widgets_itself_and_hang_them_where_it_likes() {
+        let mut t = Test::new();
+        let page = |ui: &mut Ui| {
+            ui.panel_at(vec2(640.0, 400.0), 30, |ui| {
+                ui.button("a");
+                ui.slider("b", &mut 1.0, 0.0..=4.0, 1.0);
+            });
+        };
+        t.run(page);
+        let placed: Vec<Placed> = t.ui.widgets().collect();
+        let size = t.ui.style.size;
+        assert!((placed[0].max.y - (400.0 - PAD * size)).abs() < 0.01);
+        assert!(((placed[0].min.x + placed[0].max.x) * 0.5 - 640.0).abs() < 0.01);
+        assert!(placed[0].focused && !placed[1].focused);
+        assert_eq!(placed[0].track, (placed[0].min.x, placed[0].max.x));
+        let (left, right) = placed[1].track;
+        assert!(placed[1].min.x < left && left < right && right < placed[1].max.x);
+
+        t.ui.focus(9);
+        t.run(page);
+        assert_eq!(t.at(), 1);
+        // A click at the right end of the track is the top of the range.
+        t.given.mouse = vec2(right - 1.0, (placed[1].min.y + placed[1].max.y) * 0.5);
+        (t.given.clicked, t.given.held) = (true, true);
+        let mut value = 1.0;
+        t.run(|ui| {
+            ui.panel_at(vec2(640.0, 400.0), 30, |ui| {
+                ui.button("a");
+                ui.slider("b", &mut value, 0.0..=4.0, 1.0);
+            });
+        });
+        assert_eq!(value, 4.0);
     }
 }
