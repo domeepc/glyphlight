@@ -672,8 +672,33 @@ and is pushed) or `Kinematic` (goes where you say).
   weight is how hard it shoves. It says whether the body stands on something.
 - `ray_cast` and `move_character` see the world as it was after the last `step`. Before the first one they find nothing.
 - `next_contact` hands over who began or stopped touching whom. Read them all each frame.
-- Motion is not smoothed between steps, so on a screen faster than 60 Hz it can look slightly uneven.
-- `Physics::world` is Rapier's own world, for sensors and the rest.
+- `transform` gives the last step's state, so on a screen faster than 60 Hz motion can look uneven. Draw from
+  `smooth_transform` and `draw_cloth_smooth` instead: they blend the last two steps by the time left over, and lag up
+  to a step behind. Keep `transform` for the game's own reckoning.
+- `Physics::world` is Rapier's own world, for what is not wrapped here.
+
+### Zones, layers and overlaps
+
+```rust,ignore
+let gate = physics.add_zone(Shape::Block(vec3(1.0, 1.0, 1.0)), vec3(8.0, 8.0, 1.0), Quat::IDENTITY);
+while let Some(Visit { zone, body, entered }) = physics.next_visit() {}  // each frame, after `step`
+
+const GROUND: u32 = 1;
+const GHOST: u32 = 2;
+physics.set_layers(floor, GROUND, u32::MAX);      // what it is, and what it meets
+physics.set_layers(spirit, GHOST, !GROUND);       // falls through the floor
+let below = physics.ray_cast_layers(at, Vec3::NEG_Z, 9.0, GROUND);
+let near = physics.overlapping(Shape::Ball(3.0), at, Quat::IDENTITY, u32::MAX); // who an explosion reaches
+```
+
+- A zone is a place bodies pass through. It tells of every body that can move, cloth too, as it enters and leaves, also
+  when either is removed. Scenery and other zones are not told of. It makes no contacts, rays and walkers pass it by,
+  and `move_to`, `set_transform`, `set_layers` and `remove` work on it.
+- Layers are 32 bits. Two things meet if each is something the other meets; all begin in every layer, meeting every
+  one. A walker passes what he does not meet, and a zone notices only what it meets.
+- `ray_cast_layers` and `overlapping` take the layers to look for, and go by what a thing is, not by what it meets.
+- `overlapping` gives the bodies and cloths in the shape as of the last step, sorted by id. A mesh counts by its
+  surface: a shape wholly inside it misses.
 
 ### Joints
 
@@ -709,7 +734,7 @@ physics.wind = vec3(2.0, 0.0, 0.0);       // blows cloth only
 physics.draw_cloth(cape, &mut app.layers.actors, red, Material::Cloth); // each frame
 ```
 
-A cloth has a `BodyId`, which `remove`, `transform` (its middle), rays and contacts know; the setters of bodies refuse
+A cloth has a `BodyId`, which `remove`, `transform` (its middle), layers, zones, rays and contacts know; the setters of bodies refuse
 it. `move_hold` moves a point held in the air, `release` lets one go. Cloth drapes over bodies and shoves them, lets
 `move_character` through, and passes through itself. Two cloths lie on one another; if a hold or a fast body drags one
 through the other they part again within some seconds, unless their holds keep them crossed. Removing the wearer drops

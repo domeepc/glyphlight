@@ -249,6 +249,12 @@ ids are 64 bits wide.
 | | `gly_character_move` | Walks a kinematic body, sliding along walls |
 | | `gly_ray_cast` | First body along a ray |
 | | `gly_next_contact` | Bodies that began or stopped touching |
+| | `gly_body_smooth_transform` | Where it is, blended between the last two steps |
+| Zones and layers | `gly_zone_add` | A place bodies pass through, moved and removed as a kinematic body |
+| | `gly_next_visit` | Bodies that entered or left a zone |
+| | `gly_body_set_layers` | What it is, and what it meets, 32 bits each |
+| | `gly_ray_cast_layers` | First body of some layers along a ray |
+| | `gly_overlap` | Ids of the bodies a shape would overlap; gives how many there are |
 | Joints | `gly_joint_default` | A joint to start from |
 | | `gly_joint_add` | Joins two bodies, or one to the world |
 | | `gly_joint_motor_speed` | Drives a hinge or slider at a speed |
@@ -262,6 +268,7 @@ ids are 64 bits wide.
 | | `gly_cloth_release` | Lets a point go |
 | | `gly_cloth_point` | Where a point is |
 | | `gly_cloth_draw` | Models it into a batch |
+| | `gly_cloth_draw_smooth` | The same, blended between the last two steps |
 | | `gly_physics_wind` | Sets the wind, which blows cloth only |
 | Network | `gly_net_key` | A new random key, 64 digits: whoever has it can join |
 |  | `gly_net_host` | Hosts a game on a UDP port |

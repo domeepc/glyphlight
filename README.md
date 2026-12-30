@@ -19,8 +19,8 @@ from C, C++ and any language that can call C.
 - **Volumetric fog**: ground mist that the lantern shines into, with shadows in it.
 - **Coloured glass**: light comes through it in its colour, with shafts behind it.
 - **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
-- **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, scenery as a mesh, a character that
-  walks, rays, contacts, joints with limits and motors.
+- **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, trigger zones and collision layers,
+  scenery as a mesh, a character that walks, rays, contacts, joints with limits and motors.
 - **Games for several players**: friends join a host by its address and a key, over an encrypted line that may lose
   packets, with what it takes to make everyone move smoothly.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
