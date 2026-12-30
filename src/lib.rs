@@ -25,6 +25,7 @@ pub mod plants;
 pub mod probes;
 pub mod profile;
 pub mod rand;
+pub mod reload;
 pub mod renderer;
 pub mod rig;
 mod ripples;
