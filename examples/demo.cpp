@@ -54,6 +54,7 @@ struct Demo {
             samples[i] = std::sin(i * 0.09f) * (1.0f - float(i) / samples.size());
         tap = gly_sound_new(samples.data(), samples.size());
         rigged();
+        watching();
         burning();
     }
     Demo(const Demo &) = delete;
@@ -78,6 +79,15 @@ struct Demo {
         gly_pose_free(pose);
         gly_rig_free(rig);
         gly_batch_free(batch);
+    }
+
+    // The calls of a watch, on a file that is not there.
+    static void watching() {
+        GlyWatch *watch = gly_watch_new();
+        gly_watch_add(watch, "figure.glb"); // Before reading the file.
+        while (gly_watch_next(watch) >= 0) { // In a game each frame: read it again.
+        }
+        gly_watch_free(watch);
     }
 
     // The calls of an emitter, drawn into a batch that is not shown.

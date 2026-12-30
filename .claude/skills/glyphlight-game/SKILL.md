@@ -40,6 +40,7 @@ For friends over the network start from `examples/coop.rs`: the host decides, a 
 (`net::Inputs`), others are smoothed (`net::Track`), and every message that arrives is checked. Try it with `Net::worsen`.
 
 A game's own fonts go in with `text::set_font(Face::Mono, &bytes)` before `app::run` (guide: "Fonts"; C: `gly_set_font`).
+Fonts are not reloaded; figures and sounds can be, with `reload::Watch` (guide: "Reloading files while the game runs").
 
 ## Patterns
 

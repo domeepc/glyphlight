@@ -20,6 +20,7 @@ use crate::path::{Cell, Grid, Route};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Goal, Joint, JointId, JointKind, Motor, Physics, Shape};
 use crate::plants::Plant;
 use crate::profile::STAGES;
+use crate::reload::Watch;
 use crate::renderer::{
     Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather,
 };
@@ -3820,7 +3821,7 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks, inputs, saves and grids, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks, inputs, saves, grids and watches, a set each, so that no handle passes for another kind.
 static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
 static COATS: Handles = Mutex::new(BTreeSet::new());
@@ -3832,6 +3833,7 @@ static GRIDS: Handles = Mutex::new(BTreeSet::new());
 static TRACKS: Handles = Mutex::new(BTreeSet::new());
 static INPUTS: Handles = Mutex::new(BTreeSet::new());
 static SAVES: Handles = Mutex::new(BTreeSet::new());
+static WATCHES: Handles = Mutex::new(BTreeSet::new());
 
 fn locked(set: &Handles) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
     set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4130,6 +4132,43 @@ pub unsafe extern "C" fn gly_pose_draw_instanced(
         }
         batch.instances.truncate(before);
         Err("these numbers make no finite shape")
+    })
+}
+
+// --- Reloading ---
+
+/// Watches files for changes, so that a game can read them again while it runs. Free it with `gly_watch_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_watch_new() -> *mut Watch {
+    given(&WATCHES, Watch::default())
+}
+
+/// Frees it. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_watch_free(watch: *mut Watch) {
+    unsafe { freed("gly_watch_free", &WATCHES, watch) }
+}
+
+/// Watches the file at `path`, which need not exist yet, and gives its number, from 0. Call it before first reading the
+/// file, or a change between the two is missed. -1 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_watch_add(watch: *mut Watch, path: *const c_char) -> i32 {
+    tried("gly_watch_add", -1, || {
+        let (watch, path) = (unsafe { live(&WATCHES, watch) }?, unsafe { plain(path) }?);
+        if path.is_empty() {
+            return Err("an empty path");
+        }
+        i32::try_from(watch.add(path)).map_err(|_| "too many files")
+    })
+}
+
+/// The number of a file that has changed and is no longer being written: call it each frame until it gives -1. -1,
+/// silently, when there is none, and on a bad handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_watch_next(watch: *mut Watch) -> i32 {
+    tried("gly_watch_next", -1, || {
+        let next = unsafe { live(&WATCHES, watch) }?.next_changed();
+        Ok(next.and_then(|n| i32::try_from(n).ok()).unwrap_or(-1))
     })
 }
 
@@ -5029,6 +5068,28 @@ mod tests {
             assert!(!gly_inputs_get(inputs, 1, &mut number, &mut bytes, &mut len));
             gly_inputs_free(inputs);
             assert!(!gly_inputs_confirm(inputs, 2));
+        }
+    }
+
+    #[test]
+    fn watches_refuse_bad_input() {
+        unsafe {
+            let (watch, foreign) = (gly_watch_new(), gly_inputs_new());
+            let path = c"/nowhere/figure.glb".as_ptr();
+            for bad in [null_mut(), foreign.cast::<Watch>()] {
+                assert_eq!((gly_watch_add(bad, path), gly_watch_next(bad)), (-1, -1));
+            }
+            for bad in [std::ptr::null(), c"".as_ptr(), c"\xff".as_ptr()] {
+                assert_eq!(gly_watch_add(watch, bad), -1);
+            }
+            // The file is not there, which is no error.
+            assert_eq!((gly_watch_add(watch, path), gly_watch_add(watch, path)), (0, 1));
+            assert_eq!(gly_watch_next(watch), -1);
+            gly_watch_free(watch);
+            gly_watch_free(watch);
+            gly_watch_free(null_mut());
+            assert_eq!(gly_watch_next(watch), -1);
+            gly_inputs_free(foreign);
         }
     }
 }

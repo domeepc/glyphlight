@@ -27,6 +27,9 @@ figure stands. Each frame: sample, blend, correct by IK, draw into `app.layers.a
 4. **Check.** Save frames at several times of the clip, from the side and the front, and look: feet planted,
    joints whole, arms opposite to legs. A pass also has a planted foot that stays on its spot while walking.
 
+To try a new export without a restart, watch the file with `reload::Watch` and load it with `reload::replace`
+(guide: "Reloading files while the game runs"; `examples/reload.rs`).
+
 ## Patterns
 
 ### Walk, crossfade, wave, feet on the ground

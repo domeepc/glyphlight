@@ -43,6 +43,7 @@ exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
 "Emitter" = "GlyEmitter"
 "Flight" = "GlyFlight"
 "Track" = "GlyTrack"
+"Watch" = "GlyWatch"
 "KeyCode" = "GlyKey"
 
 [enum]

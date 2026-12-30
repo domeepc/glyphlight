@@ -26,6 +26,7 @@ from C, C++ and any language that can call C.
   packets, with what it takes to make everyone move smoothly.
 - **Saves** in named slots in the system's folder, never half written, with the one before as a backup.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
+- **Reloading**: figures and other assets are read again when their files change, while the game runs.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
 - **Fur, scales and hair**: locks of strands that hang, swing and blow, and overlapping rows of scales.
 - **Maps of any height**: the game says where its lowest and highest points are, and light, depth and mist follow.
@@ -54,8 +55,9 @@ cargo run --example demo
 
 Walk with WASD or the arrows, drop a ball with Space. P shows the profiler, O measures what each effect
 costs, C opens the camera editor and V plays what you made. `--example fur` shows fur, scales and hair,
-`--example menu` a pause menu and settings, and
-`--example coop -- host` opens a yard that friends can join.
+`--example menu` a pause menu and settings,
+`--example reload` a figure that is read again when its file changes,
+and `--example coop -- host` opens a yard that friends can join.
 Building needs Rust, a C compiler and libclang.
 
 ## Use it
