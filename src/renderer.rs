@@ -4,10 +4,10 @@
 use super::camera::{Camera, TALL};
 use super::fog;
 use super::glow;
-use super::gpu::{self, Gpu};
+use super::gpu::{self, Floats, Gpu};
 use super::lamps;
 pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
-use super::mesh::{Batch, FINE, Glyph, Layers, Vertex};
+use super::mesh::{Batch, FINE, Glyph, Layers, Model, Vertex};
 #[cfg(any(test, not(target_os = "macos")))]
 use super::mesh::{PARTS, SPRIG};
 // These take the place of miniquad's.
@@ -32,6 +32,8 @@ use super::trace::{self, Light, Part};
 use super::tracer::{Frame, LATE, Tracer};
 use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
 use miniquad::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 #[cfg(not(target_os = "macos"))]
@@ -512,6 +514,36 @@ impl Piece {
     }
 }
 
+/// Frames after which the graphics card is surely done with a buffer, or writing to it would wait for that.
+#[cfg(not(target_os = "macos"))]
+const IN_FLIGHT: u64 = 3;
+
+/// A buffer of an earlier frame, to be written again.
+#[cfg(not(target_os = "macos"))]
+struct Spare {
+    id: BufferId,
+    vertices: bool,
+    /// In bytes.
+    room: usize,
+    /// The frame it was last drawn in.
+    given: u64,
+}
+
+/// All instances of one model in one layer, for one draw.
+struct Crowd {
+    bindings: Bindings,
+    indices: i32,
+    count: i32,
+}
+
+/// A vertex of a `Model` as the graphics card holds it.
+#[repr(C)]
+struct Skinned {
+    vertex: Vertex,
+    joints: [f32; 4],
+    weights: [f32; 4],
+}
+
 struct Chunk {
     centre: Vec2,
     radius: f32,
@@ -580,6 +612,17 @@ pub struct Renderer {
     /// Draws the light's maps, mist and probes. `None` where the CPU traces them.
     gpu: Option<Gpu>,
     solid: Pipeline,
+    /// `solid` for `Batch::instances`, whose joints this frame are in `bones`.
+    skinned: Pipeline,
+    unbent: BufferId,
+    #[cfg(not(target_os = "macos"))]
+    spares: Vec<Spare>,
+    /// Counted for `spares`.
+    #[cfg(not(target_os = "macos"))]
+    frames: u64,
+    bones: Floats,
+    /// Their models on the graphics card: vertices and indices.
+    models: Vec<(Weak<Model>, [BufferId; 2])>,
     cells: Pipeline,
     letters: Pipeline,
     mirror: Pipeline,
@@ -640,7 +683,7 @@ struct Program {
 /// Every program there is. For Metal they are translated beforehand, see `tests::shaders_for_metal_are_up_to_date`.
 #[cfg(any(test, not(target_os = "macos")))]
 fn programs() -> [Program; 17] {
-    const LIGHT: &[&str] = &["u_lantern", "u_moon", "u_probes", "u_fog"];
+    const LIGHT_BONES: &[&str] = &["u_lantern", "u_moon", "u_probes", "u_fog", "u_bones"];
     const LIT_ATLAS: &[&str] = &["tex0", "u_lantern", "u_moon", "u_probes", "u_fog"];
     const TEXTURES: &[&str] = &["tex0", "tex1", "tex2", "tex3", "tex4"];
     let solid = (include_str!("shaders/solid.vert"), include_str!("shaders/solid.frag"));
@@ -689,7 +732,7 @@ fn programs() -> [Program; 17] {
         LETTER_TEXELS.x, LETTER_TEXELS.y, WORLD_CELL.x, WORLD_CELL.y
     );
     [
-        ("solid", solid, LIGHT, ""),
+        ("solid", solid, LIGHT_BONES, ""),
         ("cells", cells, &TEXTURES[..3], ""),
         ("letters", letters, TEXTURES, &texels),
         ("bright", bloom, &TEXTURES[..1], "#define BRIGHT"),
@@ -1063,16 +1106,26 @@ impl Renderer {
         ));
 
         let solid_shader = shader(&mut ctx, "solid");
-        let solid = ctx.new_pipeline(
-            &[BufferLayout::default()],
-            &[
-                VertexAttribute::new("pos", VertexFormat::Float3),
-                VertexAttribute::new("normal", VertexFormat::Float3),
-                VertexAttribute::new("color", VertexFormat::Float4),
-            ],
-            solid_shader,
-            depth,
-        );
+        // One program, as this one takes seconds to compile. What tells of joints comes with each vertex of a `Model`;
+        // for plain solids it is all 0, once for the whole draw, from `unbent`.
+        let mut solid_pipeline = |joints: usize| {
+            ctx.new_pipeline(
+                &[BufferLayout::default(), BufferLayout { step_func: VertexStep::PerInstance, ..Default::default() }],
+                &[
+                    VertexAttribute::with_buffer("pos", VertexFormat::Float3, 0),
+                    VertexAttribute::with_buffer("normal", VertexFormat::Float3, 0),
+                    VertexAttribute::with_buffer("color", VertexFormat::Float4, 0),
+                    VertexAttribute::with_buffer("joints", VertexFormat::Float4, joints),
+                    VertexAttribute::with_buffer("weights", VertexFormat::Float4, joints),
+                    VertexAttribute::with_buffer("figure", VertexFormat::Float2, 1),
+                ],
+                solid_shader,
+                depth,
+            )
+        };
+        let (solid, skinned) = (solid_pipeline(1), solid_pipeline(0));
+        let unbent =
+            ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0.0f32; 10]));
         let cells_shader = shader(&mut ctx, "cells");
         let cells = ctx.new_pipeline(
             &[BufferLayout::default()],
@@ -1172,6 +1225,7 @@ impl Renderer {
 
         let gpu = gpu::wanted().then(|| Gpu::new(&mut ctx, (quad, quad_indices), [fog, probes], lantern.pass));
         let gpu = gpu.and_then(|made| made.map_err(on_cpu).ok());
+        let bones = Floats::new(&mut ctx, uvec2(gpu::WIDE as u32, 1));
         let mut tracer = Tracer::new();
         tracer.work().light.gpu = gpu.is_some();
 
@@ -1182,6 +1236,14 @@ impl Renderer {
             walkers: Vec::new(),
             ctx,
             solid,
+            skinned,
+            unbent,
+            #[cfg(not(target_os = "macos"))]
+            spares: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
+            frames: 0,
+            bones,
+            models: Vec::new(),
             cells,
             letters,
             mirror,
@@ -1218,16 +1280,148 @@ impl Renderer {
         }
     }
 
-    fn bind_solids(&mut self, batch: &Batch, usage: BufferUsage) -> Bindings {
-        Bindings {
-            vertex_buffers: vec![self.ctx.new_buffer(
-                BufferType::VertexBuffer,
-                usage,
-                BufferSource::slice::<Vertex>(&batch.vertices),
-            )],
-            index_buffer: self.ctx.new_buffer(BufferType::IndexBuffer, usage, BufferSource::slice(&batch.indices)),
-            images: self.light_images().to_vec(),
+    /// For good.
+    fn bind_solids(&mut self, batch: &Batch) -> Bindings {
+        let still = BufferUsage::Immutable;
+        let vertices = self.ctx.new_buffer(BufferType::VertexBuffer, still, BufferSource::slice(&batch.vertices));
+        let indices = self.ctx.new_buffer(BufferType::IndexBuffer, still, BufferSource::slice(&batch.indices));
+        self.solid_bindings(vertices, indices)
+    }
+
+    /// For this frame; `give_back` them after.
+    fn lend_solids(&mut self, batch: &Batch) -> Bindings {
+        let vertices = self.lend(BufferType::VertexBuffer, &batch.vertices);
+        let indices = self.lend(BufferType::IndexBuffer, &batch.indices);
+        self.solid_bindings(vertices, indices)
+    }
+
+    fn solid_bindings(&self, vertices: BufferId, index_buffer: BufferId) -> Bindings {
+        Bindings { vertex_buffers: vec![vertices, self.unbent], index_buffer, images: self.solid_images().to_vec() }
+    }
+
+    /// A buffer that holds `data`, one of those given back if any will do. Made anew each frame, large ones cost more
+    /// than all that is written to them: the driver asks the system for their memory every time.
+    #[cfg(not(target_os = "macos"))]
+    fn lend<T>(&mut self, kind: BufferType, data: &[T]) -> BufferId {
+        let (size, vertices) = (std::mem::size_of_val(data), kind == BufferType::VertexBuffer);
+        let fits = |s: &Spare| s.vertices == vertices && s.room >= size && self.frames >= s.given + IN_FLIGHT;
+        let best = self.spares.iter().enumerate().filter(|(_, s)| fits(s)).min_by_key(|(_, s)| s.room);
+        let id = match best.map(|(i, _)| i) {
+            Some(i) => self.spares.swap_remove(i).id,
+            None => {
+                let room = data.len().max(1024).next_power_of_two();
+                self.ctx.new_buffer(kind, BufferUsage::Stream, BufferSource::empty::<T>(room))
+            }
+        };
+        if !data.is_empty() {
+            self.ctx.buffer_update(id, BufferSource::slice(data));
         }
+        id
+    }
+
+    /// Keeps what `lend_solids` gave for a later frame, and lets go of what none has asked for in a while.
+    #[cfg(not(target_os = "macos"))]
+    fn give_back(&mut self, lent: &Bindings) {
+        for (id, vertices) in [(lent.vertex_buffers[0], true), (lent.index_buffer, false)] {
+            self.spares.push(Spare { id, vertices, room: self.ctx.buffer_size(id), given: self.frames });
+        }
+        let (ctx, frames) = (&mut self.ctx, self.frames);
+        self.spares.retain(|s| {
+            let wanted = frames < s.given + 60;
+            if !wanted {
+                ctx.delete_buffer(s.id);
+            }
+            wanted
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lend<T>(&mut self, kind: BufferType, data: &[T]) -> BufferId {
+        self.ctx.new_buffer(kind, BufferUsage::Stream, BufferSource::slice(data))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn give_back(&mut self, lent: &Bindings) {
+        self.ctx.delete_buffer(lent.vertex_buffers[0]);
+        self.ctx.delete_buffer(lent.index_buffer);
+    }
+
+    /// Puts the joints of all instances on the graphics card, and models it has not yet; lets go of models nobody else
+    /// holds. The caller deletes the last vertex buffer of each crowd.
+    fn bind_instances(&mut self, layers: [&Batch; 3]) -> [Vec<Crowd>; 3] {
+        let ctx = &mut self.ctx;
+        self.models.retain(|(model, buffers)| {
+            let held = model.strong_count() > 0;
+            if !held {
+                buffers.iter().for_each(|&b| ctx.delete_buffer(b));
+            }
+            held
+        });
+        let mut rows = Vec::new();
+        let most = gpu::WIDE * gpu::max_texture() as usize;
+        // Each model once, with `figure` in `solid.vert` for each of its instances.
+        let grouped = layers.map(|b| {
+            let mut found = HashMap::new();
+            let mut groups: Vec<(&Arc<Model>, Vec<[f32; 2]>)> = Vec::new();
+            for one in &b.instances {
+                // shortcut: joints past what one image holds, some ten million, are not drawn.
+                if rows.len() + 3 * one.model.joints > most {
+                    break;
+                }
+                let group = *found.entry(Arc::as_ptr(&one.model)).or_insert_with(|| {
+                    groups.push((&one.model, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[group].1.push([rows.len() as f32, 1.0 + one.fine as u8 as f32]);
+                rows.extend(one.joints[..one.model.joints].iter().flat_map(|j| {
+                    let (m, t) = (j.matrix3.transpose(), j.translation);
+                    [(m.x_axis, t.x), (m.y_axis, t.y), (m.z_axis, t.z)].map(|(row, t)| row.extend(t).to_array())
+                }));
+            }
+            groups
+        });
+        if !rows.is_empty() {
+            let high = rows.len().div_ceil(gpu::WIDE) as u32;
+            if high > self.bones.size.y {
+                self.bones.grow(&mut self.ctx, high.next_power_of_two());
+                // On Metal it is another image now.
+                self.rebind();
+            }
+            self.bones.write_rows(&mut self.ctx, 0, &mut rows);
+        }
+        let images = self.solid_images().to_vec();
+        grouped.map(|groups| {
+            let crowd = |(model, places): (&Arc<Model>, Vec<[f32; 2]>)| {
+                let [vertices, index_buffer] = self.model(model);
+                let source = BufferSource::slice(&places);
+                let places_buffer = self.ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, source);
+                let vertex_buffers = vec![vertices, places_buffer];
+                let bindings = Bindings { vertex_buffers, index_buffer, images: images.clone() };
+                Crowd { bindings, indices: model.indices.len() as i32, count: places.len() as i32 }
+            };
+            groups.into_iter().map(crowd).collect()
+        })
+    }
+
+    /// A model's buffers, made if it is new.
+    fn model(&mut self, model: &Arc<Model>) -> [BufferId; 2] {
+        // The address is not another's while the `Weak` lives.
+        if let Some((_, buffers)) = self.models.iter().find(|(held, _)| held.as_ptr() == Arc::as_ptr(model)) {
+            return *buffers;
+        }
+        let vertices: Vec<Skinned> = model
+            .vertices
+            .iter()
+            .zip(&model.weights)
+            .map(|(&vertex, &(joints, weights))| Skinned { vertex, joints: joints.map(|j| j as f32), weights })
+            .collect();
+        let still = BufferUsage::Immutable;
+        let buffers = [
+            self.ctx.new_buffer(BufferType::VertexBuffer, still, BufferSource::slice(&vertices)),
+            self.ctx.new_buffer(BufferType::IndexBuffer, still, BufferSource::slice(&model.indices)),
+        ];
+        self.models.push((Arc::downgrade(model), buffers));
+        buffers
     }
 
     fn bind_glyphs(&mut self, glyphs: &[Glyph], usage: BufferUsage) -> Bindings {
@@ -1239,6 +1433,12 @@ impl Renderer {
         }
     }
 
+    /// The images of the `solid` program.
+    fn solid_images(&self) -> [TextureId; 5] {
+        let [lantern, moon, probes, fog] = self.light_images();
+        [lantern, moon, probes, fog, self.bones.id]
+    }
+
     /// The light's images, in the order `solid` and the glyph programs take them.
     fn light_images(&self) -> [TextureId; 4] {
         [self.lantern.id, self.moon, self.probes, self.fog]
@@ -1246,9 +1446,9 @@ impl Renderer {
 
     /// Gives every chunk the light's images, after one of them was made anew.
     fn rebind(&mut self) {
-        let images = self.light_images();
+        let (images, solid) = (self.light_images(), self.solid_images());
         for chunk in self.chunks.iter_mut().flatten() {
-            chunk.solids.images.copy_from_slice(&images);
+            chunk.solids.images.copy_from_slice(&solid);
             for loose in [&mut chunk.glyphs, &mut chunk.reeds, &mut chunk.water] {
                 // The atlas stays first.
                 loose.images[1..].copy_from_slice(&images);
@@ -1316,7 +1516,7 @@ impl Renderer {
                 let low = all.fold(f32::INFINITY, f32::min);
                 if low.is_finite() { low } else { 0.0 }
             },
-            solids: self.bind_solids(batch, BufferUsage::Immutable),
+            solids: self.bind_solids(batch),
             indices: batch.indices.len() as i32,
             glyphs: self.bind_glyphs(&batch.glyphs, BufferUsage::Immutable),
             glyph_count: batch.glyphs.len() as i32,
@@ -1597,7 +1797,11 @@ impl Renderer {
 
     /// Hands a frame and the figures in it to the tracer, with `Look::shadows` what lies still and the smoke too.
     fn aim(&mut self, frame: Frame, actors: &Batch, still: &Batch, close: &Batch) {
-        let count = |b: &Batch| (b.indices.len() - b.shadowless.iter().map(|r| r.len()).sum::<usize>()) / 3;
+        let posed = |b: &Batch| b.instances.iter().map(|i| i.model.casts.len()).sum::<usize>();
+        let count = |b: &Batch| {
+            let solid = (b.indices.len() - b.shadowless.iter().map(|r| r.len()).sum::<usize>()) / 3;
+            solid + posed(b)
+        };
         let work = self.tracer.work();
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
@@ -1608,7 +1812,15 @@ impl Renderer {
         let mut lit = Vec::new();
         trace::sort_out(actors, fits.then_some(&mut work.figures), glows.then_some(&mut lit));
         work.light.movers = glow::emitters(&lit);
-        let room = frame.shadows && work.figures.len() + count(still) <= FIGURE_TRIANGLES;
+        let before = work.figures.len() + if fits { posed(actors) } else { 0 };
+        let room = frame.shadows && before + count(still) <= FIGURE_TRIANGLES;
+        // The tracer bends them.
+        work.posed.clear();
+        for (b, casts) in [(actors, fits), (still, room), (close, false)] {
+            if casts || glows {
+                work.posed.extend(b.instances.iter().map(|one| (one.clone(), casts)));
+            }
+        }
         lit.clear();
         trace::sort_out(still, room.then_some(&mut work.figures), glows.then_some(&mut lit));
         work.light.movers.extend(glow::emitters(&lit));
@@ -1785,11 +1997,13 @@ impl Renderer {
             grid: [0.0; 4],
         };
         let splashes = self.rings.drops(scene.time);
-        let actor_solids = self.bind_solids(actors, BufferUsage::Stream);
+        // Before all else that binds the image of their joints.
+        let crowds = self.bind_instances([actors, still, close]);
+        let actor_solids = self.lend_solids(actors);
         let actor_glyphs = self.bind_glyphs(&actors.glyphs, BufferUsage::Stream);
-        let still_solids = self.bind_solids(still, BufferUsage::Stream);
+        let still_solids = self.lend_solids(still);
         let still_glyphs = self.bind_glyphs(&still.glyphs, BufferUsage::Stream);
-        let close_solids = self.bind_solids(close, BufferUsage::Stream);
+        let close_solids = self.lend_solids(close);
         let framed = look.boughs && scene.cut_away > 0.0;
         let over = if framed { foreground(&camera, scene.time) } else { Vec::new() };
         let over_glyphs = self.bind_glyphs(&over, BufferUsage::Stream);
@@ -1835,7 +2049,7 @@ impl Renderer {
         // In the order they are laid down. Things are mirrored only while there is water in view.
         let wet = visible.iter().any(|c| c.water_count > 0);
         let used = |i: &usize| match i {
-            3 => !close.indices.is_empty(),
+            3 => !(close.indices.is_empty() && close.instances.is_empty()),
             4 | 5 => wet,
             _ => true,
         };
@@ -1847,24 +2061,26 @@ impl Renderer {
             ctx.apply_pipeline(&self.solid);
             let texels = if i > 0 { LETTER_TEXELS } else { Vec2::ONE };
             // `kind` 2 marks the world's finely lettered solids.
-            let mut draw_as = |layer: f32, bindings: &Bindings, count: i32, shown: f32, kind: f32| {
-                ctx.apply_bindings(bindings);
-                ctx.apply_uniforms(UniformsSource::table(&Uniforms {
-                    view: [corner.x, corner.y, grid.pixels.x, grid.pixels.y],
-                    // Thinned contact shadows are pinned texel by texel.
-                    grid: [first.x * texels.x, first.y * texels.y, layer, kind],
-                    turn: faded(frame.turn, shown),
-                    ..frame
-                }));
-                ctx.draw(0, count, 1);
-            };
-            let mut draw = |bindings: &Bindings, count, shown, kind| draw_as(layer(i), bindings, count, shown, kind);
+            let draw_as =
+                |ctx: &mut Context, layer: f32, bindings: &Bindings, count: (i32, i32), shown: f32, kind: f32| {
+                    ctx.apply_bindings(bindings);
+                    ctx.apply_uniforms(UniformsSource::table(&Uniforms {
+                        view: [corner.x, corner.y, grid.pixels.x, grid.pixels.y],
+                        // Thinned contact shadows are pinned texel by texel.
+                        grid: [first.x * texels.x, first.y * texels.y, layer, kind],
+                        turn: faded(frame.turn, shown),
+                        ..frame
+                    }));
+                    ctx.draw(0, count.0, count.1);
+                };
+            let mut draw =
+                |bindings: &Bindings, count, shown, kind| draw_as(ctx, layer(i), bindings, (count, 1), shown, kind);
             match i {
                 0 => visible.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0)),
                 1 | 4 => draw(&actor_solids, actors.indices.len() as i32, 1.0, 0.0),
                 5 => {
                     mirrored.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0));
-                    draw_as(layer(4), &still_solids, still.indices.len() as i32, 1.0, 0.0);
+                    draw_as(ctx, layer(4), &still_solids, (still.indices.len() as i32, 1), 1.0, 0.0);
                 }
                 2 => {
                     draw(&still_solids, still.indices.len() as i32, 1.0, 0.0);
@@ -1872,6 +2088,19 @@ impl Renderer {
                     visible.iter().filter(|c| c.fine).for_each(|c| draw(&c.solids, c.indices, c.shown, 2.0));
                 }
                 _ => draw(&close_solids, close.indices.len() as i32, 1.0, 0.0),
+            }
+            let (crowds, layer) = match i {
+                0 => (&[][..], 0.0),
+                1 | 4 => (&crowds[0][..], layer(i)),
+                2 => (&crowds[1][..], layer(i)),
+                5 => (&crowds[1][..], layer(4)),
+                _ => (&crowds[2][..], layer(i)),
+            };
+            if !crowds.is_empty() {
+                ctx.apply_pipeline(&self.skinned);
+            }
+            for crowd in crowds {
+                draw_as(ctx, layer, &crowd.bindings, (crowd.indices, crowd.count), 1.0, 0.0);
             }
             ctx.end_render_pass();
         }
@@ -1992,23 +2221,25 @@ impl Renderer {
         ctx.commit_frame();
 
         for buffer in [
-            actor_solids.vertex_buffers[0],
-            actor_solids.index_buffer,
             actor_glyphs.vertex_buffers[1],
-            still_solids.vertex_buffers[0],
-            still_solids.index_buffer,
             still_glyphs.vertex_buffers[1],
-            close_solids.vertex_buffers[0],
-            close_solids.index_buffer,
             over_glyphs.vertex_buffers[1],
             ui_glyphs.vertex_buffers[1],
             rain_glyphs.vertex_buffers[1],
             splash_glyphs.vertex_buffers[1],
             soft[0].0.vertex_buffers[1],
             soft[1].0.vertex_buffers[1],
-        ] {
+        ]
+        .into_iter()
+        .chain(crowds.iter().flatten().map(|crowd| crowd.bindings.vertex_buffers[1]))
+        {
             ctx.delete_buffer(buffer);
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.frames += 1;
+        }
+        [&actor_solids, &still_solids, &close_solids].into_iter().for_each(|lent| self.give_back(lent));
         self.lit = Some(lit);
         // Traced while this frame waits for the screen, and used in the next, or the first after that to find it done.
         if !kept {
@@ -2763,6 +2994,86 @@ mod tests {
         }
     }
 
+    /// What `Rig::draw` and `Rig::draw_instanced` put on the grids, over land and water, in every layer that takes figures.
+    #[cfg(not(target_os = "macos"))]
+    fn both_draws() {
+        use crate::mesh::Material;
+        use crate::rig::{Place, Rig};
+        let mut r = Renderer::new();
+        let mut b = Batch::default();
+        b.sheet(vec2(-8.0, -8.0), 8.0, 16, Material::Ground, |_| (0.0, Vec3::splat(0.3)));
+        b.sheet(vec2(0.0, -8.0), 8.0, 16, Material::Water, |_| (crate::mesh::WATER_LEVEL, Vec3::ZERO));
+        b.water_tile(vec3(1.0, 1.0, crate::mesh::WATER_LEVEL), b'~', 0.3, Vec2::ZERO, 0.0, 0.0, 0.5);
+        r.load_world(&[(Vec2::ZERO, b)]);
+        let rig = Rig::load(include_bytes!("../tests/figure.glb")).unwrap();
+        let walk = rig.clip("walk").unwrap();
+        (r.look.shadows, r.look.glow_shadows) = (true, true);
+        let screen = vec2(1920.0, 1080.0);
+        let mut seen = Vec::new();
+        for instanced in [false, true] {
+            let mut layers = Layers::default();
+            for i in 0..24 {
+                let mut pose = rig.sample(walk, i as f32 * 0.13, true);
+                if i % 5 == 0 {
+                    pose.bones[0].scale.x = -1.0;
+                }
+                let pos = vec3((i % 6) as f32 * 1.4 - 3.5, (i / 6) as f32 * 1.4 - 2.0, 0.0);
+                let place = Place { pos, yaw: i as f32, scale: 1.0 };
+                let out = match i % 4 {
+                    0 | 1 => &mut layers.actors,
+                    2 => &mut layers.still,
+                    _ => &mut layers.close,
+                };
+                let draw = if instanced { Rig::draw_instanced } else { Rig::draw };
+                draw(&rig, &pose, &place, out);
+            }
+            for step in 0..12 {
+                let scene = Scene {
+                    camera: Camera { target: vec3(0.0, 0.0, 0.8), screen, zoom: 2.0, turn: 0.0 },
+                    // Each way from a cut, so that both ease through the same light.
+                    time: step as f32 / 60.0,
+                    player: Vec3::ZERO,
+                    lantern: (vec3(0.4, -0.3, 1.0), 8.0),
+                    moonlight: 1.0,
+                    dread: 0.0,
+                    memory: 0.0,
+                    cut_away: 0.0,
+                    cut: instanced as u32,
+                };
+                r.draw(&scene, &layers);
+            }
+            let (_, grids, _) = r.grids.as_ref().unwrap();
+            let grids = grids.each_ref().map(|g| (g.bindings.images[1], g.pixels / g.cell));
+            seen.push(grids.map(|(id, cells)| {
+                let (w, h) = r.ctx.texture_size(id);
+                assert!(w as f32 >= cells.x);
+                let mut pixels = vec![0; (w * h * 4) as usize];
+                r.ctx.texture_read_pixels(id, &mut pixels);
+                pixels
+            }));
+        }
+        for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
+            let filled = a.chunks(4).filter(|t| t[3] > 0 || t[..3] != [0; 3]).count();
+            let other = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8));
+            let other = other.count();
+            println!("grid {i}: {filled} texels, {other} of them not alike");
+            assert!(filled > 1000 && other * 500 < filled, "grid {i}");
+        }
+        assert_eq!(r.models.len(), 1);
+        // Two buffers for each of three layers, in as many frames as may be on their way.
+        assert!(r.spares.len() <= 6 * (IN_FLIGHT as usize + 1), "{} buffers are kept", r.spares.len());
+        drop(rig);
+        r.bind_instances([&Batch::default(), &Batch::default(), &Batch::default()]);
+        assert!(r.models.is_empty(), "a model nobody holds stays on the card");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[ignore = "needs a window and a graphics card"]
+    fn the_gpu_draws_figures_as_draw_does() {
+        in_a_window("the_gpu_draws_figures_as_draw_does", both_draws);
+    }
+
     /// 100 figures walking in smoke at 1920x1080, some in fur, scales or long hair and some with a light, all within
     /// `FIGURE_TRIANGLES`: what each stage takes, and by itself each part of what the game and the renderer do for them.
     #[cfg(not(target_os = "macos"))]
@@ -2820,8 +3131,14 @@ mod tests {
                 let place = Place { pos: at.extend(0.0), yaw: i as f32, scale: 1.0 };
                 clock("sample", began);
                 let (from, began) = (out.indices.len(), Instant::now());
-                rig.draw(&pose, &place, out);
-                clock("Rig::draw", began);
+                // A coat grows on solids only.
+                if i < coats.len() {
+                    rig.draw(&pose, &place, out);
+                    clock("Rig::draw", began);
+                } else {
+                    rig.draw_instanced(&pose, &place, out);
+                    clock("Rig::draw_instanced", began);
+                }
                 let began = Instant::now();
                 if let Some(coat) = coats.get_mut(i) {
                     let kind = if i < 10 { Kind::Hair } else { Kind::Scales };
@@ -2872,10 +3189,9 @@ mod tests {
                 part("in draw: trace::solids", &mut || drop(std::hint::black_box(trace::solids(actors))));
                 part("in draw: glow::glowing", &mut || drop(std::hint::black_box(glow::glowing(actors))));
                 let mut sent = None;
-                part("in draw: figures' upload", &mut || sent = Some(r.bind_solids(actors, BufferUsage::Stream)));
+                part("in draw: figures' upload", &mut || sent = Some(r.lend_solids(actors)));
                 let sent = sent.unwrap();
-                r.ctx.delete_buffer(sent.vertex_buffers[0]);
-                r.ctx.delete_buffer(sent.index_buffer);
+                r.give_back(&sent);
                 let work = r.tracer.work();
                 let lights: Vec<_> = work.light.lamps.stand().collect();
                 let stood = work.stood.as_ref().unwrap();
@@ -2900,7 +3216,8 @@ mod tests {
             all.sort_by(f32::total_cmp);
             all.get(all.len() / 2).copied().unwrap_or(0.0)
         };
-        let count = |b: &Batch| b.indices.len() / 3;
+        let bent = |b: &Batch| b.instances.iter().map(|i| i.model.indices.len() / 3).sum::<usize>();
+        let count = |b: &Batch| b.indices.len() / 3 + bent(b);
         let bodies = count(&layers.actors) - layers.actors.shadowless.iter().map(|r| r.len() / 3).sum::<usize>();
         assert!(bodies <= FIGURE_TRIANGLES, "{bodies} triangles: these figures throw no shadows");
         println!("{} triangles, {bodies} of them not fur", count(&layers.actors));

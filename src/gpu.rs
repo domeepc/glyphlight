@@ -27,7 +27,7 @@ const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
 const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
 
 /// Texels to a row of the trees' images, as `texel` in `trace.frag`.
-const WIDE: usize = 2048;
+pub(super) const WIDE: usize = 2048;
 /// The image of what the probes' rays hit: the fine block's columns, and the coarse one's in the rows under them.
 const HITS: UVec2 = uvec2(
     (probes::SIDE * probes::RAYS * probes::HIT) as u32,
@@ -69,21 +69,21 @@ pub(super) fn wanted() -> bool {
 }
 
 /// An image of floats, four to a texel, `WIDE` or less, which only the GPU reads. miniquad has none.
-struct Floats {
-    id: TextureId,
-    size: UVec2,
+pub(super) struct Floats {
+    pub id: TextureId,
+    pub size: UVec2,
     #[cfg(not(target_os = "macos"))]
     raw: gl::GLuint,
 }
 
 impl Floats {
     #[cfg(target_os = "macos")]
-    fn new(ctx: &mut Context, size: UVec2) -> Self {
+    pub fn new(ctx: &mut Context, size: UVec2) -> Self {
         Self { id: ctx.new_float_texture(size.x, size.y), size }
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn new(_: &mut Context, size: UVec2) -> Self {
+    pub fn new(_: &mut Context, size: UVec2) -> Self {
         let mut raw = 0;
         unsafe { gl::glGenTextures(1, &mut raw) };
         let id = TextureId::from_raw_id(RawId::OpenGl(raw));
@@ -124,13 +124,13 @@ impl Floats {
     }
 
     #[cfg(target_os = "macos")]
-    fn grow(&mut self, ctx: &mut Context, height: u32) {
+    pub fn grow(&mut self, ctx: &mut Context, height: u32) {
         ctx.delete_texture(self.id);
         *self = Self::new(ctx, uvec2(self.size.x, height));
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn grow(&mut self, _: &mut Context, height: u32) {
+    pub fn grow(&mut self, _: &mut Context, height: u32) {
         // Under the same name, which miniquad holds to.
         self.resize_to(height);
     }
@@ -152,7 +152,7 @@ impl Floats {
     }
 
     /// Whole rows from `row` on, the last filled out.
-    fn write_rows(&mut self, ctx: &mut Context, row: u32, texels: &mut Vec<[f32; 4]>) {
+    pub fn write_rows(&mut self, ctx: &mut Context, row: u32, texels: &mut Vec<[f32; 4]>) {
         texels.resize(texels.len().next_multiple_of(WIDE), [0.0; 4]);
         let size = uvec2(WIDE as u32, (texels.len() / WIDE) as u32);
         self.write(ctx, uvec2(0, row), size, texels);

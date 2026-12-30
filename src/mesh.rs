@@ -1,9 +1,9 @@
 //! Geometry the renderer understands: shaded solids plus free-standing glyphs.
-use super::rand::noise;
-use glam::{Vec2, Vec3, vec2, vec3};
+use super::{rand::noise, trace};
+use glam::{Affine3A, Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Height of all open water.
 pub const WATER_LEVEL: f32 = -0.2;
@@ -61,6 +61,61 @@ pub struct Glyph {
     pub sway: f32,
 }
 
+/// Up to four joints a vertex follows, and how much it follows each, adding to 1.
+pub type Weights = ([u32; 4], [f32; 4]);
+
+/// A shape that bends with joints and is kept: once on the graphics card, however many `Batch::instance`s of it are
+/// drawn. It leaves the card with its last `Arc`.
+#[derive(Default)]
+pub struct Model {
+    pub(crate) vertices: Vec<Vertex>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) weights: Vec<Weights>,
+    /// How many joints an instance must bring.
+    pub(crate) joints: usize,
+    /// Its triangles that stop light, and whether each glows.
+    pub(crate) casts: Vec<([u32; 3], bool)>,
+}
+
+impl Model {
+    /// Takes the solids of `batch`, with a `Weights` for each vertex. Loose characters are not taken. An error is what
+    /// does not fit together.
+    pub fn new(batch: &Batch, weights: Vec<Weights>) -> Result<Arc<Self>, &'static str> {
+        if weights.len() != batch.vertices.len() {
+            return Err("a model needs weights for each vertex, and no more");
+        }
+        let there = |i: &u32| (*i as usize) < batch.vertices.len();
+        if !batch.indices.len().is_multiple_of(3) || !batch.indices.iter().all(there) {
+            return Err("a model's indices must be whole triangles of its vertices");
+        }
+        let used = weights.iter().flat_map(|(at, much)| at.iter().zip(much)).filter(|(_, w)| **w > 0.0);
+        let joints = used.map(|(at, _)| *at as usize + 1).max().unwrap_or(0);
+        let (vertices, indices) = (batch.vertices.clone(), batch.indices.clone());
+        Ok(Arc::new(Self { vertices, indices, weights, joints, casts: trace::casting(batch) }))
+    }
+}
+
+/// How `joints` together move a vertex that follows them so.
+pub(crate) fn blended(joints: &[Affine3A], at: impl IntoIterator<Item = (usize, f32)>) -> Affine3A {
+    let mut sum = Affine3A::ZERO;
+    for (j, w) in at {
+        if w > 0.0 {
+            sum.matrix3 += joints[j].matrix3 * w;
+            sum.translation += joints[j].translation * w;
+        }
+    }
+    sum
+}
+
+/// One of a model, as its joints now are.
+#[derive(Clone)]
+pub struct Instance {
+    pub(crate) model: Arc<Model>,
+    pub(crate) joints: Vec<Affine3A>,
+    /// `Batch::fine`.
+    pub(crate) fine: bool,
+}
+
 #[derive(Default)]
 pub struct Batch {
     pub vertices: Vec<Vertex>,
@@ -75,6 +130,8 @@ pub struct Batch {
     pub fine: bool,
     /// Runs of `indices` that throw no shadow, in order: fur, which lies on something that throws one already.
     pub shadowless: Vec<Range<usize>>,
+    /// See `instance`. The static world and `Layers::ui` have none.
+    pub instances: Vec<Instance>,
 }
 
 /// What the caller rebuilds every frame.
@@ -122,6 +179,17 @@ impl Batch {
         self.soft.clear();
         self.fine = false;
         self.shadowless.clear();
+        self.instances.clear();
+    }
+
+    /// Draws `model` bent on the graphics card, each of its joints moved by one of `joints` from where it was modelled
+    /// to where it is in the world. It throws shadows and glows as solids do, but nothing here can be read of it: a
+    /// `Coat` grows only on solids. Panics with fewer joints than the model follows.
+    pub fn instance(&mut self, model: &Arc<Model>, joints: Vec<Affine3A>) {
+        assert!(joints.len() >= model.joints, "fewer joints than the model follows");
+        if !model.indices.is_empty() {
+            self.instances.push(Instance { model: model.clone(), joints, fine: self.fine });
+        }
     }
 
     /// Adds what was built before, for things too many to model again every frame.
@@ -133,6 +201,7 @@ impl Batch {
         self.glyphs.extend_from_slice(&other.glyphs);
         self.water.extend_from_slice(&other.water);
         self.soft.extend_from_slice(&other.soft);
+        self.instances.extend_from_slice(&other.instances);
     }
 
     /// A character floating at `pos`, which `glyph.vert` tilts with the waves. `moon` is how far it lies
@@ -285,6 +354,19 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_takes_only_what_fits_together() {
+        let mut b = Batch::default();
+        b.block(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
+        let two = |n: usize| vec![([4, 1, 0, 0], [0.5, 0.5, 0.0, 0.0]); n];
+        let model = Model::new(&b, two(b.vertices.len())).unwrap();
+        assert_eq!((model.joints, model.casts.len()), (5, 12));
+        assert!(Model::new(&b, two(3)).is_err());
+        b.indices[0] = 999;
+        assert!(Model::new(&b, two(b.vertices.len())).is_err());
+        assert!(std::panic::catch_unwind(|| Batch::default().instance(&model, vec![Affine3A::IDENTITY; 4])).is_err());
+    }
+
     use super::*;
 
     #[test]

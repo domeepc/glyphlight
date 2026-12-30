@@ -188,6 +188,7 @@ ids are 64 bits wide.
 | | `gly_pose_reach` | Two bone IK: a foot or hand to a point |
 | | `gly_pose_bone_at` | Where a bone is in the world |
 | | `gly_pose_draw` | Models the posed rig into a batch |
+| | `gly_pose_draw_instanced` | The same, bent on the graphics card: for crowds |
 | Fur and hair | `gly_batch_index_count` | Where the next solid in a batch begins |
 | | `gly_fur_default` | A coat to start from |
 | | `gly_batch_fur` | Grows fur on what was added since |

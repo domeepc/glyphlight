@@ -2,10 +2,12 @@
 //! readies the next frame. All that is traced goes over to the thread and comes back with the
 //! results, so that only one of the two ever holds it.
 use super::fog;
+use super::glow;
+use super::mesh::Instance;
 use super::profile::{COUNT, Stage};
 use super::renderer::{Heights, Lamp, Weather};
 use super::shade::Puff;
-use super::trace::{Bvh, Light, Tri};
+use super::trace::{self, Bvh, Light, Tri};
 use super::weather::Drops;
 use glam::{IVec2, UVec2, Vec2, Vec3};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -71,6 +73,9 @@ pub struct Work {
     /// The frame last traced, or about to be. `None` until a wood has been.
     pub frame: Option<Frame>,
     pub figures: Vec<Tri>,
+    /// Figures to be bent here, with whether they throw shadows: they join `figures`, and what of them glows
+    /// `Light::movers`.
+    pub posed: Vec<(Instance, bool)>,
     pub smoke: Vec<Puff>,
     pub lamps: Vec<Lamp>,
     /// Parts of the moon's map to upload, in this order.
@@ -160,6 +165,14 @@ impl Work {
         lap(Stage::World);
         self.drops.fall(&self.light, &frame);
         lap(Stage::Weather);
+        let mut glowing = Vec::new();
+        for [solid, glows] in trace::bend(&std::mem::take(&mut self.posed)) {
+            self.figures.extend(solid);
+            glowing.extend(glows);
+        }
+        if frame.glow > 0.0 {
+            self.light.movers.extend(glow::emitters(&glowing));
+        }
         let figures = Bvh::new(std::mem::take(&mut self.figures));
         lap(Stage::Figures);
         self.light.lamps.fine = frame.shadows;
