@@ -530,8 +530,7 @@ typedef struct GlySaves GlySaves;
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
 
-// Which lamps reach where: square tiles pinned to the world, over all that the lamps' discs cover. Outside them no
-// lamp reaches.
+// The ground a game has told of. Cells must be within -2^30 to 2^30.
 typedef struct GlyGrid GlyGrid;
 
 // Hair, a mane or a tail: locks that hang, swing and blow about, each drawn as a few strands. One belongs to one head,
