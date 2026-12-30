@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The C interface from Python: a ball falls on a floor and a cloth hangs, without a window.
+"""The C interface from Python: a ball falls on a floor, a cloth hangs and a way is found, without a window.
 
 Build the library first (`cargo build`); give its path if it is elsewhere.
 """
@@ -38,6 +38,14 @@ class Vertex(c.Structure):
     _fields_ = [("position", Vec3), ("normal", Vec3), ("color", Vec3), ("material", c.c_uint32)]
 
 
+class Vec2(c.Structure):
+    _fields_ = [("x", c.c_float), ("y", c.c_float)]
+
+
+class Cell(c.Structure):
+    _fields_ = [("height", c.c_float), ("cost", c.c_uint32)]
+
+
 def declare(name, result, *arguments):
     """Without this ctypes would cut pointers and ids down to an int."""
     function = getattr(gly, name)
@@ -67,6 +75,14 @@ cloth_add = declare("gly_cloth_add", c.c_uint64, c.c_void_p, c.POINTER(ClothDef)
 cloth_hold = declare("gly_cloth_hold", c.c_bool, c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.c_uint64)
 cloth_point = declare("gly_cloth_point", c.c_bool, c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.POINTER(Vec3))
 
+grid_new = declare("gly_grid_new", c.c_void_p, c.c_float)
+grid_free = declare("gly_grid_free", None, c.c_void_p)
+grid_set = declare("gly_grid_set", c.c_bool, c.c_void_p, c.c_int32, c.c_int32, c.c_size_t, c.c_size_t,
+                   c.POINTER(Cell))
+grid_find = declare("gly_grid_find", c.c_uint32, c.c_void_p, Vec2, Vec2, c.c_float, c.c_size_t,
+                    c.POINTER(Vec3), c.c_size_t, c.POINTER(c.c_size_t))
+
+FOUND = 1
 BLOCK = 1
 GROUND = 3
 NO_BODY = 2**64 - 1
@@ -113,6 +129,15 @@ assert abs(swung.x - 8.035) < 0.05 and abs(swung.y - 8.5) < 0.05, (swung.x, swun
 hem = Vec3()
 assert cloth_point(physics, cloth, 8, 15, c.byref(hem))
 assert abs(hem.z - 2) < 0.2, hem.z
+
+# A way round a wall that leaves the top row free.
+grid = grid_new(1)
+ground = (Cell * 100)(*(Cell(0, 0 if i % 10 == 5 and i < 90 else 1) for i in range(100)))
+assert grid_set(grid, 0, 0, 10, 10, ground)
+way, count = (Vec3 * 16)(), c.c_size_t()
+assert grid_find(grid, Vec2(1.5, 1.5), Vec2(8.5, 1.5), 0, 1000, way, 16, c.byref(count)) == FOUND
+assert 2 < count.value <= 16 and max(p.y for p in way) == 9.5, count.value
+grid_free(grid)
 
 # Bad input is refused with a line on stderr, never a crash.
 assert body_add(physics, None) == NO_BODY

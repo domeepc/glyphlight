@@ -16,6 +16,7 @@ use crate::hair::{self, Coat, Fur, Hair, Kind};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::net::{self, Inputs, Net, Track};
 use crate::particles::{self, Emitter, Meets};
+use crate::path::{Cell, Grid, Route};
 use crate::physics::{Body, BodyId, BodyKind, Cloth, Goal, Joint, JointId, JointKind, Motor, Physics, Shape};
 use crate::plants::Plant;
 use crate::profile::STAGES;
@@ -26,7 +27,7 @@ use crate::rig::{Place, Pose, Rig, Transform};
 use crate::save::{self, Saves};
 use crate::text::{self, Face};
 use crate::ui::{Given, Part, Style, Ui};
-use glam::{Quat, Vec2, Vec3, vec2, vec3};
+use glam::{Quat, Vec2, Vec3, ivec2, vec2, vec3};
 use miniquad::MouseButton;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char, c_void};
@@ -190,6 +191,18 @@ pub enum GlySaveRead {
     Backup,
 }
 
+/// What `gly_grid_find` found.
+#[repr(u32)]
+pub enum GlyRoute {
+    /// Bad input: nothing was written.
+    Refused,
+    Found,
+    /// There is none: proof.
+    NoWay,
+    /// The limit was reached: there may still be one.
+    GaveUp,
+}
+
 /// Largest magnitude of any number taken in.
 const LIMIT: f32 = 1e6;
 /// Most elements of any array taken in.
@@ -208,6 +221,15 @@ const THIN: f32 = 1e-4;
 pub struct GlyVec2 {
     pub x: f32,
     pub y: f32,
+}
+
+/// The ground of one cell of a `GlyGrid`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyCell {
+    pub height: f32,
+    /// 0 to 255. 0: not walkable. 1: the cheapest ground. 9: nine times as dear.
+    pub cost: u32,
 }
 
 /// A point, direction or colour (red, green, blue from 0).
@@ -3316,6 +3338,97 @@ pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyCo
     })
 }
 
+// --- Pathfinding ---
+
+/// A grid of square cells to find ways over, `size` world units a side, 0.01 to 1000. Cell (x, y) covers `x * size` to
+/// `(x + 1) * size`, likewise y. All cells start not walkable. The caller's until `gly_grid_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_grid_new(size: f32) -> *mut Grid {
+    tried("gly_grid_new", null_mut(), || {
+        Ok(given(&GRIDS, Grid::new(within(size, 0.01, 1000.0, "size must be 0.01 to 1000")?)))
+    })
+}
+
+/// Frees a grid. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_grid_free(grid: *mut Grid) {
+    unsafe { freed("gly_grid_free", &GRIDS, grid) }
+}
+
+/// Writes `height` rows of `width` cells, along x and then up y, from the cell (`x`, `y`): one cell or a loaded chunk,
+/// all within -1073741824 to 1073741824. To unload, write cells of cost 0. False, and nothing written, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_grid_set(
+    grid: *mut Grid,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+    cells: *const GlyCell,
+) -> bool {
+    done("gly_grid_set", || {
+        let grid = unsafe { live(&GRIDS, grid) }?;
+        let count = width.checked_mul(height).ok_or("array too long")?;
+        let cells = unsafe { slice(cells, count) }?;
+        if count == 0 {
+            return Ok(());
+        }
+        let inside = |from: i32, n: usize| from >= -(1 << 30) && from as i64 + n as i64 <= 1 << 30;
+        if !inside(x, width) || !inside(y, height) {
+            return Err("cells beyond -2^30 to 2^30");
+        }
+        let cells = cells
+            .iter()
+            .map(|c| {
+                sane(&[c.height])?;
+                let cost = u8::try_from(c.cost).map_err(|_| "a cost above 255")?;
+                Ok(Cell { height: c.height, cost })
+            })
+            .collect::<Checked<Vec<_>>>()?;
+        grid.set(ivec2(x, y), width, &cells);
+        Ok(())
+    })
+}
+
+/// The cheapest way from the cell under `from` to the one under `to`, climbing or dropping at most `step` from a cell to
+/// the next, searching at most `limit` cells, itself at most 4194304. Writes at most `capacity` points and puts how
+/// many the way has in `count`: a cut way is still good to walk as far as it goes. `points` may be NULL if `capacity`
+/// is 0. `count` is 0 if there is no way or the search gave up. A `GlyRoute`; nothing is written when it is refused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_grid_find(
+    grid: *const Grid,
+    from: GlyVec2,
+    to: GlyVec2,
+    step: f32,
+    limit: usize,
+    points: *mut GlyVec3,
+    capacity: usize,
+    count: *mut usize,
+) -> u32 {
+    tried("gly_grid_find", GlyRoute::Refused as u32, || {
+        let grid = unsafe { live(&GRIDS, grid.cast_mut()) }?;
+        let (from, to) = (two(from)?, two(to)?);
+        let step = within(step, 0.0, LIMIT, "step must be 0 to a million")?;
+        if limit > 1 << 22 {
+            return Err("a limit above 4194304");
+        }
+        let count = unsafe { get_mut(count) }?;
+        if points.is_null() && capacity > 0 {
+            return Err("null array");
+        }
+        let (found, way) = match grid.find(from, to, step, limit) {
+            Route::Found(way) => (GlyRoute::Found, way),
+            Route::NoWay => (GlyRoute::NoWay, Vec::new()),
+            Route::GaveUp => (GlyRoute::GaveUp, Vec::new()),
+        };
+        for (i, &point) in way.iter().take(capacity).enumerate() {
+            unsafe { points.add(i).write(out3(point)) };
+        }
+        *count = way.len();
+        Ok(found as u32)
+    })
+}
+
 // --- Network ---
 
 /// One end of a game over the network.
@@ -3707,7 +3820,7 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks, inputs and saves, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks, inputs, saves and grids, a set each, so that no handle passes for another kind.
 static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
 static COATS: Handles = Mutex::new(BTreeSet::new());
@@ -3715,6 +3828,7 @@ static RIGS: Handles = Mutex::new(BTreeSet::new());
 static POSES: Handles = Mutex::new(BTreeSet::new());
 static FLIGHTS: Handles = Mutex::new(BTreeSet::new());
 static NETS: Handles = Mutex::new(BTreeSet::new());
+static GRIDS: Handles = Mutex::new(BTreeSet::new());
 static TRACKS: Handles = Mutex::new(BTreeSet::new());
 static INPUTS: Handles = Mutex::new(BTreeSet::new());
 static SAVES: Handles = Mutex::new(BTreeSet::new());
@@ -4627,6 +4741,62 @@ mod tests {
             assert!(!gly_set_plants(null_mut(), true) && !gly_set_walkers(null_mut(), null(), 0));
             assert!(!gly_ripple(null_mut(), one, 1.0));
         }
+    }
+
+    #[test]
+    fn bad_grids_are_refused_and_good_ones_searched() {
+        let at = |x, y| GlyVec2 { x, y };
+        for size in [0.0, -1.0, 1001.0, f32::NAN] {
+            assert!(gly_grid_new(size).is_null(), "{size}");
+        }
+        let grid = gly_grid_new(1.0);
+        // Three open, the middle one of the row above walled off.
+        let open = GlyCell { height: 0.0, cost: 1 };
+        let shut = GlyCell { cost: 0, ..open };
+        let ground = [open, shut, open, open, open, open];
+        let set = |x, width, height, cells: *const GlyCell| unsafe { gly_grid_set(grid, x, 0, width, height, cells) };
+        assert!(set(0, 3, 2, ground.as_ptr()));
+        assert!(set(0, 0, 2, null()), "no cells are no error");
+        assert!(!set(0, 3, 2, null()));
+        assert!(!set(0, usize::MAX, 2, ground.as_ptr()));
+        assert!(!set(1 << 30, 3, 2, ground.as_ptr()));
+        assert!(!set(i32::MIN, 3, 2, ground.as_ptr()));
+        for bad in [GlyCell { cost: 256, ..open }, GlyCell { height: f32::NAN, ..open }] {
+            // The good cell before it is not written either.
+            assert!(!set(0, 2, 1, [shut, bad].as_ptr()));
+        }
+
+        let mut points = [GlyVec3::default(); 8];
+        let mut count = 99;
+        let out = points.as_mut_ptr();
+        let find = |to, step, limit, points, capacity, count: *mut usize| unsafe {
+            gly_grid_find(grid, at(0.5, 0.5), to, step, limit, points, capacity, count)
+        };
+        let refused = GlyRoute::Refused as u32;
+        assert_eq!(find(at(f32::NAN, 0.5), 0.0, 100, out, 8, &mut count), refused);
+        assert_eq!(find(at(2.5, 0.5), -1.0, 100, out, 8, &mut count), refused);
+        assert_eq!(find(at(2.5, 0.5), f32::NAN, 100, out, 8, &mut count), refused);
+        assert_eq!(find(at(2.5, 0.5), 0.0, (1 << 22) + 1, out, 8, &mut count), refused);
+        assert_eq!(find(at(2.5, 0.5), 0.0, 100, out, 8, null_mut()), refused);
+        assert_eq!(find(at(2.5, 0.5), 0.0, 100, null_mut(), 8, &mut count), refused);
+        assert_eq!(count, 99);
+
+        assert_eq!(find(at(2.5, 0.5), 0.0, 100, out, 8, &mut count), GlyRoute::Found as u32);
+        assert!(count > 2 && points[0].x == 0.5 && points[count - 1].x == 2.5, "{count}");
+        let mut one = [GlyVec3::default(); 2];
+        let all = count;
+        assert_eq!(find(at(2.5, 0.5), 0.0, 100, one.as_mut_ptr(), 1, &mut count), GlyRoute::Found as u32);
+        assert!(count == all && one[0].x == 0.5 && one[1].x == 0.0, "written past the capacity");
+        assert_eq!(find(at(2.5, 0.5), 0.0, 100, null_mut(), 0, &mut count), GlyRoute::Found as u32);
+        assert_eq!(find(at(2.5, 0.5), 0.0, 1, out, 8, &mut count), GlyRoute::GaveUp as u32);
+        assert_eq!(count, 0);
+        assert_eq!(find(at(1.5, 0.5), 0.0, 100, out, 8, &mut count), GlyRoute::NoWay as u32);
+
+        unsafe { gly_grid_free(grid) };
+        assert_eq!(find(at(2.5, 0.5), 0.0, 100, out, 8, &mut count), refused);
+        assert!(!set(0, 3, 2, ground.as_ptr()));
+        unsafe { gly_grid_free(grid) };
+        unsafe { gly_grid_free(null_mut()) };
     }
 
     #[test]

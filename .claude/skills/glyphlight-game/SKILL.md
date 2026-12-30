@@ -34,7 +34,7 @@ frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bod
    `magick a.ppm a.png` and look, once wide and once narrow (such as 560x900). A pass shows the player, the
    ground and the words on screen. Ask the user to play and report how input and sound feel.
 
-Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Games for several players", "Saving", "Sound".
+Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Finding a way", "Games for several players", "Saving", "Sound".
 
 For friends over the network start from `examples/coop.rs`: the host decides, a guest moves its own figure at once
 (`net::Inputs`), others are smoothed (`net::Track`), and every message that arrives is checked. Try it with `Net::worsen`.
@@ -123,6 +123,9 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
   is set, and now and then before.
 - **A broken save is wiped** → `Err` of `Saves::read` taken for `None` → `Err` is not `None`: never start afresh over it
   silently.
+- **`path::Grid::find` gives `GaveUp`** → the limit is in cells searched, and a goal that cannot be reached spends all
+  of it → a larger limit, or a nearer goal, and not every frame.
+- **Searches cost far more than the way is long** → all ground costs more than 1 → give the common ground cost 1.
 - **A PlayStation or Switch pad does nothing on Windows** → only XInput is read there → keep a keyboard path.
 
 ## Related skills

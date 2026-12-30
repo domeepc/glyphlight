@@ -481,6 +481,28 @@ typedef uint32_t GlySaveRead;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// What `gly_grid_find` found.
+enum GlyRoute
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Bad input: nothing was written.
+  GLY_ROUTE_REFUSED,
+  GLY_ROUTE_FOUND,
+  // There is none: proof.
+  GLY_ROUTE_NO_WAY,
+  // The limit was reached: there may still be one.
+  GLY_ROUTE_GAVE_UP,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyRoute GlyRoute;
+#else
+typedef uint32_t GlyRoute;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // What the caller's function is given each frame.
 typedef struct GlyApp GlyApp;
 
@@ -507,6 +529,10 @@ typedef struct GlySaves GlySaves;
 
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
+
+// Which lamps reach where: square tiles pinned to the world, over all that the lamps' discs cover. Outside them no
+// lamp reaches.
+typedef struct GlyGrid GlyGrid;
 
 // Hair, a mane or a tail: locks that hang, swing and blow about, each drawn as a few strands. One belongs to one head,
 // and is kept from frame to frame.
@@ -911,6 +937,13 @@ typedef struct GlyContact {
   uint64_t b;
   bool started;
 } GlyContact;
+
+// The ground of one cell of a `GlyGrid`.
+typedef struct GlyCell {
+  float height;
+  // 0 to 255. 0: not walkable. 1: the cheapest ground. 9: nine times as dear.
+  uint32_t cost;
+} GlyCell;
 
 // What `gly_net_next` tells.
 typedef struct GlyNetEvent {
@@ -1730,6 +1763,35 @@ bool gly_physics_wind(struct GlyPhysics *physics,
 // Takes the oldest contact not yet read. False when there is none (silently), or on null. 1024 are kept.
 bool gly_next_contact(struct GlyPhysics *physics,
                       struct GlyContact *out);
+
+// A grid of square cells to find ways over, `size` world units a side, 0.01 to 1000. Cell (x, y) covers `x * size` to
+// `(x + 1) * size`, likewise y. All cells start not walkable. The caller's until `gly_grid_free`. NULL on bad input.
+struct GlyGrid *gly_grid_new(float size);
+
+// Frees a grid. NULL does nothing.
+void gly_grid_free(struct GlyGrid *grid);
+
+// Writes `height` rows of `width` cells, along x and then up y, from the cell (`x`, `y`): one cell or a loaded chunk,
+// all within -1073741824 to 1073741824. To unload, write cells of cost 0. False, and nothing written, on bad input.
+bool gly_grid_set(struct GlyGrid *grid,
+                  int32_t x,
+                  int32_t y,
+                  size_t width,
+                  size_t height,
+                  const struct GlyCell *cells);
+
+// The cheapest way from the cell under `from` to the one under `to`, climbing or dropping at most `step` from a cell to
+// the next, searching at most `limit` cells, itself at most 4194304. Writes at most `capacity` points and puts how
+// many the way has in `count`: a cut way is still good to walk as far as it goes. `points` may be NULL if `capacity`
+// is 0. `count` is 0 if there is no way or the search gave up. A `GlyRoute`; nothing is written when it is refused.
+uint32_t gly_grid_find(const struct GlyGrid *grid,
+                       struct GlyVec2 from,
+                       struct GlyVec2 to,
+                       float step,
+                       size_t limit,
+                       struct GlyVec3 *points,
+                       size_t capacity,
+                       size_t *count);
 
 // Writes a new random key into `key`: 64 digits and a NUL. Whoever has it can join. False on null.
 bool gly_net_key(char (*key)[65]);

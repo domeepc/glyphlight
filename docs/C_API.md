@@ -102,7 +102,7 @@ ids are 64 bits wide.
 
 - Call `gly_run` once in a program. On macOS call it from the main thread.
 - Use a `GlyApp *` only inside the callback, on the thread that runs it.
-- Batches, sounds, physics worlds and nets may be used on any thread, but by one thread at a time.
+- Batches, sounds, physics worlds, nets and grids may be used on any thread, but by one thread at a time.
 - A `GlySaves` may be used on any thread, by one thread at a time a handle.
 - Callbacks must not throw or `longjmp`.
 
@@ -272,6 +272,10 @@ ids are 64 bits wide.
 | | `gly_cloth_draw` | Models it into a batch |
 | | `gly_cloth_draw_smooth` | The same, blended between the last two steps |
 | | `gly_physics_wind` | Sets the wind, which blows cloth only |
+| Pathfinding | `gly_grid_new` | A grid of cells to find ways over |
+| | `gly_grid_free` | Frees it |
+| | `gly_grid_set` | Writes a rectangle of cells: height and cost |
+| | `gly_grid_find` | The cheapest way from one place to another (`GlyRoute`) |
 | Network | `gly_net_key` | A new random key, 64 digits: whoever has it can join |
 |  | `gly_net_host` | Hosts a game on a UDP port |
 |  | `gly_net_join` | Asks a host to be let in, with a greeting |
@@ -372,7 +376,8 @@ Bad input never crashes. The call does nothing, writes one line to stderr and re
 `GLY_NO_BODY` or `GLY_NO_JOINT`. `gly_ray_cast`, `gly_next_contact`, `gly_net_next`,
 `gly_track_step` and `gly_inputs_get` also return `false`, silently, when there is nothing to report, and so do
 `gly_net_send` and `gly_net_remove` for a peer that is gone. So is `GLY_SAVE_READ_NONE`, of a slot never written; the
-failure value of `gly_saves_read` is `GLY_SAVE_READ_REFUSED`, 0.
+failure value of `gly_saves_read` is `GLY_SAVE_READ_REFUSED`, 0. `gly_grid_find` returns `GLY_ROUTE_REFUSED`, also 0, and
+writes nothing.
 
 Refused input includes:
 
@@ -404,6 +409,8 @@ Refused input includes:
 - a `gly_ui_text` buffer with no NUL within `capacity`, a capacity outside 1 to 65536, or text that is not UTF-8 (which
   is left as it is); a widget outside a panel, or an end without its begin
 - a slot or a game name that is not one, an empty save folder, a save over 64 MiB
+- a grid's cell side outside 0.01 to 1000, a cost above 255, cells beyond -1073741824 to 1073741824, a `step` below 0,
+  a `limit` above 4194304, NULL `points` with a `capacity` above 0
 
 A scene with bad numbers is replaced by a plain view of the origin.
 
@@ -431,6 +438,26 @@ is a body id: `gly_body_remove` frees it, `gly_body_transform` gives its middle,
 it anew each frame with `gly_cloth_draw`. It and dynamic bodies shove each other, a walking character passes into it and
 parts it, and it passes through itself and other cloth. It sleeps only in still air. Removing the body that holds it
 lets it fall.
+
+## Pathfinding
+
+A `GlyGrid` is a handle of its own kind: the ground as the game tells it, a height and a cost for each cell. A cost of 0
+is not walkable, 1 the cheapest ground; what was never set is not walkable. What a search does and what it cannot do is
+in [the guide](GUIDE.md#finding-a-way).
+
+```c
+GlyGrid *grid = gly_grid_new(1.0f);             /* cells of one unit */
+gly_grid_set(grid, 0, 0, 64, 64, chunk);        /* GlyCell chunk[64 * 64], rows along x */
+
+GlyVec3 way[256];
+size_t count;
+uint32_t route = gly_grid_find(grid, from, to, 0.3f, 5000, way, 256, &count);
+if (route == GLY_ROUTE_FOUND) { /* walk way[0] to way[count < 256 ? count - 1 : 255] */ }
+gly_grid_free(grid);
+```
+
+`limit` is the most cells searched and `step` the most two neighbouring cells may differ in height. With more points than
+`capacity` the first are written and `count` says how many there are: walk those and search again from where they end.
 
 ## Limits
 

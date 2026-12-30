@@ -816,6 +816,67 @@ File, Export, glTF 2.0, with:
 Figures throw shadows while `layers.actors` holds no more than 200,000 triangles, all of them together.
 `tools/figure.py` makes a small figure to start from (`tests/figure.glb`, walking at 1 unit a second).
 
+## Finding a way
+
+`path` finds ways over a grid that the game fills: a height and a cost for each square cell. A cost of 0 is not
+walkable, 1 is the cheapest ground and 9 nine times as dear; what was never set is not walkable. It needs no window and
+no physics.
+
+```rust
+# use glyphlight::glam::{Vec3, Vec3Swizzles, ivec2, vec2};
+# use glyphlight::path::{Cell, Grid, Route};
+# use glyphlight::physics::{BodyId, Physics};
+let mut grid = Grid::new(1.0); // the side of a cell in world units
+
+// A chunk of 64 by 64 as it is loaded, from its first cell. Here with a wall across part of it.
+let chunk: Vec<Cell> = (0..64 * 64)
+    .map(|i| Cell { height: 0.0, cost: if i % 64 == 32 && i / 64 < 40 { 0 } else { 1 } })
+    .collect();
+grid.set(ivec2(0, 0), 64, &chunk);
+
+// Search once, when he is told where to go, and keep the points. 0.3 is the most two cells may differ in height, and
+// 5000 the most cells searched.
+let way = match grid.find(vec2(4.0, 4.0), vec2(60.0, 4.0), 0.3, 5000) {
+    Route::Found(points) => points,
+    Route::NoWay | Route::GaveUp => Vec::new(),
+};
+# assert!(way.len() > 2);
+
+/// Each frame. `fall` is how far gravity takes him in it, below 0.
+fn follow(physics: &mut Physics, walker: BodyId, way: &mut Vec<Vec3>, speed: f32, fall: f32, dt: f32) {
+    let Some((at, _)) = physics.transform(walker) else { return };
+    while way.first().is_some_and(|p| p.xy().distance(at.xy()) < 0.2) {
+        way.remove(0);
+    }
+    let by = way.first().map_or(vec2(0.0, 0.0), |p| (p.xy() - at.xy()).clamp_length_max(speed * dt));
+    physics.move_character(walker, by.extend(fall), dt);
+}
+```
+
+The points are the middles of cells, his own first and the goal's last, joined by straight lines that cost no more than
+the steps they replace, so a detour round a swamp stays. To unload a chunk set its cells to `Cell::default()`. The same
+grid and question give the same way on every system, and `find` takes `&self`, so it may run on a thread of its own.
+
+What to know:
+
+- **`move_character` climbs no steps.** A way over a step can be walked by a body only where the scenery has a ramp;
+  without physics, set z from your own ground. z is right at the points only, not between them.
+- `step` holds going down too: no jumping off ledges.
+- One height a cell: no bridge over a road, no floor above another.
+- The walker has no width here, so ways touch the corners of blocked cells. Block the cells next to walls, or use cells
+  wider than he is and let `move_character` slide.
+- Slopes cost nothing: give steep cells a higher cost.
+- Give the cheapest common ground cost 1. If all of it costs 3, the way is right but the search spreads far wider.
+- A goal that cannot be reached uses up the whole limit: do not ask again every frame.
+- A goal in a chunk not loaded is `NoWay`: head for the edge of what is loaded.
+- The way is not always the very shortest: its lines join cells of the cheapest way of eight directions.
+
+A search costs about 1.3 microseconds a cell searched, so a limit of 5000 is at most some 7 milliseconds. Measured on a
+grid of 2048 by 2048, on a 12 core desktop busy with other work, best of five: filling it in chunks 105 ms, changing a
+cell under a microsecond, corner to corner over open ground 4 ms, with 30 in 100 cells blocked 1.4 s, and a goal walled
+in, which searches all 4 million cells, 5.2 s. The grid takes 32 MB, and such a search another 64 MB or more while it
+runs.
+
 ## Games for several players
 
 `net` joins a few friends over the network. One of them hosts, in the game or in a program without a window (`Net` and
