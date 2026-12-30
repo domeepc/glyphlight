@@ -23,6 +23,7 @@ use crate::renderer::{
     Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather,
 };
 use crate::rig::{Place, Pose, Rig, Transform};
+use crate::save::{self, Saves};
 use crate::text::{self, Face};
 use crate::ui::{Given, Part, Style, Ui};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
@@ -173,6 +174,20 @@ pub enum GlyNetWhy {
     Full,
     /// It sent what is no part of the protocol, or too much is waiting for it.
     Broken,
+}
+
+/// What `gly_saves_read` found.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlySaveRead {
+    /// Bad input, or neither the save nor its backup can be used.
+    Refused,
+    /// The slot was never written.
+    None,
+    /// The newest save.
+    Newest,
+    /// The backup, one save older: the newest could not be used.
+    Backup,
 }
 
 /// Largest magnitude of any number taken in.
@@ -664,6 +679,27 @@ pub struct GlyNetEvent {
     pub bytes: *const u8,
     pub len: usize,
 }
+
+/// What `gly_saves_read` gives.
+#[repr(C)]
+pub struct GlySave {
+    /// The version it was written with: convert older ones, refuse newer ones.
+    pub version: u32,
+    /// Good until the next `gly_saves_read` or `gly_saves_free` with this handle. NULL when empty.
+    pub bytes: *const u8,
+    pub len: usize,
+}
+
+/// A slot that has been written, as `gly_saves_list` gives it.
+#[repr(C)]
+pub struct GlySlot {
+    /// NUL-terminated.
+    pub name: [c_char; 33],
+    /// When it was written, in seconds since 1970.
+    pub time: i64,
+}
+
+const _: () = assert!(save::LONGEST_SLOT == 32);
 
 type Checked<T = ()> = Result<T, &'static str>;
 
@@ -3546,6 +3582,124 @@ pub unsafe extern "C" fn gly_inputs_get(
     })
 }
 
+// --- Saves ---
+
+/// Where one game keeps its saves.
+pub struct GlySaves {
+    saves: Saves,
+    /// The bytes of the save read last.
+    told: Vec<u8>,
+}
+
+/// The saves of a game, whose name is 1 to 64 of letters, digits, spaces, `-` and `_`. They are kept in `dir`, or in
+/// the system's folder if it is NULL. Creates nothing yet. The caller's until `gly_saves_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_saves_new(game: *const c_char, dir: *const c_char) -> *mut GlySaves {
+    tried("gly_saves_new", null_mut(), || {
+        let game = unsafe { plain(game) }?;
+        let saves = if dir.is_null() {
+            Saves::new(game)
+        } else {
+            let dir = unsafe { plain(dir) }?;
+            if dir.is_empty() {
+                return Err("an empty folder");
+            }
+            Saves::at(dir, game)
+        };
+        Ok(match saves {
+            Ok(saves) => given(&SAVES, GlySaves { saves, told: Vec::new() }),
+            Err(why) => {
+                eprintln!("glyphlight: gly_saves_new: {why}");
+                null_mut()
+            }
+        })
+    })
+}
+
+/// Frees it; the saves stay. NULL does nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_saves_free(saves: *mut GlySaves) {
+    unsafe { freed("gly_saves_free", &SAVES, saves) }
+}
+
+/// Saves `len` bytes, at most 64 MiB, in a slot of 1 to 32 of `a-z 0-9 - _`, and keeps what it held as the backup.
+/// Waits for the disk. False on bad input or if it cannot be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_saves_write(
+    saves: *mut GlySaves,
+    slot: *const c_char,
+    version: u32,
+    bytes: *const u8,
+    len: usize,
+) -> bool {
+    tried("gly_saves_write", false, || {
+        let saves = unsafe { live(&SAVES, saves) }?;
+        let (slot, bytes) = (unsafe { plain(slot) }?, unsafe { slice(bytes, len) }?);
+        Ok(match saves.saves.write(slot, version, bytes) {
+            Ok(()) => true,
+            Err(why) => {
+                eprintln!("glyphlight: gly_saves_write: {why}");
+                false
+            }
+        })
+    })
+}
+
+/// Reads a slot and gives a `GlySaveRead`. `out` is written for the newest save and for the backup alone.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_saves_read(saves: *mut GlySaves, slot: *const c_char, out: *mut GlySave) -> u32 {
+    tried("gly_saves_read", GlySaveRead::Refused as u32, || {
+        let saves = unsafe { live(&SAVES, saves) }?;
+        let (slot, out) = (unsafe { plain(slot) }?, unsafe { get_mut(out) }?);
+        let save = match saves.saves.read(slot) {
+            Ok(Some(save)) => save,
+            Ok(None) => return Ok(GlySaveRead::None as u32),
+            Err(why) => {
+                eprintln!("glyphlight: gly_saves_read: {why}");
+                return Ok(GlySaveRead::Refused as u32);
+            }
+        };
+        let found = match &save.backup {
+            Some(why) => {
+                eprintln!("glyphlight: gly_saves_read: the backup was read: {why}");
+                GlySaveRead::Backup
+            }
+            None => GlySaveRead::Newest,
+        };
+        saves.told = save.bytes;
+        let bytes = if saves.told.is_empty() { null() } else { saves.told.as_ptr() };
+        *out = GlySave { version: save.version, bytes, len: saves.told.len() };
+        Ok(found as u32)
+    })
+}
+
+/// Writes up to `n` slots to `out`, newest first, and gives how many there are: call with 0 to ask. 0 on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_saves_list(saves: *mut GlySaves, out: *mut GlySlot, n: usize) -> usize {
+    tried("gly_saves_list", 0, || {
+        let saves = unsafe { live(&SAVES, saves) }?;
+        let slots = match saves.saves.list() {
+            Ok(slots) => slots,
+            Err(why) => {
+                eprintln!("glyphlight: gly_saves_list: {why}");
+                return Ok(0);
+            }
+        };
+        let all = slots.into_iter().map(|slot| {
+            let mut name = [0; 33];
+            for (to, from) in name.iter_mut().zip(slot.name.bytes()) {
+                *to = from as c_char;
+            }
+            let time = match slot.time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(after) => after.as_secs() as i64,
+                Err(before) => -(before.duration().as_secs() as i64),
+            };
+            GlySlot { name, time }
+        });
+        unsafe { list(out, n, all) }
+    })
+}
+
 // --- Rigs ---
 
 /// The most bones of a rig built by hand: as many as a file may bring.
@@ -3553,7 +3707,7 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks and inputs, a set each, so that no handle passes for another kind.
+/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks, inputs and saves, a set each, so that no handle passes for another kind.
 static EMITTERS: Handles = Mutex::new(BTreeSet::new());
 static HAIRS: Handles = Mutex::new(BTreeSet::new());
 static COATS: Handles = Mutex::new(BTreeSet::new());
@@ -3563,6 +3717,7 @@ static FLIGHTS: Handles = Mutex::new(BTreeSet::new());
 static NETS: Handles = Mutex::new(BTreeSet::new());
 static TRACKS: Handles = Mutex::new(BTreeSet::new());
 static INPUTS: Handles = Mutex::new(BTreeSet::new());
+static SAVES: Handles = Mutex::new(BTreeSet::new());
 
 fn locked(set: &Handles) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
     set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4633,6 +4788,48 @@ mod tests {
             gly_net_free(host);
             gly_net_free(null_mut());
         }
+    }
+
+    #[test]
+    fn saves_are_checked_and_carry_bytes() {
+        let dir = std::env::temp_dir().join(format!("glyphlight-{}-ffi-saves", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        unsafe {
+            let (game, slot, empty) = (c"test".as_ptr(), c"a".as_ptr(), c"".as_ptr());
+            assert!(gly_saves_new(null(), folder.as_ptr()).is_null() && gly_saves_new(game, empty).is_null());
+            assert!(gly_saves_new(c"a/b".as_ptr(), folder.as_ptr()).is_null());
+            assert!(gly_saves_new(c"\xff".as_ptr(), folder.as_ptr()).is_null());
+            let saves = gly_saves_new(game, folder.as_ptr());
+            let mut got = GlySave { version: 9, bytes: null(), len: 9 };
+            let mut slots: [GlySlot; 1] = std::mem::zeroed();
+            for bad in [null(), c"../x".as_ptr(), c"\xff".as_ptr()] {
+                assert!(!gly_saves_write(saves, bad, 1, null(), 0));
+                assert_eq!(gly_saves_read(saves, bad, &mut got), GlySaveRead::Refused as u32);
+            }
+            assert!(!gly_saves_write(null_mut(), slot, 1, null(), 0) && !gly_saves_write(saves, slot, 1, null(), 3));
+            assert_eq!(gly_saves_read(saves, slot, null_mut()), GlySaveRead::Refused as u32);
+            assert_eq!(gly_saves_read(saves, slot, &mut got), GlySaveRead::None as u32);
+            assert_eq!((got.version, got.len), (9, 9));
+            assert!(gly_saves_write(saves, slot, 1, null(), 0));
+            assert_eq!(gly_saves_read(saves, slot, &mut got), GlySaveRead::Newest as u32);
+            assert_eq!((got.version, got.bytes, got.len), (1, null(), 0));
+            assert!(gly_saves_write(saves, slot, 2, b"two".as_ptr(), 3));
+            assert_eq!(gly_saves_read(saves, slot, &mut got), GlySaveRead::Newest as u32);
+            assert_eq!(std::slice::from_raw_parts(got.bytes, got.len), b"two");
+            std::fs::write(dir.join("a.save"), "bad").unwrap();
+            assert_eq!(gly_saves_read(saves, slot, &mut got), GlySaveRead::Backup as u32);
+            assert_eq!(got.version, 1);
+            assert_eq!(gly_saves_list(saves, null_mut(), 0), 1);
+            assert_eq!(gly_saves_list(saves, null_mut(), 1), 0);
+            assert_eq!(gly_saves_list(saves, slots.as_mut_ptr(), 1), 1);
+            assert!(CStr::from_ptr(slots[0].name.as_ptr()) == c"a" && slots[0].time > 0);
+            gly_saves_free(saves);
+            gly_saves_free(saves);
+            gly_saves_free(null_mut());
+            assert!(!gly_saves_write(saves, slot, 1, null(), 0) && gly_saves_list(saves, null_mut(), 0) == 0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

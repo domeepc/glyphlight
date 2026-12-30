@@ -458,6 +458,29 @@ typedef uint32_t GlyNetWhy;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// What `gly_saves_read` found.
+enum GlySaveRead
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Bad input, or neither the save nor its backup can be used.
+  GLY_SAVE_READ_REFUSED,
+  // The slot was never written.
+  GLY_SAVE_READ_NONE,
+  // The newest save.
+  GLY_SAVE_READ_NEWEST,
+  // The backup, one save older: the newest could not be used.
+  GLY_SAVE_READ_BACKUP,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlySaveRead GlySaveRead;
+#else
+typedef uint32_t GlySaveRead;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // What the caller's function is given each frame.
 typedef struct GlyApp GlyApp;
 
@@ -478,6 +501,9 @@ typedef struct GlyInputs GlyInputs;
 
 // One end of a game over the network.
 typedef struct GlyNet GlyNet;
+
+// Where one game keeps its saves.
+typedef struct GlySaves GlySaves;
 
 // Sound samples, shared with the mixer while it plays them.
 typedef struct GlySound GlySound;
@@ -898,6 +924,23 @@ typedef struct GlyNetEvent {
   const uint8_t *bytes;
   size_t len;
 } GlyNetEvent;
+
+// What `gly_saves_read` gives.
+typedef struct GlySave {
+  // The version it was written with: convert older ones, refuse newer ones.
+  uint32_t version;
+  // Good until the next `gly_saves_read` or `gly_saves_free` with this handle. NULL when empty.
+  const uint8_t *bytes;
+  size_t len;
+} GlySave;
+
+// A slot that has been written, as `gly_saves_list` gives it.
+typedef struct GlySlot {
+  // NUL-terminated.
+  char name[33];
+  // When it was written, in seconds since 1970.
+  int64_t time;
+} GlySlot;
 
 // Where a bone is in its parent: scaled, then turned, then moved.
 typedef struct GlyTransform {
@@ -1780,6 +1823,32 @@ bool gly_inputs_get(const struct GlyInputs *inputs,
                     uint32_t *number,
                     const uint8_t **bytes,
                     size_t *len);
+
+// The saves of a game, whose name is 1 to 64 of letters, digits, spaces, `-` and `_`. They are kept in `dir`, or in
+// the system's folder if it is NULL. Creates nothing yet. The caller's until `gly_saves_free`. NULL on bad input.
+struct GlySaves *gly_saves_new(const char *game,
+                               const char *dir);
+
+// Frees it; the saves stay. NULL does nothing.
+void gly_saves_free(struct GlySaves *saves);
+
+// Saves `len` bytes, at most 64 MiB, in a slot of 1 to 32 of `a-z 0-9 - _`, and keeps what it held as the backup.
+// Waits for the disk. False on bad input or if it cannot be written.
+bool gly_saves_write(struct GlySaves *saves,
+                     const char *slot,
+                     uint32_t version,
+                     const uint8_t *bytes,
+                     size_t len);
+
+// Reads a slot and gives a `GlySaveRead`. `out` is written for the newest save and for the backup alone.
+uint32_t gly_saves_read(struct GlySaves *saves,
+                        const char *slot,
+                        struct GlySave *out);
+
+// Writes up to `n` slots to `out`, newest first, and gives how many there are: call with 0 to ask. 0 on bad input.
+size_t gly_saves_list(struct GlySaves *saves,
+                      struct GlySlot *out,
+                      size_t n);
 
 // Reads a binary glTF file (`.glb`) held in `n` bytes, which are copied. NULL on bad input.
 struct GlyRig *gly_rig_load(const uint8_t *bytes, size_t n);

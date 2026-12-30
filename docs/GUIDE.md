@@ -75,7 +75,7 @@ fn main() -> Result<(), &'static str> {
 
 `app::run` opens the window and calls your function once a frame. You fill `app.layers`, which are empty each time, and
 return a `Scene`: where the camera is, where the lantern is, how bright the moon is. When the window closes, your
-function is called a last time with `app.closing` set. Save the game there; nothing is drawn.
+function is called a last time with `app.closing` set. [Save the game](#saving) there; nothing is drawn.
 
 Units: z is up, 1 is about a metre, angles are in radians and colours go from 0 to 1. `camera::RIGHT` and
 `camera::AWAY` are the ground directions that point right and up on the screen.
@@ -867,6 +867,79 @@ guest.send(HOST, b"what I do", Send::Once);
   give you up. On Linux a hidden window goes on; on macOS and Windows this was not tried.
 
 `cargo run --example coop -- host` is a whole game of this kind: a yard, a lantern each, and crates to shove.
+
+## Saving
+
+`save` keeps a game's bytes in named slots, and the save before the last as a backup. Turning your state into bytes and
+back is the game's own work.
+
+```rust,no_run
+use glyphlight::{app::{self, App, Config}, camera::Camera, glam::Vec3, renderer::Scene, save::Saves};
+
+/// Raise it with every change to what the bytes mean.
+const VERSION: u32 = 2;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let saves = Saves::new("The Wood")?;
+    let mut steps = 0u32;
+    let mut may_write = true;
+    match saves.read("slot-1")? {
+        None => {} // a first start
+        Some(save) => {
+            if let Some(why) = &save.backup {
+                println!("The newest save is lost, this is the one before: {why}");
+            }
+            match (save.version, save.bytes.as_slice()) {
+                (1, &[low]) => steps = low.into(), // an older one is converted
+                (VERSION, bytes) => steps = u32::from_le_bytes(bytes.try_into()?),
+                _ => may_write = false, // a newer one is refused, and left alone
+            }
+        }
+    }
+    app::run(Config::default(), move |app: &mut App| {
+        if app.closing
+            && may_write
+            && let Err(why) = saves.write("slot-1", VERSION, &steps.to_le_bytes())
+        {
+            eprintln!("{why}");
+        }
+        steps = steps.wrapping_add(1);
+        Scene {
+            camera: Camera { target: Vec3::ZERO, screen: app.screen, zoom: 1.0, turn: 0.0 },
+            time: app.time,
+            player: Vec3::ZERO,
+            lantern: (Vec3::Z * 1.5, 9.0),
+            moonlight: 1.0,
+            dread: 0.0,
+            memory: 0.0,
+            cut_away: 0.0,
+            cut: 0,
+        }
+    })?;
+    Ok(())
+}
+```
+
+`read` gives `Ok(None)` for a slot never written and `Err` for one that cannot be used: never take the second for the
+first and start afresh over it. `list` gives the slots, newest first; a damaged one is listed too.
+
+`Saves::new` keeps them in `GAME/saves` under `$XDG_DATA_HOME` or `~/.local/share` on Linux,
+`~/Library/Application Support` on macOS and `%APPDATA%` on Windows. `Saves::at` takes a folder of your own.
+
+- 64 MiB a save. Slot: 1 to 32 of `a-z 0-9 - _`. Game: 1 to 64 of `A-Z a-z 0-9 space - _`, no space at either end.
+  Neither may be a Windows device name (`con`, `nul`, `com1`...). Others are refused, not altered. A title the player
+  types, in any script, belongs in the game's own bytes.
+- The checksum finds accidents, not cheating. Bytes that pass are still to be parsed with care.
+- The game name is the folder: pick one no other game has, and never change it. A folder given to `at` belongs to one
+  game.
+- A save by a newer version of the game loads as any other: compare `version`, and do not write to that slot, or two
+  writes later the newer save is gone.
+- A write waits for the disk, often 10 to 100 ms: save at a pause or on a thread of the game's own (`Saves` can be
+  cloned). Save now and then too: a crash or a killed process never reaches `closing`.
+- A power cut right after a write may bring back the former save, never half a one (as far as the disk keeps its word).
+- Two copies of a game do not damage a file, but the last to write a slot wins. Where a network drive has no locks, only
+  one copy may run.
+- On Windows it is `%APPDATA%`, not "Saved Games", which a player may have moved and the standard library cannot find.
 
 ## Sound
 

@@ -23,6 +23,7 @@ from C, C++ and any language that can call C.
   scenery as a mesh, a character that walks, rays, contacts, joints with limits and motors.
 - **Games for several players**: friends join a host by its address and a key, over an encrypted line that may lose
   packets, with what it takes to make everyone move smoothly.
+- **Saves** in named slots in the system's folder, never half written, with the one before as a backup.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
 - **Fur, scales and hair**: locks of strands that hang, swing and blow, and overlapping rows of scales.
@@ -93,6 +94,7 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
 - A world loaded at once must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
 - Players find each other by address: there is no lobby, no relay and no way round a router that does not forward the
   port. When the host leaves, the game ends.
+- A save holds bytes that the game makes itself. There is no cloud and no encryption.
 - There is one gamepad: a stick, the D-pad and six buttons. On Windows only pads that speak XInput, as Xbox's do. Not yet
   tried with a real pad on macOS and Windows.
 
