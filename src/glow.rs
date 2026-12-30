@@ -82,8 +82,13 @@ fn gather(pieces: impl IntoIterator<Item = Emitter>, cell: f32) -> Vec<Emitter> 
 
 /// The emitters of what glows in a batch.
 pub fn glowing(b: &Batch) -> Vec<Emitter> {
+    emitters(&trace::made_of(b, Material::Glow))
+}
+
+/// `glowing` of triangles already picked out.
+pub(super) fn emitters(glows: &[Tri]) -> Vec<Emitter> {
     let mut pieces = Vec::new();
-    for t in trace::made_of(b, Material::Glow) {
+    for t in glows {
         shade::points(t.corners(), CUT, &mut |at, area| {
             pieces.push(Emitter { at, color: t.color(), q: area / 4.0, reach: 0.0 });
         });
