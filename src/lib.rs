@@ -27,6 +27,7 @@ pub mod rand;
 pub mod renderer;
 pub mod rig;
 mod ripples;
+pub mod save;
 mod shade;
 mod sheet;
 pub mod text;
