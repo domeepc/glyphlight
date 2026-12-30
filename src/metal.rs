@@ -261,14 +261,15 @@ impl Context {
                 strides[attribute.buffer_index] += size;
             }
             for (i, (buffer, stride)) in buffers.iter().zip(strides).enumerate() {
-                let step = match buffer.step_func {
-                    VertexStep::PerVertex => MTLVertexStepFunction::PerVertex,
-                    VertexStep::PerInstance => MTLVertexStepFunction::PerInstance,
+                let (step, rate) = match buffer.step_func {
+                    VertexStep::PerVertex => (MTLVertexStepFunction::PerVertex, 1),
+                    VertexStep::PerInstance => (MTLVertexStepFunction::PerInstance, buffer.step_rate as u64),
                 };
                 let all: ObjcId = msg_send![vertices, layouts];
                 let one: ObjcId = msg_send![all, objectAtIndexedSubscript: (VERTICES + i) as u64];
                 let _: () = msg_send![one, setStride: stride];
                 let _: () = msg_send![one, setStepFunction: step as u64];
+                let _: () = msg_send![one, setStepRate: rate];
             }
             let _: () = msg_send![descriptor, setVertexDescriptor: vertices];
 

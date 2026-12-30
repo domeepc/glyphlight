@@ -5,6 +5,7 @@ use super::camera::{Camera, TALL};
 use super::fog;
 use super::glow;
 use super::gpu::{self, Floats, Gpu};
+use super::hair::{self, Kind, Strand};
 use super::lamps;
 pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
 use super::mesh::{Batch, FINE, Glyph, Layers, Model, Vertex};
@@ -529,8 +530,9 @@ struct Spare {
     given: u64,
 }
 
-/// All instances of one model in one layer, for one draw.
+/// All instances of one model in one layer, or the strands of one coat, for one draw.
 struct Crowd {
+    pipeline: Pipeline,
     bindings: Bindings,
     indices: i32,
     count: i32,
@@ -614,6 +616,11 @@ pub struct Renderer {
     solid: Pipeline,
     /// `solid` for `Batch::instances`, whose joints this frame are in `bones`.
     skinned: Pipeline,
+    /// `solid` for `Batch::coats`, and the strand it draws over and over.
+    coated: Pipeline,
+    strand: [BufferId; 2],
+    /// Their roots on the graphics card.
+    roots: Vec<(Weak<Vec<Strand>>, BufferId)>,
     unbent: BufferId,
     #[cfg(not(target_os = "macos"))]
     spares: Vec<Spare>,
@@ -1124,6 +1131,26 @@ impl Renderer {
             )
         };
         let (solid, skinned) = (solid_pipeline(1), solid_pipeline(0));
+        // The same `in`s hold a `Strand` here, and `figure` is one for the whole draw.
+        let one = |step_rate| BufferLayout { step_func: VertexStep::PerInstance, step_rate, ..Default::default() };
+        let coated = ctx.new_pipeline(
+            &[BufferLayout::default(), one(1), one(i32::MAX)],
+            &[
+                VertexAttribute::with_buffer("pos", VertexFormat::Float3, 0),
+                VertexAttribute::with_buffer("normal", VertexFormat::Float3, 1),
+                VertexAttribute::with_buffer("color", VertexFormat::Float4, 1),
+                VertexAttribute::with_buffer("joints", VertexFormat::Float4, 1),
+                VertexAttribute::with_buffer("weights", VertexFormat::Float4, 1),
+                VertexAttribute::with_buffer("figure", VertexFormat::Float2, 2),
+            ],
+            solid_shader,
+            depth,
+        );
+        let (corners, indices) = hair::template();
+        let strand = [
+            ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&corners)),
+            ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&indices)),
+        ];
         let unbent =
             ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0.0f32; 10]));
         let cells_shader = shader(&mut ctx, "cells");
@@ -1237,6 +1264,9 @@ impl Renderer {
             ctx,
             solid,
             skinned,
+            coated,
+            strand,
+            roots: Vec::new(),
             unbent,
             #[cfg(not(target_os = "macos"))]
             spares: Vec::new(),
@@ -1346,8 +1376,8 @@ impl Renderer {
         self.ctx.delete_buffer(lent.index_buffer);
     }
 
-    /// Puts the joints of all instances on the graphics card, and models it has not yet; lets go of models nobody else
-    /// holds. The caller deletes the last vertex buffer of each crowd.
+    /// Puts the joints of all instances and the skin under all coats on the graphics card, and models and roots it has
+    /// not yet; lets go of those nobody else holds. The caller deletes the last vertex buffer of each crowd.
     fn bind_instances(&mut self, layers: [&Batch; 3]) -> [Vec<Crowd>; 3] {
         let ctx = &mut self.ctx;
         self.models.retain(|(model, buffers)| {
@@ -1357,8 +1387,16 @@ impl Renderer {
             }
             held
         });
+        self.roots.retain(|(strands, buffer)| {
+            let held = strands.strong_count() > 0;
+            if !held {
+                ctx.delete_buffer(*buffer);
+            }
+            held
+        });
         let mut rows = Vec::new();
-        let most = gpu::WIDE * gpu::max_texture() as usize;
+        // `figure` counts them in a float.
+        let most = (gpu::WIDE * gpu::max_texture() as usize).min(1 << 24);
         // Each model once, with `figure` in `solid.vert` for each of its instances.
         let grouped = layers.map(|b| {
             let mut found = HashMap::new();
@@ -1380,6 +1418,18 @@ impl Renderer {
             }
             groups
         });
+        let coats = layers.map(|b| {
+            let mut put = Vec::new();
+            for coat in &b.coats {
+                if rows.len() + coat.texels.len() > most {
+                    break;
+                }
+                let kind = if coat.kind == Kind::Hair { 3.0 } else { 4.0 };
+                put.push((coat, [rows.len() as f32, kind]));
+                rows.extend_from_slice(&coat.texels);
+            }
+            put
+        });
         if !rows.is_empty() {
             let high = rows.len().div_ceil(gpu::WIDE) as u32;
             if high > self.bones.size.y {
@@ -1390,17 +1440,42 @@ impl Renderer {
             self.bones.write_rows(&mut self.ctx, 0, &mut rows);
         }
         let images = self.solid_images().to_vec();
-        grouped.map(|groups| {
+        let mut crowds = grouped.map(|groups| {
             let crowd = |(model, places): (&Arc<Model>, Vec<[f32; 2]>)| {
                 let [vertices, index_buffer] = self.model(model);
                 let source = BufferSource::slice(&places);
                 let places_buffer = self.ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, source);
                 let vertex_buffers = vec![vertices, places_buffer];
                 let bindings = Bindings { vertex_buffers, index_buffer, images: images.clone() };
-                Crowd { bindings, indices: model.indices.len() as i32, count: places.len() as i32 }
+                let (indices, count) = (model.indices.len() as i32, places.len() as i32);
+                Crowd { pipeline: self.skinned, bindings, indices, count }
             };
-            groups.into_iter().map(crowd).collect()
-        })
+            groups.into_iter().map(crowd).collect::<Vec<_>>()
+        });
+        for (crowds, coats) in crowds.iter_mut().zip(coats) {
+            for (coat, place) in coats {
+                let roots = self.roots(&coat.strands);
+                let place =
+                    self.ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::slice(&place));
+                let [corners, index_buffer] = self.strand;
+                let bindings =
+                    Bindings { vertex_buffers: vec![corners, roots, place], index_buffer, images: images.clone() };
+                let (indices, count) = (coat.kind.indices() as i32, coat.strands.len() as i32);
+                crowds.push(Crowd { pipeline: self.coated, bindings, indices, count });
+            }
+        }
+        crowds
+    }
+
+    /// `model` for the roots of a coat.
+    fn roots(&mut self, strands: &Arc<Vec<Strand>>) -> BufferId {
+        if let Some((_, buffer)) = self.roots.iter().find(|(held, _)| held.as_ptr() == Arc::as_ptr(strands)) {
+            return *buffer;
+        }
+        let source = BufferSource::slice(strands);
+        let buffer = self.ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, source);
+        self.roots.push((Arc::downgrade(strands), buffer));
+        buffer
     }
 
     /// A model's buffers, made if it is new.
@@ -1997,6 +2072,8 @@ impl Renderer {
             grid: [0.0; 4],
         };
         let splashes = self.rings.drops(scene.time);
+        // From here, or the time the card takes to copy all this would be counted as the light's.
+        self.profile.gpu(Stage::Grids);
         // Before all else that binds the image of their joints.
         let crowds = self.bind_instances([actors, still, close]);
         let actor_solids = self.lend_solids(actors);
@@ -2054,7 +2131,6 @@ impl Renderer {
             _ => true,
         };
         let layer = |i: usize| [0.0, 1.0, 1.0, 1.0, 2.0, 3.0][i];
-        profile.gpu(Stage::Grids);
         for i in (0..6).filter(used) {
             let (grid, (corner, first, _)) = (&grids[i], snapped[i]);
             ctx.begin_pass(Some(grid.pass), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
@@ -2096,10 +2172,8 @@ impl Renderer {
                 5 => (&crowds[1][..], layer(4)),
                 _ => (&crowds[2][..], layer(i)),
             };
-            if !crowds.is_empty() {
-                ctx.apply_pipeline(&self.skinned);
-            }
             for crowd in crowds {
+                ctx.apply_pipeline(&crowd.pipeline);
                 draw_as(ctx, layer, &crowd.bindings, (crowd.indices, crowd.count), 1.0, 0.0);
             }
             ctx.end_render_pass();
@@ -2231,7 +2305,7 @@ impl Renderer {
             soft[1].0.vertex_buffers[1],
         ]
         .into_iter()
-        .chain(crowds.iter().flatten().map(|crowd| crowd.bindings.vertex_buffers[1]))
+        .chain(crowds.iter().flatten().map(|crowd| *crowd.bindings.vertex_buffers.last().unwrap()))
         {
             ctx.delete_buffer(buffer);
         }
@@ -2994,9 +3068,11 @@ mod tests {
         }
     }
 
-    /// What `Rig::draw` and `Rig::draw_instanced` put on the grids, over land and water, in every layer that takes figures.
+    /// What `Rig::draw` and `Rig::draw_instanced`, or on the first of them `Coat::grow` and `Coat::grow_instanced`, put on
+    /// the grids, over land and water, in every layer that takes figures.
     #[cfg(not(target_os = "macos"))]
-    fn both_draws() {
+    fn both_draws(coats: bool) {
+        use crate::hair::{Coat, Fur, Kind};
         use crate::mesh::Material;
         use crate::rig::{Place, Rig};
         let mut r = Renderer::new();
@@ -3024,8 +3100,27 @@ mod tests {
                     2 => &mut layers.still,
                     _ => &mut layers.close,
                 };
-                let draw = if instanced { Rig::draw_instanced } else { Rig::draw };
-                draw(&rig, &pose, &place, out);
+                if !coats {
+                    let draw = if instanced { Rig::draw_instanced } else { Rig::draw };
+                    draw(&rig, &pose, &place, out);
+                    continue;
+                }
+                let kind = if i % 3 == 0 { Kind::Scales } else { Kind::Hair };
+                let fur = Fur { length: 0.1, thick: 0.04, density: 900.0, ..Default::default() };
+                let (mut one, mut coat) = (Batch { fine: i % 2 == 0, ..Default::default() }, None);
+                for step in 0..6 {
+                    let from = one.indices.len();
+                    let place = Place { pos: place.pos - Vec3::X * (5 - step) as f32 * 0.03, ..place };
+                    rig.draw(&pose, &place, &mut one);
+                    let coat = coat.get_or_insert_with(|| Coat::new(&one, from, fur, kind));
+                    let grow = if instanced { Coat::grow_instanced } else { Coat::grow };
+                    assert!(grow(coat, &mut one, from, 1.0 / 60.0, Vec3::Y * 2.0));
+                    if step < 5 {
+                        one.clear();
+                        one.fine = i % 2 == 0;
+                    }
+                }
+                out.append(&one);
             }
             for step in 0..12 {
                 let scene = Scene {
@@ -3059,19 +3154,26 @@ mod tests {
             println!("grid {i}: {filled} texels, {other} of them not alike");
             assert!(filled > 1000 && other * 500 < filled, "grid {i}");
         }
-        assert_eq!(r.models.len(), 1);
+        assert_eq!((r.models.len(), r.roots.len()), if coats { (0, 24) } else { (1, 0) });
         // Two buffers for each of three layers, in as many frames as may be on their way.
         assert!(r.spares.len() <= 6 * (IN_FLIGHT as usize + 1), "{} buffers are kept", r.spares.len());
         drop(rig);
         r.bind_instances([&Batch::default(), &Batch::default(), &Batch::default()]);
-        assert!(r.models.is_empty(), "a model nobody holds stays on the card");
+        assert!(r.models.is_empty() && r.roots.is_empty(), "a model nobody holds stays on the card");
     }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore = "needs a window and a graphics card"]
     fn the_gpu_draws_figures_as_draw_does() {
-        in_a_window("the_gpu_draws_figures_as_draw_does", both_draws);
+        in_a_window("the_gpu_draws_figures_as_draw_does", || both_draws(false));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[ignore = "needs a window and a graphics card"]
+    fn the_gpu_draws_coats_as_grow_does() {
+        in_a_window("the_gpu_draws_coats_as_grow_does", || both_draws(true));
     }
 
     /// 100 figures walking in smoke at 1920x1080, some in fur, scales or long hair and some with a light, all within
@@ -3147,8 +3249,8 @@ mod tests {
                         Kind::Scales => Fur { length: 0.08, thick: 0.05, ..Default::default() },
                     };
                     let coat = coat.get_or_insert_with(|| Coat::new(out, from, fur, kind));
-                    coat.grow(out, from, 1.0 / 60.0, Vec3::X * 0.5);
-                    clock(if i < 10 { "Coat::grow, fur" } else { "Coat::grow, scales" }, began);
+                    assert!(coat.grow_instanced(out, from, 1.0 / 60.0, Vec3::X * 0.5));
+                    clock(if i < 10 { "Coat, fur" } else { "Coat, scales" }, began);
                 } else if let Some(mane) = manes.get_mut(i - 20) {
                     let bone = rig.bone_at(&pose, &place, head);
                     let (_, turn, at) = bone.to_scale_rotation_translation();
@@ -3218,9 +3320,10 @@ mod tests {
         };
         let bent = |b: &Batch| b.instances.iter().map(|i| i.model.indices.len() / 3).sum::<usize>();
         let count = |b: &Batch| b.indices.len() / 3 + bent(b);
+        let grown: usize = layers.actors.coats.iter().map(|c| c.strands.len() * c.kind.indices() / 3).sum();
         let bodies = count(&layers.actors) - layers.actors.shadowless.iter().map(|r| r.len() / 3).sum::<usize>();
         assert!(bodies <= FIGURE_TRIANGLES, "{bodies} triangles: these figures throw no shadows");
-        println!("{} triangles, {bodies} of them not fur", count(&layers.actors));
+        println!("{} triangles, {bodies} of them not fur", count(&layers.actors) + grown);
         let mut of = [0.0; 3];
         for &(stage, name, part) in STAGES {
             let seen = &mut stages[stage as usize];

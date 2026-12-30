@@ -5,7 +5,7 @@ use crate::rand::{Rng, noise};
 use glam::{IVec3, Quat, Vec2, Vec3, ivec3, vec2, vec3};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::TAU;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// How a coat looks. It takes the colours of what it grows on, so a patterned hide has a patterned coat.
 #[derive(Clone, Copy)]
@@ -105,9 +105,6 @@ impl Batch {
     /// Three-sided, with a ridge on its outer side. `flat` is how thick it is to its width, and `round` how far its own
     /// form shows in its light.
     fn blade(&mut self, path: &[Joint], color: impl Fn(usize) -> Vec3, material: f32, flat: f32, round: f32) {
-        const SIDES: usize = 3;
-        static ROUND: LazyLock<[Vec2; SIDES + 1]> =
-            LazyLock::new(|| std::array::from_fn(|s| Vec2::from_angle((s as f32 / SIDES as f32 + 0.25) * TAU)));
         let rounds = &*ROUND;
         let (base, last) = (self.vertices.len(), path.len() - 1);
         for (i, &(at, radius, out)) in path.iter().enumerate() {
@@ -124,6 +121,19 @@ impl Batch {
         }
         self.stitch(base, path.len(), SIDES + 1);
     }
+}
+
+/// Sides of a `blade`, and where its corners stand round it, the first of them twice.
+const SIDES: usize = 3;
+static ROUND: LazyLock<[Vec2; SIDES + 1]> =
+    LazyLock::new(|| std::array::from_fn(|s| Vec2::from_angle((s as f32 / SIDES as f32 + 0.25) * TAU)));
+
+/// The corners of any `blade`, each as the number of its joint and its place in `ROUND`, and their triangles.
+pub(crate) fn template() -> (Vec<Vec3>, Vec<u32>) {
+    let mut b = Batch::default();
+    b.stitch(0, Kind::Scales.joints(), SIDES + 1);
+    let corners = (0..Kind::Scales.joints()).flat_map(|i| ROUND.iter().map(move |r| vec3(i as f32, r.x, r.y)));
+    (corners.collect(), b.indices)
 }
 
 /// The triangles from the index `from` on.
@@ -153,6 +163,26 @@ pub enum Kind {
     Scales,
 }
 
+impl Kind {
+    /// Of the path of one strand or scale.
+    fn joints(self) -> usize {
+        if self == Kind::Hair { 3 } else { 4 }
+    }
+
+    /// How many of `template`'s indices one takes.
+    pub(crate) fn indices(self) -> usize {
+        (self.joints() - 1) * SIDES * 6
+    }
+}
+
+/// How bright the skin is under hair, to the roots of that.
+const UNDER: f32 = 0.6;
+
+/// No two locks are quite of one colour.
+fn tint(lock: u32) -> f32 {
+    seeded(lock * 7 + 3).range(0.8, 1.15)
+}
+
 /// Strands to a lock.
 const LOCK: f32 = 16.0;
 
@@ -170,6 +200,39 @@ struct Root {
     /// Its lock, and where it stands in that: along and across, 1 at the rim.
     lock: u32,
     aside: Vec2,
+}
+
+/// A `Root` as the graphics card keeps it, for `solid.vert`.
+#[repr(C)]
+pub(crate) struct Strand {
+    aside: Vec2,
+    shade: f32,
+    astray: Vec3,
+    long: f32,
+    /// Of its triangle, counted among those of `Grown::texels`.
+    corners: [f32; 3],
+    lock: f32,
+    at: Vec2,
+    comb: Vec2,
+}
+
+/// What a coat needs only once on the graphics card, while the shape it grows on is put together alike.
+struct Kept {
+    /// The shape's indices, from its least.
+    ids: Vec<u32>,
+    /// Each of them once, in order.
+    corners: Vec<u32>,
+    strands: Arc<Vec<Strand>>,
+}
+
+/// A coat as it is this frame, to be grown on the graphics card: see `Coat::grow_instanced`.
+#[derive(Clone)]
+pub struct Grown {
+    pub(crate) kind: Kind,
+    pub(crate) strands: Arc<Vec<Strand>>,
+    /// `Coat::fur` and how many locks there are, how far the tip of each has drifted, then three to each corner of the
+    /// skin: where it is and its material, its normal and its colour.
+    pub(crate) texels: Vec<[f32; 4]>,
 }
 
 /// The tip of a lock, which lags behind.
@@ -280,6 +343,7 @@ pub struct Coat {
     lock_size: f32,
     started: bool,
     time: f32,
+    kept: Option<Kept>,
 }
 
 impl Coat {
@@ -296,6 +360,7 @@ impl Coat {
             lock_size: 0.0,
             started: false,
             time: 0.0,
+            kept: None,
         };
         match kind {
             Kind::Hair => coat.sow(&skin),
@@ -455,10 +520,72 @@ impl Coat {
             ids.sort_unstable();
             ids.dedup();
             for i in ids {
-                b.vertices[i as usize].color *= self.fur.root * 0.6;
+                b.vertices[i as usize].color *= self.fur.root * UNDER;
             }
         }
         true
+    }
+
+    /// `grow`, but each strand is built on the graphics card, which spares the processor nearly all of it: for crowds and
+    /// thick coats. The picture is the same. The shape itself is still made of solids in `b`, and must stay in it. The
+    /// strands are in `Batch::coats`, not among its solids. Not for the static world. False, and nothing added, also if
+    /// the shape is not finite.
+    pub fn grow_instanced(&mut self, b: &mut Batch, from: usize, dt: f32, wind: Vec3) -> bool {
+        let Some(ids) = b.indices.get(from..).and_then(|i| i.get(..self.faces * 3)) else { return false };
+        let least = ids.iter().copied().min().unwrap_or(0);
+        let same = |k: &Kept| k.ids.iter().zip(ids).all(|(&kept, i)| kept == i - least);
+        if !self.kept.as_ref().is_some_and(same) {
+            self.kept = Some(self.keep(ids.iter().map(|i| i - least).collect()));
+        }
+        let drifts = match self.kind {
+            Kind::Hair => {
+                self.sway(|face| [0, 1, 2].map(|k| b.vertices[ids[face as usize * 3 + k] as usize]), dt, wind)
+            }
+            Kind::Scales => vec![],
+        };
+        let (fur, kept) = (&self.fur, self.kept.as_ref().unwrap());
+        let mut texels = Vec::with_capacity(3 + drifts.len() + 3 * kept.corners.len());
+        texels.push([fur.length, fur.thick, fur.unkempt, self.clump]);
+        texels.push(fur.root.extend(self.lock_size).to_array());
+        texels.push(fur.tip.extend(drifts.len() as f32).to_array());
+        texels.extend(drifts.iter().map(|d| d.extend(0.0).to_array()));
+        for i in &kept.corners {
+            let v = &b.vertices[(least + i) as usize];
+            texels.extend([(v.pos, v.material), (v.normal, 0.0), (v.color, 0.0)].map(|(v, w)| v.extend(w).to_array()));
+        }
+        if !texels.as_flattened().iter().all(|x| x.is_finite()) {
+            // Or the locks would never come back from it.
+            self.started = false;
+            return false;
+        }
+        if self.kind == Kind::Hair {
+            for i in &kept.corners {
+                b.vertices[(least + i) as usize].color *= fur.root * UNDER;
+            }
+        }
+        if !self.roots.is_empty() {
+            b.coats.push(Grown { kind: self.kind, strands: kept.strands.clone(), texels });
+        }
+        true
+    }
+
+    fn keep(&self, ids: Vec<u32>) -> Kept {
+        let mut corners = ids.clone();
+        corners.sort_unstable();
+        corners.dedup();
+        let place = |i: u32| corners.binary_search(&i).unwrap() as f32;
+        let strand = |r: &Root| Strand {
+            aside: r.aside,
+            shade: r.shade * if self.kind == Kind::Hair { tint(r.lock) } else { 1.0 },
+            astray: r.astray,
+            long: r.long,
+            corners: [0, 1, 2].map(|k| place(ids[r.face as usize * 3 + k])),
+            lock: r.lock as f32,
+            at: r.at,
+            comb: r.comb,
+        };
+        let strands = Arc::new(self.roots.iter().map(strand).collect());
+        Kept { ids, corners, strands }
     }
 
     fn lay(&self, b: &mut Batch, skin: &[[Vertex; 3]]) {
@@ -477,19 +604,20 @@ impl Coat {
         }
     }
 
-    fn comb(&mut self, b: &mut Batch, skin: &[[Vertex; 3]], dt: f32, wind: Vec3) {
+    /// Moves the tips of the locks, and gives how far each has drifted from where it would hang.
+    fn sway(&mut self, skin: impl Fn(u32) -> [Vertex; 3], dt: f32, wind: Vec3) -> Vec<Vec3> {
         let (fur, roots) = (self.fur, &self.roots);
         // Where the tips of the locks would hang, each after its own.
         let lying = |s: &Seat| (s.out * 0.55 + s.along * s.lean).normalize_or(s.out) * fur.length;
         let dt = dt.clamp(0.0, 0.1);
         let steps = (dt / STEP).ceil().max(1.0);
         let h = dt / steps;
-        let drifts: Vec<Vec3> = self
+        let drifts = self
             .tips
             .iter_mut()
             .map(|tip| {
                 let r = &roots[tip.root as usize];
-                let s = r.seat(&skin[r.face as usize]);
+                let s = r.seat(&skin(r.face));
                 let rest = s.at + lying(&s);
                 // Put down at rest at first, and after a jump as in a cut to another place.
                 if !self.started || tip.rest.distance(rest) > 1.0f32.max(fur.length * 3.0) {
@@ -510,7 +638,13 @@ impl Coat {
             })
             .collect();
         (self.started, self.time) = (true, self.time + dt);
-        for r in roots {
+        drifts
+    }
+
+    fn comb(&mut self, b: &mut Batch, skin: &[[Vertex; 3]], dt: f32, wind: Vec3) {
+        let drifts = self.sway(|face| skin[face as usize], dt, wind);
+        let fur = self.fur;
+        for r in &self.roots {
             let t = &skin[r.face as usize];
             let s = r.seat(t);
             let astray = (s.along * r.astray.x + s.across * r.astray.y + s.out * r.astray.z.abs()) * fur.unkempt;
@@ -527,7 +661,7 @@ impl Coat {
             let side = (s.across * r.aside.y + s.along * r.aside.x * 0.6) * 0.9 * self.clump;
             let round = (s.out + side).normalize_or(s.out);
             let dark = 1.0 - 0.6 * self.clump * rim * rim;
-            let color = s.color * r.shade * seeded(r.lock * 7 + 3).range(0.8, 1.15);
+            let color = s.color * r.shade * tint(r.lock);
             let w = fur.thick * 0.5;
             let path = [(s.at, w, round), (mid, w * 0.8, round), (end, 0.0, round)];
             b.strand(&path, color * fur.root * dark, color * fur.tip * (0.5 + 0.5 * dark), t[0].material);
@@ -864,6 +998,40 @@ mod tests {
             let (still, bent) = (still.chunks(each), b.vertices[bare..].chunks(each));
             // A scale stands a hair off the skin, and its flat ring is not centred on its path.
             assert!(still.zip(bent).all(|(a, b)| (turn * root(a)).distance(root(b)) < 0.02), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_coat_for_the_graphics_card_sways_and_darkens_alike_and_keeps_its_roots() {
+        for kind in [Kind::Hair, Kind::Scales] {
+            let fur = Fur { length: 0.1, thick: 0.1, ..Default::default() };
+            let mut both = [(); 2].map(|_| Coat::new(&ball(1.0), 0, fur, kind));
+            let mut held: Option<Arc<Vec<Strand>>> = None;
+            for stretch in [1.0, 1.1, 1.3] {
+                let (mut solid, mut card) = (ball(stretch), ball(stretch));
+                let bare = card.vertices.len();
+                assert!(
+                    both[0].grow(&mut solid, 0, 0.02, Vec3::X) && both[1].grow_instanced(&mut card, 0, 0.02, Vec3::X)
+                );
+                assert_eq!(card.vertices.len(), bare, "no strand is made of solids");
+                assert!(card.vertices.iter().zip(&solid.vertices).all(|(a, b)| a.pos == b.pos && a.color == b.color));
+                assert!(both[0].tips.iter().zip(&both[1].tips).all(|(a, b)| a.at == b.at));
+                let grown = &card.coats[0];
+                assert_eq!(grown.strands.len() * kind.indices(), solid.indices.len() - card.indices.len());
+                assert_eq!(grown.texels.len(), 3 + both[1].tips.len() + 3 * bare);
+                assert!(held.is_none_or(|h| Arc::ptr_eq(&h, &grown.strands)), "sent again though nothing changed");
+                held = Some(grown.strands.clone());
+            }
+            let coat = &mut both[1];
+            let mut turned = ball(1.0);
+            turned.indices.as_chunks_mut::<3>().0.iter_mut().for_each(|t| t.swap(1, 2));
+            assert!(coat.grow_instanced(&mut turned, 0, 0.02, Vec3::X));
+            assert!(!Arc::ptr_eq(held.as_ref().unwrap(), &turned.coats[0].strands), "another shape, but the old roots");
+            let mut bad = ball(1.0);
+            bad.vertices[0].pos.x = f32::NAN;
+            let color = bad.vertices[1].color;
+            assert!(!coat.grow_instanced(&mut bad, 0, 0.02, Vec3::X) && bad.coats.is_empty());
+            assert!(bad.vertices[1].color == color && !coat.grow_instanced(&mut bad, 3, 0.02, Vec3::X));
         }
     }
 

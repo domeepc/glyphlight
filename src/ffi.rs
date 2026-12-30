@@ -1956,18 +1956,42 @@ pub unsafe extern "C" fn gly_coat_grow(
     dt: f32,
     wind: GlyVec3,
 ) -> bool {
-    done("gly_coat_grow", || {
-        let (coat, batch) = (unsafe { live(&COATS, coat) }?, unsafe { get_mut(batch) }?);
-        let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
-        let wind = three(wind)?;
-        within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
-        if !from.is_multiple_of(3) {
-            return Err("no triangle begins at that index");
-        }
-        let mut grown = true;
-        solid(batch, |b| grown = coat.grow(b, from, dt, wind))?;
-        if grown { Ok(()) } else { Err("too few triangles from that index for this coat") }
-    })
+    done("gly_coat_grow", || unsafe { grown(coat, batch, from, dt, wind, Coat::grow) })
+}
+
+/// `gly_coat_grow`, but each strand is built on the graphics card, which spares the processor nearly all of it: for
+/// crowds and thick coats, with the same picture. The batch still holds the shape itself, and does not count the strands
+/// among its indices. It is for the layers of moving things: a batch loaded as the world shows no such coat. False, and
+/// nothing added, on bad input or if the batch holds too few triangles from there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_coat_grow_instanced(
+    coat: *mut Coat,
+    batch: *mut Batch,
+    from: usize,
+    dt: f32,
+    wind: GlyVec3,
+) -> bool {
+    done("gly_coat_grow_instanced", || unsafe { grown(coat, batch, from, dt, wind, Coat::grow_instanced) })
+}
+
+unsafe fn grown(
+    coat: *mut Coat,
+    batch: *mut Batch,
+    from: usize,
+    dt: f32,
+    wind: GlyVec3,
+    grow: fn(&mut Coat, &mut Batch, usize, f32, Vec3) -> bool,
+) -> Checked {
+    let (coat, batch) = (unsafe { live(&COATS, coat) }?, unsafe { get_mut(batch) }?);
+    let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
+    let wind = three(wind)?;
+    within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
+    if !from.is_multiple_of(3) {
+        return Err("no triangle begins at that index");
+    }
+    let mut enough = true;
+    solid(batch, |b| enough = grow(coat, b, from, dt, wind))?;
+    if enough { Ok(()) } else { Err("too few triangles from that index for this coat") }
 }
 
 /// Writes up to `n` roots for a head shaped like an ellipsoid of `radii`, whose face looks along `face`, combed back from
@@ -3515,10 +3539,16 @@ mod tests {
                 assert!(!gly_coat_grow(coat, null_mut(), 0, 0.02, NONE));
                 assert_eq!(gly_batch_index_count(b), bare);
                 assert!(gly_coat_grow(coat, b, 0, 0.02, ONE) && gly_batch_index_count(b) > bare);
+                let (grow, all) = (gly_coat_grow_instanced, gly_batch_index_count(b));
+                assert!(!grow(coat, b, all, 0.02, NONE) && !grow(coat, b, 1, 0.02, NONE));
+                assert!(!grow(coat, b, 0, -1.0, NONE) && !grow(coat, b, 0, 0.02, NAN));
+                assert!(!grow(coat, null_mut(), 0, 0.02, NONE) && !grow(null_mut(), b, 0, 0.02, NONE));
+                assert!((*b).coats.is_empty() && grow(coat, b, 0, 0.02, ONE) && (*b).coats.len() == 1);
+                assert_eq!(gly_batch_index_count(b), all);
                 gly_hair_free(coat.cast());
                 gly_coat_free(coat);
                 gly_coat_free(coat);
-                assert!(!gly_coat_grow(coat, b, 0, 0.02, NONE));
+                assert!(!gly_coat_grow(coat, b, 0, 0.02, NONE) && !grow(coat, b, 0, 0.02, NONE));
                 gly_batch_clear(b);
                 assert!(gly_batch_blob(b, UP, ONE, 0.0, ONE, 4));
             }

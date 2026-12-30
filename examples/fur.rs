@@ -54,7 +54,7 @@ fn wear(
     if *next == coats.len() {
         coats.push(Coat::new(b, from, fur, kind));
     }
-    coats[*next].grow(b, from, dt, wind);
+    coats[*next].grow_instanced(b, from, dt, wind);
     *next += 1;
 }
 
