@@ -26,7 +26,7 @@ In `src/`; `graphify outline src/FILE` lists what is in one.
 - Light: `trace` rays and the maps of lantern and moon, `lamps`, `probes` bounced light, `glow` light of `Glow`, `fog`,
   `shade` soft shadows, `gpu` all of these on the GPU with `shaders/trace.frag`, `tracer` the thread that does it, so
   light is one frame behind.
-- World: `weather`, `ripples`, `plants`, `particles`, `hair` (fur, coats, hair), `physics` (Rapier).
+- World: `weather`, `ripples`, `plants`, `particles`, `path` (A* on a grid), `hair` (fur, coats, hair), `physics` (Rapier).
 - Figures: `rig`, `glb` (trusts nothing in a file). Other: `net` (friends over UDP; trusts nothing that arrives),
   `audio`, `gamepad`, `ffi` the whole C interface.
 - `shaders/`: `common.glsl` is in all of them, `cells.frag` and `letters.frag` pick the characters.
