@@ -27,7 +27,7 @@ pub struct Style {
     /// Height of a character in pixels where the window's shorter side is 720; it grows and shrinks with that side.
     pub size: f32,
     pub text: Vec3,
-    /// The panel, and the inside of a text field.
+    /// The panel, and the inside of the focused text field.
     pub back: Vec3,
     /// Behind a widget.
     pub field: Vec3,
@@ -456,9 +456,11 @@ impl Ui {
         if slot.focused {
             self.caret = Some((slot.id, caret));
         }
-        let color = self.shade(&slot);
+        // The name stands on the panel itself, or it would look like the box to type in.
+        let (color, inside) =
+            if slot.focused { (self.shade(&slot), self.style.back) } else { (self.style.text, self.style.field) };
         self.line(slot.x, slot.y, name.saturating_sub(1), color, label);
-        self.fill_cells(slot.x + name, slot.y, field, LINE, self.style.back);
+        self.fill_cells(slot.x + name, slot.y, field, LINE, inside);
         let start = if slot.focused { (caret + 1).saturating_sub(field) } else { 0 };
         self.line(slot.x + name, slot.y, field, color, &text[byte(text, start)..]);
         if slot.focused {
@@ -615,6 +617,11 @@ impl Ui {
         if unended { Err("a panel was not ended") } else { Ok(()) }
     }
 
+    /// Whether a widget has a panel to go into.
+    pub(crate) fn in_panel(&self) -> bool {
+        !self.areas.is_empty()
+    }
+
     pub(crate) fn open_panel(&mut self, place: Vec2, columns: usize) -> Result<(), &'static str> {
         if !self.open {
             return Err("a panel before begin");
@@ -661,7 +668,12 @@ impl Ui {
         // The top left, from which the layout counts.
         let origin = corner + vec2(0.0, size.y * scale);
         for glyph in &mut self.batch.glyphs[self.first.0..] {
-            glyph.pos = (origin + glyph.pos.truncate() * scale).extend(0.0);
+            let mut pos = origin + glyph.pos.truncate() * scale;
+            if glyph.ch != BLOCK as f32 {
+                // Between two pixels, the character below in the atlas shows as a line under a small letter.
+                pos.y = pos.y.round();
+            }
+            glyph.pos = pos.extend(0.0);
             glyph.size *= scale;
         }
         for widget in &mut self.now[self.first.1..] {
@@ -1217,7 +1229,8 @@ mod tests {
         for screen in [vec2(1280.0, 720.0), vec2(560.0, 900.0), Vec2::ZERO] {
             let mut t = Test::new();
             t.given.screen = screen;
-            let window = screen.max(Vec2::ONE) + 0.01;
+            // Letters stand on whole pixels, so up to half a one off.
+            let window = screen.max(Vec2::ONE) + vec2(0.01, 0.51);
             let long = "ünï\ncode ".repeat(20);
             let (_, batch) = t.run(|ui| {
                 ui.panel(vec2(0.0, 1.0), 60, |ui| (0..40).for_each(|_| _ = ui.button(&long)));
@@ -1226,9 +1239,10 @@ mod tests {
             for g in &batch.glyphs {
                 assert!(g.pos.is_finite() && g.size.is_finite() && (32.0..=127.0).contains(&g.ch));
                 let middle = g.pos.truncate() + vec2(0.0, g.size * 0.5);
-                assert!(middle.cmpge(Vec2::splat(-0.01)).all() && middle.cmple(window).all(), "{middle} in {screen}");
+                assert!(middle.cmpge(vec2(-0.01, -0.51)).all() && middle.cmple(window).all(), "{middle} in {screen}");
                 if g.ch != BLOCK as f32 {
-                    assert!(t.ui.last.iter().any(|w| w.rect.has(middle)), "text in its cell");
+                    let near = |w: &Widget| [-0.5, 0.0, 0.5].iter().any(|&y| w.rect.has(middle + vec2(0.0, y)));
+                    assert!(t.ui.last.iter().any(near), "text in its cell");
                 }
             }
             let (_, both) = t.run(|ui| {

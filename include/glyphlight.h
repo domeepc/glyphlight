@@ -671,6 +671,22 @@ typedef struct GlyCursorGlyph {
   struct GlyVec3 color;
 } GlyCursorGlyph;
 
+// How the menus look, see `gly_ui_style`. All fields count.
+typedef struct GlyUiStyle {
+  // Height of a character in pixels where the window's shorter side is 720, 4 to 200. Starts at 22.
+  float size;
+  // The colours, each part 0 to 16. Starts at (0.9, 0.95, 0.85).
+  struct GlyVec3 text;
+  // The panel, and the inside of the focused text field. Starts at (0.03, 0.035, 0.05).
+  struct GlyVec3 back;
+  // Behind a widget. Starts at (0.09, 0.10, 0.13).
+  struct GlyVec3 field;
+  // Behind the focused one. Starts at (0.42, 0.27, 0.08).
+  struct GlyVec3 focus;
+  // Text of the focused one, and the caret. Starts at (1.0, 0.9, 0.6).
+  struct GlyVec3 lit;
+} GlyUiStyle;
+
 // One corner of a mesh. `material` is a `GlyMaterial`.
 typedef struct GlyVertex {
   struct GlyVec3 position;
@@ -1139,6 +1155,77 @@ bool gly_project(struct GlyApp *app,
                  const struct GlyScene *scene,
                  struct GlyVec3 point,
                  struct GlyVec2 *out);
+
+// Takes the frame's input for the menus. Call this and `gly_ui_end` once every frame, also with no menu open.
+bool gly_ui_begin(struct GlyApp *app);
+
+// Draws what was made since `gly_ui_begin` into `GLY_LAYER_UI`. False without a begin, or with a panel not ended.
+bool gly_ui_end(struct GlyApp *app);
+
+// Sets how the menus look from the next widget on.
+bool gly_ui_style(struct GlyApp *app, const struct GlyUiStyle *style);
+
+// Opens a box of widgets `columns` characters wide (1 to 200). `place` is 0 to 1 of the window, y up.
+bool gly_ui_panel(struct GlyApp *app,
+                  struct GlyVec2 place,
+                  size_t columns);
+
+// Closes the panel of `gly_ui_panel`.
+bool gly_ui_panel_end(struct GlyApp *app);
+
+// The widgets up to `gly_ui_row_end` stand side by side, `cells` of them (1 to 64) sharing the width.
+bool gly_ui_row(struct GlyApp *app,
+                size_t cells);
+
+// Closes the row of `gly_ui_row`.
+bool gly_ui_row_end(struct GlyApp *app);
+
+// The widgets up to `gly_ui_column_end` stand one below the other, in one cell of a row.
+bool gly_ui_column(struct GlyApp *app);
+
+// Closes the column of `gly_ui_column`.
+bool gly_ui_column_end(struct GlyApp *app);
+
+// One line of text. True if it was drawn.
+bool gly_ui_label(struct GlyApp *app, const char *text);
+
+// True when pressed.
+bool gly_ui_button(struct GlyApp *app, const char *text);
+
+// True when toggled, and `*on` is the new state.
+bool gly_ui_checkbox(struct GlyApp *app, const char *text, bool *on);
+
+// A value from `low` to `high`, moved in `step`s; a `step` of 0 is smooth. True when changed.
+bool gly_ui_slider(struct GlyApp *app,
+                   const char *text,
+                   float *value,
+                   float low,
+                   float high,
+                   float step);
+
+// `rows` (1 to 100) of the `n` items at a time, `*chosen` of them marked. True when the choice moves or an item is
+// pressed.
+bool gly_ui_list(struct GlyApp *app,
+                 const char *text,
+                 const char *const *items,
+                 size_t n,
+                 size_t *chosen,
+                 size_t rows);
+
+// A line to type in: UTF-8 ending in NUL within `capacity` (1 to 65536) bytes, edited in place. True when changed.
+bool gly_ui_text(struct GlyApp *app,
+                 const char *text,
+                 char *buffer,
+                 size_t capacity);
+
+// Escape or the pad's east button, on a frame after one with a panel. True once.
+bool gly_ui_back(struct GlyApp *app);
+
+// The mouse is over a panel, or its button was pressed on one. As of `gly_ui_begin`.
+bool gly_ui_wants_mouse(struct GlyApp *app);
+
+// There were widgets last frame: the keys and the pad are theirs. As of `gly_ui_begin`.
+bool gly_ui_wants_keys(struct GlyApp *app);
 
 // A new empty batch, the caller's until `gly_batch_free`.
 struct GlyBatch *gly_batch_new(void);

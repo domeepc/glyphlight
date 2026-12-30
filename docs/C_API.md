@@ -149,6 +149,21 @@ ids are 64 bits wide.
 | | `gly_project` | World point to window pixels |
 | | `gly_set_turn` | Turns the view about the vertical, in radians |
 | | `gly_fade` | How much of a chunk of the world is drawn, 0 to 1 |
+| UI | `gly_ui_begin` | Takes the frame's input for the menus; once a frame |
+| | `gly_ui_end` | Draws them into `GLY_LAYER_UI`; once a frame |
+| | `gly_ui_style` | Size and colours |
+| | `gly_ui_panel`, `gly_ui_panel_end` | A box of widgets, placed in the window |
+| | `gly_ui_row`, `gly_ui_row_end` | Widgets side by side |
+| | `gly_ui_column`, `gly_ui_column_end` | Widgets below each other, in one cell of a row |
+| | `gly_ui_label` | A line of text |
+| | `gly_ui_button` | True when pressed |
+| | `gly_ui_checkbox` | On or off |
+| | `gly_ui_slider` | A number within a range |
+| | `gly_ui_list` | One of several items |
+| | `gly_ui_text` | A line to type in, edited in the caller's buffer |
+| | `gly_ui_back` | Escape or the pad's east button: close the page |
+| | `gly_ui_wants_mouse` | The game should leave the mouse alone |
+| | `gly_ui_wants_keys` | The game should leave the keys and the pad alone |
 | Camera flights | `gly_flight_load` | Reads a flight held in memory, as the editor saves it (see the guide) |
 | | `gly_flight_free` | Frees it |
 | | `gly_flight_duration` | Seconds to its last key; -1 on a bad handle |
@@ -275,6 +290,31 @@ path; [the guide](GUIDE.md#from-blender) says how to export one. A rig built in 
 there is no call to make clips. Hair from `gly_hair_new` and an emitter from
 `gly_emitter_new` are handles of their own kinds too, as is a coat from `gly_coat_new`. With NULL for the app, `gly_emitter_step` needs no window.
 
+## Menus
+
+Immediate mode: say each frame what is on the page, and act on what returns `true`. Call `gly_ui_begin` and `gly_ui_end`
+once every frame, also with no menu open; that is how it learns that a page went away. Keys, mouse and gamepad all work.
+
+```c
+static bool open = true, shadows = true;
+static float volume = 0.5f;
+static char name[17] = "Ada";
+gly_ui_begin(app);
+if (open) {
+    gly_ui_panel(app, (GlyVec2){0.5f, 0.5f}, 32);
+    gly_ui_slider(app, "Volume", &volume, 0.0f, 1.0f, 0.1f);
+    gly_ui_checkbox(app, "Shadows", &shadows);
+    gly_ui_text(app, "Name", name, sizeof name);
+    if (gly_ui_button(app, "Close") || gly_ui_back(app)) open = false;
+    gly_ui_panel_end(app);
+}
+gly_ui_end(app);
+```
+
+`gly_ui_style` takes every field of a `GlyUiStyle`. The defaults: `size` 22, `text` (0.9, 0.95, 0.85), `back`
+(0.03, 0.035, 0.05), `field` (0.09, 0.10, 0.13), `focus` (0.42, 0.27, 0.08), `lit` (1.0, 0.9, 0.6). Two widgets of one
+label are told apart by their order. How layout and input work is in [the guide](GUIDE.md#menus).
+
 ## Network
 
 How such a game is built is in [the guide](GUIDE.md#games-for-several-players), and `examples/net.py` runs both ends. A
@@ -326,6 +366,10 @@ Refused input includes:
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
 - a coat of more than 200000 strands, scales or rows of scales over its triangles, and `gly_coat_grow` or
   `gly_coat_grow_instanced` on fewer triangles than it was planted on
+- in the menus: a `place` outside 0 to 1, `columns` outside 1 to 200, `cells` outside 1 to 64, `rows` outside 1 to
+  100, a slider with `low` not below `high` or a `step` below 0, a style's size outside 4 to 200 or colour outside 0 to 16
+- a `gly_ui_text` buffer with no NUL within `capacity`, a capacity outside 1 to 65536, or text that is not UTF-8 (which
+  is left as it is); a widget outside a panel, or an end without its begin
 
 A scene with bad numbers is replaced by a plain view of the origin.
 

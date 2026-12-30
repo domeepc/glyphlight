@@ -8,6 +8,7 @@ use crate::mesh::{Batch, Layers};
 use crate::profile::Stage;
 use crate::renderer::{Renderer, Scene};
 use crate::text::{self, BLOCK, Face};
+use crate::ui::Ui;
 use glam::{Vec2, Vec3, vec2, vec3};
 use miniquad::conf::{AppleGfxApi, Conf, Platform};
 use miniquad::{EventHandler, KeyCode, KeyMods, MouseButton, window};
@@ -175,6 +176,8 @@ pub struct App {
     pub(crate) keys: Keys<KeyCode>,
     pub(crate) buttons: Keys<MouseButton>,
     pub(crate) strokes: Vec<Stroke>,
+    /// The one the C interface draws with.
+    pub(crate) ui: Ui,
     pub(crate) quit: bool,
     /// Set by `gly_set_turn`: `GlyScene` has no room for `Camera::turn`.
     pub(crate) turn: f32,
@@ -448,6 +451,7 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             keys: Keys::default(),
             buttons: Keys::default(),
             strokes: Vec::new(),
+            ui: Ui::default(),
             quit: false,
             turn: 0.0,
             save_to: None,
