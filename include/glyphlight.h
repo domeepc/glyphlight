@@ -1116,6 +1116,17 @@ bool gly_set_slice(struct GlyApp *app,
                    float angle,
                    float apart);
 
+// Darkens the finished picture from now on from its edges, for words to stand in. `left`, `bottom`, `right` and `top`
+// are how far in the darkness reaches from each, 0 to 4 as a share of the window, whole over the first half of that
+// and then thinning to nothing; `dark`, 0 to 1, is how dark it is where whole. The UI layer stays as it is. `dark` 0 is
+// none, as at the start. False, and nothing changed, on bad input.
+bool gly_set_shade(struct GlyApp *app,
+                   float left,
+                   float bottom,
+                   float right,
+                   float top,
+                   float dark);
+
 // Sets the great light from now on: where it stands and what colour it gives. Its shadows are traced anew as it
 // moves, a little each frame, or all at once after a leap. False, and nothing changed, on bad input.
 bool gly_set_sky(struct GlyApp *app,

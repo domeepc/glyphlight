@@ -3357,7 +3357,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ bright.frag 2dcd435539a31791
+//@ bright.frag a7ddce9dc4c5b9c4
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -3469,7 +3469,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ blur.frag 2fe3f49cca32daa6
+//@ blur.frag f7390292825fa819
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -3580,7 +3580,7 @@ vertex main0_out main0(main0_in in [[stage_in]])
     return out;
 }
 
-//@ compose.frag ed6ead41b440c061
+//@ compose.frag cdf1d1c05cf562b4
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -3711,7 +3711,18 @@ fragment main0_out main0(constant Uniforms& _82 [[buffer(0)]], texture2d<float> 
         _173 = float3((bayer(param) - 0.5) / 255.0);
     }
     float3 grain = _173;
-    out.frag = float4((c + glow) + grain, 1.0);
+    float3 lit = c + glow;
+    if (_82.u_cell.z > 0.0)
+    {
+        float2 p = gl_FragCoord.xy / _82.u_view.zw;
+        float4 from = float4(p, float2(1.0) - p);
+        float4 k = float4(1.0) - smoothstep(_82.u_fx * 0.5, fast::max(_82.u_fx, float4(9.9999997473787516355514526367188e-05)), from);
+        k *= step(float4(9.9999997473787516355514526367188e-05), _82.u_fx);
+        lit *= (1.0 - (_82.u_cell.z * fast::max(fast::max(k.x, k.y), fast::max(k.z, k.w))));
+        float2 param_1 = gl_FragCoord.xy;
+        grain = float3((bayer(param_1) - 0.5) / 255.0);
+    }
+    out.frag = float4(lit + grain, 1.0);
     return out;
 }
 

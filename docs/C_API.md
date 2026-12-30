@@ -132,6 +132,7 @@ ids are 64 bits wide.
 | | `gly_set_figures` | Figures' own grain, share of the wash and depth of shade |
 | | `gly_set_wash` | How much of a cell's own colour lies behind its letter, 0 to 1 |
 | | `gly_set_stroke` | Width of the strokes of wind-blown loose glyphs, 0.25 to 1 |
+| | `gly_set_shade` | Darkens the picture from its edges, for words to stand in; the UI stays as it is |
 | | `gly_set_slice` | Cuts the finished picture along a line and slides its sides apart; the UI stays whole |
 | | `gly_set_sky` | Where the sun or moon stands, the tints of its straight and all-round light, its face in water, cloud shadows |
 | | `gly_set_weather` | Rain, snow, wet, lying snow and wind |

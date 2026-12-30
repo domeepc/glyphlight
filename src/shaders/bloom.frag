@@ -45,6 +45,17 @@ void main() {
     glow *= 0.6 / (1.0 + 1.5 * max(glow.r, max(glow.g, glow.b))) * (1.0 - 0.7 * c) * u_sky.w;
     // Dithered, or the faint skirt of a halo shows as rings.
     vec3 grain = glow == vec3(0.0) ? vec3(0.0) : vec3((bayer(gl_FragCoord.xy) - 0.5) / 255.0);
-    frag = vec4(c + glow + grain, 1.0);
+    vec3 lit = c + glow;
+    // `renderer::Shade`: u_fx is how far it reaches in from each edge, u_cell.z how dark.
+    if (u_cell.z > 0.0) {
+        vec2 p = gl_FragCoord.xy / u_view.zw;
+        vec4 from = vec4(p, 1.0 - p);
+        vec4 k = 1.0 - smoothstep(u_fx * 0.5, max(u_fx, vec4(1e-4)), from);
+        k *= step(1e-4, u_fx);
+        lit *= 1.0 - u_cell.z * max(max(k.x, k.y), max(k.z, k.w));
+        // Dithered too: a wide fall of dark shows its steps.
+        grain = vec3((bayer(gl_FragCoord.xy) - 0.5) / 255.0);
+    }
+    frag = vec4(lit + grain, 1.0);
 }
 #endif

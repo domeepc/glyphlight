@@ -469,6 +469,9 @@ its panel where it wants with `panel_at`, hands `finish` a batch it throws away,
 says where each widget lies, which one has the focus and where a slider's track is. `ui.focus(n)` moves the focus, for
 a page that remembers its row.
 
+To darken the picture behind a menu, `renderer.look.shade` lays a `renderer::Shade` over it: darkness that reaches in
+from the window's edges and ends without a line, under the words.
+
 The widgets are `label`, `button`, `checkbox`, `slider`, `list` and `text`. In a panel they stand one below the other;
 `row(n, ..)` puts them side by side in `n` cells of one width, and `column` stacks several in one cell. A panel is as
 many characters wide as you say and as high as what is in it. `place` is 0 to 1 of the window, y up: (0, 0) is the bottom
