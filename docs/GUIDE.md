@@ -438,6 +438,31 @@ sees no keys, buttons, wheel or gamepad.
 
 Closing the window saves too. A file that is not a flight is refused and left alone.
 
+With a window loop of your own (a `Renderer` without `App`), run the editor yourself. Open it, and every frame give it
+the input, the camera you would have used and an empty UI layer; look through the camera it gives back. While it is
+open, do not act on the keys, buttons or wheel yourself. Call `save` if the window closes before it is over.
+
+```rust
+# use glyphlight::{camera::Camera, film::{Controls, Editor}, glam::Vec3, mesh::Batch, renderer::Scene};
+# fn frame(editor: &mut Option<Editor>, input: &Controls, dt: f32, scene: &mut Scene, ui: &mut Batch) {
+if let Some(open) = editor {
+    ui.clear();
+    let (camera, over) = open.step(input, dt, &scene.camera, ui);
+    scene.camera = camera;
+    if over {
+        *editor = None;
+    }
+}
+# }
+# fn open(spot: Vec3) -> Result<Editor, String> {
+let mut editor = Editor::open("intro.txt")?;
+editor.origin = spot;
+# Ok(editor) }
+```
+
+`origin` is for flights stored relative to a place: the file's targets are counted from it, and the flight is shown
+there. It is zero unless you set it. When you play such a flight, add the same spot to the target of `flight.at(..)`.
+
 To play one, load it and put your scene's camera where it says, at a time you count yourself:
 
 ```rust

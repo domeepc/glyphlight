@@ -2,7 +2,7 @@
 //! what is to be seen.
 use crate::audio::Audio;
 use crate::camera::Camera;
-use crate::film::Editor;
+use crate::film::{Controls, Editor};
 use crate::gamepad::{Gamepad, PadState};
 use crate::mesh::{Batch, Layers};
 use crate::profile::Stage;
@@ -187,7 +187,11 @@ impl App {
     /// own, the UI layer is dropped, and your function sees no keys, buttons, wheel or gamepad. A file that is not a
     /// flight is refused and left alone.
     pub fn edit_flight(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
-        Editor::open(&mut self.editor, path.as_ref())
+        if self.editing() {
+            return Err("a flight is open already".into());
+        }
+        self.editor = Some(Editor::open(path)?);
+        Ok(())
     }
 
     /// Whether the flight editor is open.
@@ -213,11 +217,18 @@ impl App {
         let mut scene = frame(self);
         let Some(editor) = &mut self.editor else { return scene };
         let game = Camera { screen: self.screen, ..scene.camera };
-        let (camera, leave) = editor.step(&input, self.mouse, self.dt, &game);
-        scene.camera = camera;
+        let controls = Controls {
+            keys_held: &input.keys.held,
+            keys_pressed: &input.keys.pressed,
+            buttons_held: &input.buttons.held,
+            buttons_pressed: &input.buttons.pressed,
+            wheel: input.wheel,
+            pointer: self.mouse,
+        };
         // The game's labels would be out of place under another camera.
         self.layers.ui.clear();
-        editor.draw(&camera, &mut self.layers.ui);
+        let (camera, leave) = editor.step(&controls, self.dt, &game, &mut self.layers.ui);
+        scene.camera = camera;
         if was {
             input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad);
         }

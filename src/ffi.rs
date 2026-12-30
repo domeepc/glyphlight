@@ -10,7 +10,7 @@
 use crate::app::{self, App, Config, Cursor, CursorGlyph};
 use crate::audio::Audio;
 use crate::camera::Camera;
-use crate::film::{self, Flight};
+use crate::film::Flight;
 use crate::gamepad::PadState;
 use crate::hair::{self, Coat, Fur, Hair, Kind};
 use crate::mesh::{Batch, FINE, Material, Vertex};
@@ -931,7 +931,7 @@ pub unsafe extern "C" fn gly_edit_flight(app: *mut App, path: *const c_char) -> 
             return Err("null path");
         }
         let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| "the path is not UTF-8")?;
-        film::Editor::open(unsafe { &mut (*app).editor }, path.as_ref()).map_err(|why| {
+        unsafe { &mut *app }.edit_flight(path).map_err(|why| {
             eprintln!("glyphlight: {why}");
             "the flight was not opened"
         })
