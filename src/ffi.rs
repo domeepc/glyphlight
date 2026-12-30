@@ -565,6 +565,15 @@ pub struct GlyContact {
     pub started: bool,
 }
 
+/// A body began or stopped being inside a zone.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyVisit {
+    pub zone: u64,
+    pub body: u64,
+    pub entered: bool,
+}
+
 /// Sound samples, shared with the mixer while it plays them.
 pub struct GlySound(Arc<[f32]>);
 
@@ -2706,6 +2715,17 @@ pub extern "C" fn gly_body_def_default() -> GlyBodyDef {
     }
 }
 
+fn shape(shape: u32, size: GlyVec3) -> Checked<Shape> {
+    let side = |v: f32| within(v, 0.001, 1e4, "sizes must be 0.001 to 10000");
+    let GlyVec3 { x, y, z } = size;
+    let shapes = [GlyShape::Ball, GlyShape::Block, GlyShape::Capsule];
+    Ok(match pick(&shapes, shape, "no such shape")? {
+        GlyShape::Ball => Shape::Ball(side(x)?),
+        GlyShape::Block => Shape::Block(vec3(side(x)?, side(y)?, side(z)?)),
+        GlyShape::Capsule => Shape::Capsule { radius: side(x)?, half: side(z)? },
+    })
+}
+
 fn body(def: &GlyBodyDef) -> Checked<Body> {
     let kinds = [GlyBody::Fixed, GlyBody::Dynamic, GlyBody::Kinematic];
     let kind = match pick(&kinds, def.kind, "no such kind of body")? {
@@ -2713,18 +2733,10 @@ fn body(def: &GlyBodyDef) -> Checked<Body> {
         GlyBody::Dynamic => BodyKind::Dynamic,
         GlyBody::Kinematic => BodyKind::Kinematic,
     };
-    let side = |v: f32| within(v, 0.001, 1e4, "sizes must be 0.001 to 10000");
-    let GlyVec3 { x, y, z } = def.size;
-    let shapes = [GlyShape::Ball, GlyShape::Block, GlyShape::Capsule];
-    let shape = match pick(&shapes, def.shape, "no such shape")? {
-        GlyShape::Ball => Shape::Ball(side(x)?),
-        GlyShape::Block => Shape::Block(vec3(side(x)?, side(y)?, side(z)?)),
-        GlyShape::Capsule => Shape::Capsule { radius: side(x)?, half: side(z)? },
-    };
     let amount = |v: f32| within(v, 0.0, LIMIT, "density, friction and restitution must be 0 to a million");
     Ok(Body {
         kind,
-        shape,
+        shape: shape(def.shape, def.size)?,
         position: three(def.position)?,
         rotation: turn(def.rotation)?,
         density: amount(def.density)?,
@@ -2781,12 +2793,17 @@ pub unsafe extern "C" fn gly_body_transform(
     rotation: *mut GlyQuat,
 ) -> bool {
     done("gly_body_transform", || {
-        let (at, q) = unsafe { get(physics) }?.transform(BodyId(body)).ok_or(GONE)?;
-        let (position, rotation) = unsafe { (get_mut(position)?, get_mut(rotation)?) };
-        *position = out3(at);
-        *rotation = GlyQuat { x: q.x, y: q.y, z: q.z, w: q.w };
-        Ok(())
+        let found = unsafe { get(physics) }?.transform(BodyId(body));
+        unsafe { pose_out(found, position, rotation) }
     })
+}
+
+unsafe fn pose_out(found: Option<(Vec3, Quat)>, position: *mut GlyVec3, rotation: *mut GlyQuat) -> Checked {
+    let (at, q) = found.ok_or(GONE)?;
+    let (position, rotation) = unsafe { (get_mut(position)?, get_mut(rotation)?) };
+    *position = out3(at);
+    *rotation = GlyQuat { x: q.x, y: q.y, z: q.z, w: q.w };
+    Ok(())
 }
 
 /// Puts a body somewhere at once, pushing nothing on the way. False on bad input.
@@ -2856,7 +2873,7 @@ pub unsafe extern "C" fn gly_character_move(
         let physics = unsafe { get_mut(physics) }?;
         let body = kinematic(physics, body)?;
         let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
-        let stands = physics.move_character(body, three(by)?, dt).ok_or("the body has no shape")?;
+        let stands = physics.move_character(body, three(by)?, dt).ok_or("a zone, or a body of no shape")?;
         if let Some(out) = unsafe { grounded.as_mut() } {
             *out = stands;
         }
@@ -2874,7 +2891,32 @@ pub unsafe extern "C" fn gly_ray_cast(
     max: f32,
     out: *mut GlyHit,
 ) -> bool {
-    tried("gly_ray_cast", false, || {
+    unsafe { ray("gly_ray_cast", physics, origin, direction, max, None, out) }
+}
+
+/// `gly_ray_cast`, seeing only what is in one of the layers `meets`; what those things meet does not count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ray_cast_layers(
+    physics: *const Physics,
+    origin: GlyVec3,
+    direction: GlyVec3,
+    max: f32,
+    meets: u32,
+    out: *mut GlyHit,
+) -> bool {
+    unsafe { ray("gly_ray_cast_layers", physics, origin, direction, max, Some(meets), out) }
+}
+
+unsafe fn ray(
+    name: &str,
+    physics: *const Physics,
+    origin: GlyVec3,
+    direction: GlyVec3,
+    max: f32,
+    meets: Option<u32>,
+    out: *mut GlyHit,
+) -> bool {
+    tried(name, false, || {
         let physics = unsafe { get(physics) }?;
         let out = unsafe { get_mut(out) }?;
         let max = within(max, 0.0, LIMIT, "max must be 0 to a million")?;
@@ -2882,11 +2924,89 @@ pub unsafe extern "C" fn gly_ray_cast(
         if direction.try_normalize().is_none() {
             return Err("a direction of no length");
         }
-        let hit = physics.ray_cast(three(origin)?, direction, max);
+        let origin = three(origin)?;
+        let hit = match meets {
+            Some(meets) => physics.ray_cast_layers(origin, direction, max, meets),
+            None => physics.ray_cast(origin, direction, max),
+        };
         if let Some(hit) = hit {
             *out = GlyHit { body: hit.body.0, distance: hit.distance, normal: out3(hit.normal) };
         }
         Ok(hit.is_some())
+    })
+}
+
+/// Adds a zone, a place bodies pass through, and gives its id: `gly_next_visit` tells of each that enters or leaves.
+/// `shape_id` and `size` are read as `GlyBodyDef`'s `shape` and `size`. It is moved and removed as a kinematic body is,
+/// but does not walk. `GLY_NO_BODY` on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_zone_add(
+    physics: *mut Physics,
+    shape_id: u32,
+    size: GlyVec3,
+    position: GlyVec3,
+    rotation: GlyQuat,
+) -> u64 {
+    tried("gly_zone_add", GLY_NO_BODY, || {
+        let physics = unsafe { get_mut(physics) }?;
+        Ok(physics.add_zone(shape(shape_id, size)?, three(position)?, turn(rotation)?).0)
+    })
+}
+
+/// Takes the oldest visit not yet read. False when there is none (silently), or on null. 1024 are kept.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_next_visit(physics: *mut Physics, out: *mut GlyVisit) -> bool {
+    tried("gly_next_visit", false, || {
+        let physics = unsafe { get_mut(physics) }?;
+        let out = unsafe { get_mut(out) }?;
+        let visit = physics.next_visit();
+        if let Some(v) = visit {
+            *out = GlyVisit { zone: v.zone.0, body: v.body.0, entered: v.entered };
+        }
+        Ok(visit.is_some())
+    })
+}
+
+/// Puts a body, cloth or zone into the layers `is`, a bit each, and lets it meet only what is in `meets`. Two things
+/// meet if each is something the other meets; all begin in every layer, meeting every one. False if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_set_layers(physics: *mut Physics, body: u64, is: u32, meets: u32) -> bool {
+    done("gly_body_set_layers", || found(unsafe { get_mut(physics) }?.set_layers(BodyId(body), is, meets)))
+}
+
+/// Finds the bodies in one of the layers `meets` that a shape there would overlap, as of the last step, zones left
+/// out. Writes at most `capacity` ids, in order, and gives how many there are; `ids` may be NULL if `capacity` is 0.
+/// 0 on bad input. A mesh counts by its surface.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_overlap(
+    physics: *const Physics,
+    shape_id: u32,
+    size: GlyVec3,
+    position: GlyVec3,
+    rotation: GlyQuat,
+    meets: u32,
+    ids: *mut u64,
+    capacity: usize,
+) -> usize {
+    tried("gly_overlap", 0, || {
+        let physics = unsafe { get(physics) }?;
+        let found = physics.overlapping(shape(shape_id, size)?, three(position)?, turn(rotation)?, meets);
+        unsafe { list(ids, capacity, found.into_iter().map(|b| b.0)) }
+    })
+}
+
+/// `gly_body_transform` blended between the last two steps by the time left over, so that motion does not judder
+/// above 60 Hz; it lags up to a step behind. False, and both untouched, if there is no such body.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_body_smooth_transform(
+    physics: *const Physics,
+    body: u64,
+    position: *mut GlyVec3,
+    rotation: *mut GlyQuat,
+) -> bool {
+    done("gly_body_smooth_transform", || {
+        let found = unsafe { get(physics) }?.smooth_transform(BodyId(body));
+        unsafe { pose_out(found, position, rotation) }
     })
 }
 
@@ -3098,12 +3218,37 @@ pub unsafe extern "C" fn gly_cloth_draw(
     color: GlyVec3,
     material_id: u32,
 ) -> bool {
-    done("gly_cloth_draw", || {
+    unsafe { draw_cloth("gly_cloth_draw", Physics::draw_cloth, physics, cloth, batch, color, material_id) }
+}
+
+/// `gly_cloth_draw`, blended between the last two steps as `gly_body_smooth_transform` is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cloth_draw_smooth(
+    physics: *const Physics,
+    cloth: u64,
+    batch: *mut Batch,
+    color: GlyVec3,
+    material_id: u32,
+) -> bool {
+    let draw = Physics::draw_cloth_smooth;
+    unsafe { draw_cloth("gly_cloth_draw_smooth", draw, physics, cloth, batch, color, material_id) }
+}
+
+unsafe fn draw_cloth(
+    name: &str,
+    draw: fn(&Physics, BodyId, &mut Batch, Vec3, Material) -> bool,
+    physics: *const Physics,
+    cloth: u64,
+    batch: *mut Batch,
+    color: GlyVec3,
+    material_id: u32,
+) -> bool {
+    done(name, || {
         let physics = unsafe { get(physics) }?;
         let batch = unsafe { get_mut(batch) }?;
         let (color, material) = (three(color)?, material(material_id)?);
         let mut drawn = false;
-        solid(batch, |b| drawn = physics.draw_cloth(BodyId(cloth), b, color, material))?;
+        solid(batch, |b| drawn = draw(physics, BodyId(cloth), b, color, material))?;
         if drawn { Ok(()) } else { Err("no such cloth") }
     })
 }
@@ -3998,6 +4143,67 @@ mod tests {
             while gly_next_contact(p, &mut contact) {}
             gly_physics_free(p);
             gly_physics_free(null_mut());
+        }
+    }
+
+    #[test]
+    fn bad_zones_layers_and_overlaps_are_refused() {
+        unsafe {
+            let p = gly_physics_new(NONE);
+            let good = gly_body_def_default();
+            let still = good.rotation;
+            let size = out3(Vec3::splat(0.5));
+            for (shape, size, position, rotation) in [
+                (3, size, NONE, still),
+                (0, NONE, NONE, still),
+                (0, size, NAN, still),
+                (0, size, NONE, GlyQuat::default()),
+            ] {
+                assert_eq!(gly_zone_add(p, shape, size, position, rotation), GLY_NO_BODY);
+                assert_eq!(gly_overlap(p, shape, size, position, rotation, !0, null_mut(), 0), 0);
+            }
+            assert_eq!(gly_zone_add(null_mut(), 0, size, NONE, still), GLY_NO_BODY);
+            assert_eq!(gly_overlap(null_mut(), 0, size, NONE, still, !0, null_mut(), 0), 0);
+
+            let zone = gly_zone_add(p, 0, size, NONE, still);
+            let balls = [gly_body_add(p, &good), gly_body_add(p, &good)];
+            assert!(!gly_character_move(p, zone, ONE, 0.1, null_mut()));
+            assert!(!gly_body_set_layers(p, GLY_NO_BODY, 1, 1) && !gly_body_set_layers(null_mut(), zone, 1, 1));
+            assert!(gly_body_set_layers(p, zone, !0, !0));
+            assert!(gly_physics_step(p, 0.02));
+
+            let mut visit = GlyVisit { zone: 0, body: 0, entered: false };
+            assert!(!gly_next_visit(p, null_mut()) && !gly_next_visit(null_mut(), &mut visit));
+            assert!(gly_next_visit(p, &mut visit) && visit.zone == zone && visit.entered);
+            assert!(gly_next_visit(p, &mut visit) && !gly_next_visit(p, &mut visit));
+
+            let mut ids = [7u64; 2];
+            assert_eq!(gly_overlap(p, 0, size, NONE, still, !0, null_mut(), 1), 0);
+            assert_eq!(gly_overlap(p, 0, size, NONE, still, !0, null_mut(), 0), 2);
+            assert_eq!(gly_overlap(p, 0, size, NONE, still, !0, ids.as_mut_ptr(), 1), 2);
+            assert_eq!(ids, [balls[0], 7]);
+            assert_eq!(gly_overlap(p, 0, size, NONE, still, 0, ids.as_mut_ptr(), 2), 0);
+
+            let mut hit = GlyHit { body: 0, distance: 0.0, normal: NONE };
+            let down = GlyVec3 { z: -1.0, ..NONE };
+            let above = GlyVec3 { z: 3.0, ..NONE };
+            assert!(gly_ray_cast_layers(p, above, down, 9.0, !0, &mut hit) && hit.body != zone);
+            assert!(!gly_ray_cast_layers(p, above, down, 9.0, 0, &mut hit));
+            assert!(!gly_ray_cast_layers(p, above, NONE, 9.0, !0, &mut hit));
+            assert!(!gly_ray_cast_layers(p, above, down, 9.0, !0, null_mut()));
+
+            let (mut at, mut turned) = (NONE, still);
+            assert!(gly_body_smooth_transform(p, balls[0], &mut at, &mut turned));
+            assert!(!gly_body_smooth_transform(p, balls[0], null_mut(), &mut turned));
+            assert!(!gly_body_smooth_transform(p, 12345, &mut at, &mut turned));
+            let batch = gly_batch_new();
+            assert!(!gly_cloth_draw_smooth(p, balls[0], batch, ONE, 4));
+            assert!(!gly_cloth_draw_smooth(p, balls[0], null_mut(), ONE, 4));
+            let cloth = gly_cloth_add(p, &gly_cloth_def_default());
+            assert!(!gly_cloth_draw_smooth(p, cloth, batch, ONE, 10));
+            assert!(gly_cloth_draw_smooth(p, cloth, batch, ONE, 4) && !(*batch).vertices.is_empty());
+            gly_batch_free(batch);
+            gly_physics_free(p);
         }
     }
 

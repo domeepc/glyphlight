@@ -224,13 +224,15 @@ struct Demo {
         };
         GlyVec3 position;
         GlyQuat rotation;
+        // Between the physics' steps, but not for `--shot`.
+        const auto pose = shot ? gly_body_transform : gly_body_smooth_transform;
         for (const Ball &ball : balls) {
-            if (!gly_body_transform(physics, ball.id, &position, &rotation)) continue;
+            if (!pose(physics, ball.id, &position, &rotation)) continue;
             gly_batch_blob(actors, position, {ball.radius, ball.radius, ball.radius}, 0.0f, ball.color,
                            GLY_MATERIAL_CLOTH);
             shadow(position, ball.radius);
         }
-        gly_body_transform(physics, walker, &position, &rotation);
+        pose(physics, walker, &position, &rotation);
         const GlyVec3 foot = add(position, {0.0f, 0.0f, -0.9f});
         shadow(foot, 0.42f);
         for (float side : {-0.15f, 0.15f}) {
@@ -311,7 +313,8 @@ struct Demo {
             if (contact.started && !shot) gly_play(app, tap, 0.15f, 0.0f);
 
         const GlyVec3 foot = model(gly_layer(app, GLY_LAYER_ACTORS));
-        gly_cloth_draw(physics, banner, gly_layer(app, GLY_LAYER_ACTORS), {0.75f, 0.09f, 0.07f}, GLY_MATERIAL_CLOTH);
+        const auto draw = shot ? gly_cloth_draw : gly_cloth_draw_smooth;
+        draw(physics, banner, gly_layer(app, GLY_LAYER_ACTORS), {0.75f, 0.09f, 0.07f}, GLY_MATERIAL_CLOTH);
         const GlyVec3 lantern = add(foot, {0.45f, 0.1f, 0.95f});
         gly_batch_blob(gly_layer(app, GLY_LAYER_ACTORS), lantern, {0.11f, 0.11f, 0.11f}, 0.0f, {1.0f, 0.72f, 0.3f},
                        GLY_MATERIAL_GLOW);

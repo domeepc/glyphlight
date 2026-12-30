@@ -1,8 +1,8 @@
 ---
 name: glyphlight-physics
 description: >
-  Physics in a Glyphlight game: Physics bodies, joints and motors, move_character, ray casts, contacts, cloth for capes and
-  banners, wind, the fixed step, and making movement and hits feel good. Use for "walls I can walk
+  Physics in a Glyphlight game: Physics bodies, joints and motors, move_character, ray casts, contacts, zones, layers,
+  overlaps, cloth for capes and banners, wind, the fixed step, and making movement and hits feel good. Use for "walls I can walk
   through", "character does not fall", "ray hits myself", "cape tangles", "cloth stretches", "motion
   judders", jumping, knockback or screen shake. Not for input, camera or sound setup (glyphlight-game),
   the look (glyphlight-visuals) or changing physics.rs itself (glyphlight-engine).
@@ -15,7 +15,7 @@ steps of 1/60 s.
 
 ## When to use
 
-- Bodies, doors and lifts on joints, a walking character, picking with rays, triggers from contacts, cloth.
+- Bodies, doors and lifts on joints, a walking character, picking with rays, triggers, collision layers, cloth.
 - Movement or hits that feel floaty, sticky or weak.
 
 **Not this skill:** reading the devices (`glyphlight-game`).
@@ -25,8 +25,8 @@ steps of 1/60 s.
 1. **Inspect.** Find `Physics::new`, where `step` is called, and which `BodyId` is what.
 2. **Choose the kind.** `Fixed` scenery (`add_mesh` from the same `Batch` you draw), `Dynamic` for what falls,
    `Kinematic` for what the game steers.
-3. **Implement** per frame: forces and moves, `step(app.dt)`, read `next_contact` until `None`, then draw from
-   `transform`. Guide: "Physics" and "Cloth".
+3. **Implement** per frame: forces and moves, `step(app.dt)`, read `next_contact` and `next_visit` until `None`,
+   then draw from `smooth_transform` and `draw_cloth_smooth`. Guide: "Physics" and "Cloth".
 4. **Check.** Write a `cargo test` with no window: step for some seconds and assert where the body is, as the
    tests in `src/physics.rs` do. A pass rests where expected. Then ask the user to play it for feel.
 
@@ -114,7 +114,7 @@ air, `release` lets one go, `cloth_point` says where one is, `remove` takes the 
 
 ## Feel
 
-The engine has no shake, hit stop or interpolation; the game does them with what it has. Shake: add a small,
+The engine has no shake or hit stop; the game does them with what it has. Shake: add a small,
 fast-decaying offset along `camera.right()` and `away()` to the camera target only. Hit stop: for a few frames
 neither step nor move. Knockback: `impulse` on a dynamic body. Flash: a `Glow` blob for a
 few frames. Add one, look, then the next.
@@ -128,7 +128,10 @@ few frames. Add one, look, then the next.
 - **Walls you walk through** → water and pure black are left out of `add_mesh`, or the move was a
   `set_transform` or `move_to`, which do not slide → walk with `move_character`.
 - **A fast body passes a thin wall** → make walls thicker or bodies slower.
-- **Judder above 60 Hz** → bodies are not interpolated → known limit; smooth the camera.
+- **Judder above 60 Hz** → drawn from `transform` → `smooth_transform`, `draw_cloth_smooth`, also for the camera's
+  target.
+- **A trigger blocks or reports scenery** → a fixed body as a trigger → `add_zone`, read with `next_visit`.
+- **Area damage** → `overlapping` with the blast's shape, once stepped.
 - **Contacts missing** → only the newest 1024 are kept → drain `next_contact` every frame.
 - **Setters return false on a cloth** → it is moved by holds, gravity and wind.
 - **Cloth hangs still in wind** → a steady wind gives little flutter → vary it.
@@ -139,7 +142,7 @@ few frames. Add one, look, then the next.
 - **A cape does not turn with the figure** → a capsule has no facing → hold in the air and `move_hold` each
   frame.
 
-For sensors and other joints (ropes, springs) use `Physics::world`, Rapier's own; vectors cross its older glam as arrays.
+For other joints (ropes, springs) use `Physics::world`, Rapier's own; vectors cross its older glam as arrays.
 
 ## Related skills
 

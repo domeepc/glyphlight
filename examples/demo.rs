@@ -131,6 +131,8 @@ struct Demo {
     /// Seconds gone by, for the gusts.
     clock: f32,
     rng: Rng,
+    /// Draws between the physics' steps; not for `--shot`.
+    smooth: bool,
     /// The flight being played, and how many seconds into it.
     playing: Option<(Flight, f32)>,
 }
@@ -159,6 +161,7 @@ impl Demo {
             banner,
             clock: 0.0,
             rng: Rng::new(11),
+            smooth: true,
             playing: None,
         };
         // A tower of crates to walk into, and two that stand about.
@@ -203,8 +206,12 @@ impl Demo {
         self.physics.move_character(self.walker, (walk * 2.6).extend(-4.0) * dt, dt);
     }
 
+    fn pose(&self, id: BodyId) -> Option<(Vec3, Quat)> {
+        if self.smooth { self.physics.smooth_transform(id) } else { self.physics.transform(id) }
+    }
+
     fn walker_at(&self) -> Vec3 {
-        self.physics.transform(self.walker).map_or(Vec3::ZERO, |(at, _)| at)
+        self.pose(self.walker).map_or(Vec3::ZERO, |(at, _)| at)
     }
 
     fn lantern(&self) -> Vec3 {
@@ -215,7 +222,7 @@ impl Demo {
     /// Everything that moves.
     fn model(&self, b: &mut Batch) {
         for thing in &self.things {
-            let Some((position, rotation)) = self.physics.transform(thing.id) else { continue };
+            let Some((position, rotation)) = self.pose(thing.id) else { continue };
             match thing.shape {
                 Shape::Ball(radius) => b.blob(position, Vec3::splat(radius), 0.0, thing.color, Material::Cloth),
                 Shape::Block(half) => {
@@ -229,13 +236,14 @@ impl Demo {
                 Shape::Capsule { .. } => {}
             }
         }
-        self.physics.draw_cloth(self.banner, b, vec3(0.75, 0.09, 0.07), Material::Cloth);
+        let draw = if self.smooth { Physics::draw_cloth_smooth } else { Physics::draw_cloth };
+        draw(&self.physics, self.banner, b, vec3(0.75, 0.09, 0.07), Material::Cloth);
         // Dark patches under all of it: pure black is the engine's contact shadow.
         let mut shadow = |p: Vec3, radius: f32| {
             b.blob(p.truncate().extend(0.02), vec3(radius, radius, 0.012), 0.0, Vec3::ZERO, Material::Glow);
         };
         for thing in &self.things {
-            let Some((position, _)) = self.physics.transform(thing.id) else { continue };
+            let Some((position, _)) = self.pose(thing.id) else { continue };
             match thing.shape {
                 Shape::Ball(radius) => shadow(position, radius),
                 Shape::Block(half) => shadow(position, half.x * 1.3),
@@ -374,5 +382,6 @@ fn main() -> Result<(), &'static str> {
         _ => return Err(USAGE),
     };
     let mut demo = Demo::new();
+    demo.smooth = shot.is_none();
     app::run(config, move |app| demo.frame(app, shot.as_deref()))
 }

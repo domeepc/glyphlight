@@ -834,6 +834,13 @@ typedef struct GlyHit {
   struct GlyVec3 normal;
 } GlyHit;
 
+// A body began or stopped being inside a zone.
+typedef struct GlyVisit {
+  uint64_t zone;
+  uint64_t body;
+  bool entered;
+} GlyVisit;
+
 // A sheet of cloth to be added. Start from `gly_cloth_def_default`. Its points are named by column, counted along
 // `across` from `corner`, and row, counted along `down`.
 typedef struct GlyClothDef {
@@ -1550,6 +1557,53 @@ bool gly_ray_cast(const struct GlyPhysics *physics,
                   float max,
                   struct GlyHit *out);
 
+// `gly_ray_cast`, seeing only what is in one of the layers `meets`; what those things meet does not count.
+bool gly_ray_cast_layers(const struct GlyPhysics *physics,
+                         struct GlyVec3 origin,
+                         struct GlyVec3 direction,
+                         float max,
+                         uint32_t meets,
+                         struct GlyHit *out);
+
+// Adds a zone, a place bodies pass through, and gives its id: `gly_next_visit` tells of each that enters or leaves.
+// `shape_id` and `size` are read as `GlyBodyDef`'s `shape` and `size`. It is moved and removed as a kinematic body is,
+// but does not walk. `GLY_NO_BODY` on bad input.
+uint64_t gly_zone_add(struct GlyPhysics *physics,
+                      uint32_t shape_id,
+                      struct GlyVec3 size,
+                      struct GlyVec3 position,
+                      struct GlyQuat rotation);
+
+// Takes the oldest visit not yet read. False when there is none (silently), or on null. 1024 are kept.
+bool gly_next_visit(struct GlyPhysics *physics,
+                    struct GlyVisit *out);
+
+// Puts a body, cloth or zone into the layers `is`, a bit each, and lets it meet only what is in `meets`. Two things
+// meet if each is something the other meets; all begin in every layer, meeting every one. False if there is none.
+bool gly_body_set_layers(struct GlyPhysics *physics,
+                         uint64_t body,
+                         uint32_t is,
+                         uint32_t meets);
+
+// Finds the bodies in one of the layers `meets` that a shape there would overlap, as of the last step, zones left
+// out. Writes at most `capacity` ids, in order, and gives how many there are; `ids` may be NULL if `capacity` is 0.
+// 0 on bad input. A mesh counts by its surface.
+size_t gly_overlap(const struct GlyPhysics *physics,
+                   uint32_t shape_id,
+                   struct GlyVec3 size,
+                   struct GlyVec3 position,
+                   struct GlyQuat rotation,
+                   uint32_t meets,
+                   uint64_t *ids,
+                   size_t capacity);
+
+// `gly_body_transform` blended between the last two steps by the time left over, so that motion does not judder
+// above 60 Hz; it lags up to a step behind. False, and both untouched, if there is no such body.
+bool gly_body_smooth_transform(const struct GlyPhysics *physics,
+                               uint64_t body,
+                               struct GlyVec3 *position,
+                               struct GlyQuat *rotation);
+
 // A square of cloth of side 1 at the origin, hanging from its first row, with 16 by 16 points.
 struct GlyClothDef gly_cloth_def_default(void);
 
@@ -1617,6 +1671,13 @@ bool gly_cloth_draw(const struct GlyPhysics *physics,
                     struct GlyBatch *batch,
                     struct GlyVec3 color,
                     uint32_t material_id);
+
+// `gly_cloth_draw`, blended between the last two steps as `gly_body_smooth_transform` is.
+bool gly_cloth_draw_smooth(const struct GlyPhysics *physics,
+                           uint64_t cloth,
+                           struct GlyBatch *batch,
+                           struct GlyVec3 color,
+                           uint32_t material_id);
 
 // Sets the velocity of the air, at most 50 long, which blows cloth about and nothing else. Vary it to make cloth
 // flutter. False on bad input.
