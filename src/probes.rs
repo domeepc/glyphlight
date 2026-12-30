@@ -3,7 +3,7 @@
 //! relights those points; new rays are cast only for the rows that walking brings in. A second, coarse block
 //! (`Probes::deep`) serves halls and caves, and does a bounded part of its work each frame.
 use super::glow::{Glow, SETTLE, Tiles};
-use super::lamps::{Grid, Lit};
+use super::lamps::{LampGrid, Lit};
 use super::trace::{Bvh, LANTERN_FAR, bands, map_light, reaching};
 use glam::{IVec2, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
 use std::borrow::Borrow;
@@ -203,7 +203,7 @@ fn trace(trees: &[&Bvh], land: Option<&[&Bvh]>, from: Vec3, reach: f32) -> Probe
 }
 
 /// What the lamps give a point that faces `normal`.
-pub(super) fn from_lamps(lamps: &[Lit], grid: &Grid, at: Vec3, normal: Vec3) -> Vec3 {
+pub(super) fn from_lamps(lamps: &[Lit], grid: &LampGrid, at: Vec3, normal: Vec3) -> Vec3 {
     let mut sum = Vec3::ZERO;
     for lamp in grid.at(at.truncate()).iter().map(|&i| &lamps[i as usize]) {
         let to = lamp.at - at;

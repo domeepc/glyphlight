@@ -20,7 +20,7 @@ const KEPT: f32 = 2.0;
 const FADE: f32 = 0.35;
 /// Figures this near a lamp cast nothing: whoever carries it must not stand in its light.
 const CARRIED: f32 = 0.7;
-/// Tiles along a side of a `Grid` at most, the starts that takes in the table, and tiles a lamp is listed in at most.
+/// Tiles along a side of a `LampGrid` at most, the starts that takes in the table, and tiles a lamp is listed in at most.
 const TILES: usize = 32;
 pub const STARTS: usize = TILES * TILES + 1;
 pub const ENTRIES: usize = 128;
@@ -28,7 +28,7 @@ pub const ENTRIES: usize = 128;
 /// Which lamps reach where: square tiles pinned to the world, over all that the lamps' discs cover. Outside them no
 /// lamp reaches.
 #[derive(Default)]
-pub struct Grid {
+pub struct LampGrid {
     first: IVec2,
     tile: f32,
     across: i32,
@@ -36,7 +36,7 @@ pub struct Grid {
     lists: Vec<Vec<u32>>,
 }
 
-impl Grid {
+impl LampGrid {
     /// Of lamps given by number, middle and radius.
     pub fn over(discs: impl Iterator<Item = (u32, Vec2, f32)>) -> Self {
         // Room for rounding, and nothing endless, or no tile would ever be large enough.
@@ -104,12 +104,12 @@ pub fn table(lamps: &[[f32; 4]], view: Option<f32>) -> (Vec<u32>, [[f32; 4]; 2])
     let mut words = vec![0; 2 * STARTS];
     words.extend(lamps.as_flattened().iter().map(|v| v.to_bits()));
     let lit = || (0..lamps.len() / 2).filter(|i| lamps[2 * i][3] > 0.0).map(|i| (i as u32, lamps[2 * i]));
-    let ground = Grid::over(lit().map(|(i, [x, y, _, r])| (i, vec2(x, y), r)));
+    let ground = LampGrid::over(lit().map(|(i, [x, y, _, r])| (i, vec2(x, y), r)));
     // A view's ray passes lamps far from its foot, so this one goes by the feet of the rays, as `dust()` does, and by
     // the reach of the glow as their slant stretches it.
     let air = view.map(|turn| {
         let slant = Vec2::from_angle(turn).rotate(Vec2::splat(-0.612)) / 0.5;
-        Grid::over(lit().map(|(i, [x, y, z, r])| (i, vec2(x, y) - slant * z, 0.9 * r)))
+        LampGrid::over(lit().map(|(i, [x, y, z, r])| (i, vec2(x, y) - slant * z, 0.9 * r)))
     });
     let mut tiles = [[0.0; 4]; 2];
     for (g, grid) in [Some(ground), air].into_iter().enumerate() {
