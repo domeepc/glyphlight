@@ -1,7 +1,8 @@
 //! Menus and widgets in characters, immediate mode. A panel is laid out at size 1 into the `Ui`'s own batch; when it
 //! closes, it is scaled and moved to window pixels and a background is put under it. The mouse is tested against the
 //! last frame's rectangles and the focus moves over this frame's, so nothing is retained and laid out only once.
-use crate::app::{App, Stroke};
+use crate::app::App;
+pub use crate::app::Stroke;
 use crate::gamepad::PadState;
 use crate::mesh::Batch;
 use crate::text::{self, ASPECT, BLOCK, CELL_H, CELL_W, Face};
