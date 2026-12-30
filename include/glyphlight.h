@@ -550,6 +550,13 @@ typedef struct GlyRig GlyRig;
 // between the two places known on either side.
 typedef struct GlyTrack GlyTrack;
 
+// Looks at a set of files every quarter of a second, on the thread that asks. A change is reported once the file has
+// looked the same twice, so that it is no longer being written. A missing file is not reported until it is back.
+//
+// shortcut: a second save of the same length within the file system's time step (2 s on FAT) is missed; compare
+// contents if that matters.
+typedef struct GlyWatch GlyWatch;
+
 // What window `gly_run` opens.
 typedef struct GlyConfig {
   // NUL terminated, copied. NULL means "glyphlight".
@@ -2006,6 +2013,21 @@ bool gly_pose_draw_instanced(const struct GlyPose *pose,
                              const struct GlyRig *rig,
                              struct GlyPlace at,
                              struct GlyBatch *batch);
+
+// Watches files for changes, so that a game can read them again while it runs. Free it with `gly_watch_free`.
+struct GlyWatch *gly_watch_new(void);
+
+// Frees it. NULL does nothing.
+void gly_watch_free(struct GlyWatch *watch);
+
+// Watches the file at `path`, which need not exist yet, and gives its number, from 0. Call it before first reading the
+// file, or a change between the two is missed. -1 on bad input.
+int32_t gly_watch_add(struct GlyWatch *watch,
+                      const char *path);
+
+// The number of a file that has changed and is no longer being written: call it each frame until it gives -1. -1,
+// silently, when there is none, and on a bad handle.
+int32_t gly_watch_next(struct GlyWatch *watch);
 
 #ifdef __cplusplus
 }  // extern "C"

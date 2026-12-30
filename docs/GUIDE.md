@@ -644,7 +644,7 @@ start for one of your own: `shape`, `rate`, `life`, `velocity`, `spread`, `lift`
 ## Fonts
 
 There are four faces: `Mono`, which the whole world is written in, `Title`, `Typed` and `Hand`. Each can be given any
-TrueType or OpenType font, before the window opens:
+TrueType or OpenType font, before the window opens (so restart to see a new one):
 
 ```rust,no_run
 use glyphlight::text::{self, Face};
@@ -1011,3 +1011,38 @@ audio.play(step.clone(), 0.8, 0.2);
 ```
 
 Sounds are `Arc<[f32]>`, one channel at `audio::RATE` (44100 a second). Without a sound device the game runs silent.
+
+## Reloading files while the game runs
+
+`reload::Watch` says which files have changed on disk, and `reload::replace` loads one in the old value's place. Add a
+file before first reading it, and ask each frame:
+
+```rust,no_run
+use glyphlight::{reload::{Watch, replace}, rig::Rig};
+
+let (mut watch, mut rig) = (Watch::default(), Rig::default());
+watch.add("assets/figure.glb"); // number 0
+replace("assets/figure.glb", &mut rig, Rig::load);
+// Each frame:
+while let Some(_number) = watch.next_changed() {
+    if replace("assets/figure.glb", &mut rig, Rig::load) {
+        // Make kept poses and coats anew here.
+    }
+}
+```
+
+On failure `replace` keeps the old value, says why on stderr and gives false. `cargo run --example reload -- figure.glb`
+shows a figure that changes as you export over it.
+
+- A change is told about half a second after the last write. A missing file is not told until it is back. The files are
+  looked at, at most four times a second, on the thread that asks.
+- Poses of the old rig do not fit the new one: make them anew with `rig.rest()`, or drawing may panic. Bone and clip
+  numbers may mean something else, so look names up again. A game that looks up and samples each frame need do nothing.
+- A clip that has vanished gives None from `rig.clip`, and sampling a number that is not there gives the rest pose.
+- A `Coat` is planted on the old triangles: drop it and plant a new one at rest. `Hair` can stay.
+- Sounds: bring your decoder, `replace(path, &mut sound, my_decoder)`; the next `play` uses the new one. Loops are handed
+  to `Audio::open`, so a new loop needs the audio opened again.
+- A second save of the same length within the file system's time step (2 s on FAT) is missed, and a failed read is not
+  tried again until the file changes: on Windows a program may hold it locked, so save again.
+- Loading happens on your thread, so a large figure costs a hitch, and a dead network drive can stall the look. Files
+  over 64 MiB are refused.

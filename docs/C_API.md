@@ -301,12 +301,21 @@ ids are 64 bits wide.
 |  | `gly_saves_write` | Saves a slot and keeps the old save as the backup |
 |  | `gly_saves_read` | The save of a slot, or its backup |
 |  | `gly_saves_list` | The slots written, newest first |
+| Reloading | `gly_watch_new` | Says which files changed on disk |
+|  | `gly_watch_free` | Frees it |
+|  | `gly_watch_add` | Watches a file and gives its number |
+|  | `gly_watch_next` | The number of one that changed, -1 when none |
 
 A `GlyRig` and its `GlyPose`s are handles of their own kinds: each call checks that they are live, of the right
 kind, and that the pose has a transform for every bone of the rig. Loading takes the bytes of a `.glb` file, not a
 path; [the guide](GUIDE.md#from-blender) says how to export one. A rig built in code is animated by `gly_pose_set`;
 there is no call to make clips. Hair from `gly_hair_new` and an emitter from
 `gly_emitter_new` are handles of their own kinds too, as is a coat from `gly_coat_new`. With NULL for the app, `gly_emitter_step` needs no window.
+
+A `GlyWatch` is a handle of its own kind too. Add a file before first reading it. When `gly_watch_next` gives its number,
+read the file and call `gly_rig_load`, and only if that is not NULL free the old rig. Then `gly_pose_rest` the poses with
+the new one, look bones and clips up again and plant coats anew: a pose with as many bones in another order is not
+noticed. More in [the guide](GUIDE.md#reloading-files-while-the-game-runs).
 
 ## Menus
 
@@ -377,7 +386,7 @@ Bad input never crashes. The call does nothing, writes one line to stderr and re
 `gly_track_step` and `gly_inputs_get` also return `false`, silently, when there is nothing to report, and so do
 `gly_net_send` and `gly_net_remove` for a peer that is gone. So is `GLY_SAVE_READ_NONE`, of a slot never written; the
 failure value of `gly_saves_read` is `GLY_SAVE_READ_REFUSED`, 0. `gly_grid_find` returns `GLY_ROUTE_REFUSED`, also 0, and
-writes nothing.
+writes nothing. `gly_watch_next` gives -1 silently when nothing has changed.
 
 Refused input includes:
 

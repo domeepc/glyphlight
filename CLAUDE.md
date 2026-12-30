@@ -28,7 +28,7 @@ In `src/`; `graphify outline src/FILE` lists what is in one.
   light is one frame behind.
 - World: `weather`, `ripples`, `plants`, `particles`, `path` (A* on a grid), `hair` (fur, coats, hair), `physics` (Rapier).
 - Figures: `rig`, `glb` (trusts nothing in a file). Other: `net` (friends over UDP; trusts nothing that arrives),
-  `audio`, `gamepad`, `ffi` the whole C interface.
+  `reload` (watched files), `audio`, `gamepad`, `ffi` the whole C interface.
 - `shaders/`: `common.glsl` is in all of them, `cells.frag` and `letters.frag` pick the characters.
 - Generated, never read or edited: `shaders/translated.metal`, `include/glyphlight.h`.
 - `docs/GUIDE.md` for users, `docs/C_API.md` for C, `.claude/skills/` for agents: keep them true when the API changes.
