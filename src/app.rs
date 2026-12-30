@@ -57,6 +57,24 @@ impl<T: Copy + Eq + Hash> Keys<T> {
     }
 }
 
+/// What was typed since the last frame, in order, key repeat included: `Ui` alone reads it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Stroke {
+    Key {
+        key: KeyCode,
+        shift: bool,
+        repeat: bool,
+    },
+    /// 32 to 126, as the keyboard's layout gives it.
+    Char(u8),
+}
+
+/// The printable ASCII a `char_event` typed, if it is no shortcut. AltGr is Ctrl+Alt on Windows.
+fn typed(c: char, mods: KeyMods) -> Option<Stroke> {
+    let shortcut = mods.logo || mods.ctrl && !mods.alt;
+    (!shortcut && (' '..='~').contains(&c)).then_some(Stroke::Char(c as u8))
+}
+
 /// The input the flight editor takes for itself while it is open.
 #[derive(Default)]
 pub(crate) struct Input {
@@ -64,6 +82,7 @@ pub(crate) struct Input {
     pub(crate) buttons: Keys<MouseButton>,
     pub(crate) wheel: Vec2,
     pad: PadState,
+    strokes: Vec<Stroke>,
 }
 
 impl Input {
@@ -74,11 +93,13 @@ impl Input {
         buttons: &mut Keys<MouseButton>,
         wheel: &mut Vec2,
         pad: &mut PadState,
+        strokes: &mut Vec<Stroke>,
     ) {
         std::mem::swap(&mut self.keys, keys);
         std::mem::swap(&mut self.buttons, buttons);
         std::mem::swap(&mut self.wheel, wheel);
         std::mem::swap(&mut self.pad, pad);
+        std::mem::swap(&mut self.strokes, strokes);
     }
 }
 
@@ -153,6 +174,7 @@ pub struct App {
     pub closing: bool,
     pub(crate) keys: Keys<KeyCode>,
     pub(crate) buttons: Keys<MouseButton>,
+    pub(crate) strokes: Vec<Stroke>,
     pub(crate) quit: bool,
     /// Set by `gly_set_turn`: `GlyScene` has no room for `Camera::turn`.
     pub(crate) turn: f32,
@@ -204,6 +226,7 @@ impl App {
         self.keys.let_go();
         self.buttons.let_go();
         self.wheel = Vec2::ZERO;
+        self.strokes.clear();
     }
 
     /// Calls the caller's function, and lays the flight editor over what it gives.
@@ -211,7 +234,7 @@ impl App {
         let was = self.editing();
         let mut input = Input::default();
         if was {
-            input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad);
+            input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad, &mut self.strokes);
         }
         // Opened just now, `input` is empty: the key that opened it is the game's, not the editor's.
         let mut scene = frame(self);
@@ -230,7 +253,7 @@ impl App {
         let (camera, leave) = editor.step(&controls, self.dt, &game, &mut self.layers.ui);
         scene.camera = camera;
         if was {
-            input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad);
+            input.swap(&mut self.keys, &mut self.buttons, &mut self.wheel, &mut self.pad, &mut self.strokes);
         }
         if leave {
             self.editor = None;
@@ -340,6 +363,7 @@ impl EventHandler for Runner {
         app.wheel = Vec2::ZERO;
         app.keys.pressed.clear();
         app.buttons.pressed.clear();
+        app.strokes.clear();
         if app.quit {
             self.close();
             // Not `request_quit`: on X11 that waits for the next event, which may never come.
@@ -347,10 +371,15 @@ impl EventHandler for Runner {
         }
     }
 
-    fn key_down_event(&mut self, key: KeyCode, _: KeyMods, repeat: bool) {
+    fn key_down_event(&mut self, key: KeyCode, mods: KeyMods, repeat: bool) {
+        self.app.strokes.push(Stroke::Key { key, shift: mods.shift, repeat });
         if !repeat {
             self.app.keys.down(key);
         }
+    }
+
+    fn char_event(&mut self, c: char, mods: KeyMods, _: bool) {
+        self.app.strokes.extend(typed(c, mods));
     }
 
     fn key_up_event(&mut self, key: KeyCode, _: KeyMods) {
@@ -418,6 +447,7 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             closing: false,
             keys: Keys::default(),
             buttons: Keys::default(),
+            strokes: Vec::new(),
             quit: false,
             turn: 0.0,
             save_to: None,
@@ -452,15 +482,30 @@ mod tests {
         let (mut keys, mut buttons) = (Keys::default(), Keys::default());
         let mut wheel = vec2(0.0, 1.0);
         let mut pad = PadState { south: true, ..Default::default() };
+        let mut strokes = vec![Stroke::Char(b'a')];
         keys.down(KeyCode::Escape);
         buttons.down(MouseButton::Left);
         let mut input = Input::default();
-        input.swap(&mut keys, &mut buttons, &mut wheel, &mut pad);
+        input.swap(&mut keys, &mut buttons, &mut wheel, &mut pad, &mut strokes);
         assert!(keys.held.is_empty() && keys.pressed.is_empty() && buttons.held.is_empty());
-        assert!(wheel == Vec2::ZERO && !pad.south);
-        input.swap(&mut keys, &mut buttons, &mut wheel, &mut pad);
+        assert!(wheel == Vec2::ZERO && !pad.south && strokes.is_empty());
+        input.swap(&mut keys, &mut buttons, &mut wheel, &mut pad, &mut strokes);
         assert!(keys.pressed.contains(&KeyCode::Escape) && buttons.held.contains(&MouseButton::Left));
-        assert!(wheel.y == 1.0 && pad.south);
+        assert!(wheel.y == 1.0 && pad.south && strokes == [Stroke::Char(b'a')]);
+    }
+
+    #[test]
+    fn only_printable_ascii_that_is_no_shortcut_is_typed() {
+        let none = KeyMods::default();
+        for c in ['a', '~', ' '] {
+            assert_eq!(typed(c, none), Some(Stroke::Char(c as u8)));
+        }
+        for c in ['\u{8}', '\r', '\u{7f}', 'é', '\u{f700}'] {
+            assert_eq!(typed(c, none), None, "{c:?}");
+        }
+        assert_eq!(typed('a', KeyMods { ctrl: true, ..none }), None);
+        assert_eq!(typed('a', KeyMods { logo: true, ..none }), None);
+        assert_eq!(typed('@', KeyMods { ctrl: true, alt: true, ..none }), Some(Stroke::Char(b'@')));
     }
 
     #[test]

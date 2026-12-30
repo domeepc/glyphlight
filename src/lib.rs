@@ -32,6 +32,7 @@ mod sheet;
 pub mod text;
 pub mod trace;
 mod tracer;
+pub mod ui;
 mod weather;
 
 /// Compiles the program in the guide, so that it cannot go stale.
