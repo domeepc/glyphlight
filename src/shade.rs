@@ -1,7 +1,7 @@
 //! What `Look::shadows` adds to the traced light: a map of the great light of the figures' own, finer than the world's;
 //! what smoke takes of each light; and how shut in each place round the camera is, for the light that comes from all
 //! round. `common.glsl` reads all of it from below the lantern's and the lamps' maps.
-use super::trace::{Bvh, Plane, STAGE, bands, height, lantern_ray_of, reaching, sixteen};
+use super::trace::{Bvh, Plane, SHARE, STAGE, bands, gathered, height, lantern_ray_of, reaching, sixteen};
 use glam::{IVec2, IVec3, UVec2, Vec2, Vec3, ivec2, ivec3, uvec2, vec2};
 use std::time::Instant;
 
@@ -201,33 +201,54 @@ impl Shade {
         let place = |c: IVec3| (c.z as usize * AIR_SIDE + c.y as usize) * AIR_SIDE + c.x as usize;
         let (skin, filled) = (&mut self.skin, &mut self.filled);
         filled.drain(..).for_each(|c| skin[place(c)] = 0.0);
-        let mut put = |at: Vec3, area: f32| {
-            let at = at / AIR_STEP - 0.5 - first.as_vec3();
-            let (cell, part) = (at.floor().as_ivec3(), at - at.floor());
-            for i in 0..8 {
-                let corner = ivec3(i & 1, i >> 1 & 1, i >> 2);
-                let share = Vec3::select(corner.cmpeq(IVec3::ONE), part, 1.0 - part).element_product();
-                let c = cell + corner;
-                if c.cmpge(IVec3::ZERO).all() && c.cmplt(size).all() && share > 0.0 {
-                    let held = &mut skin[place(c)];
-                    if *held == 0.0 {
-                        filled.push(c);
-                    }
-                    *held += area * share;
+        // Their surface as points, by where those lie in the block.
+        let found = gathered(figures.tris(), SHARE, |tris| {
+            let mut found = Vec::new();
+            let mut put = |at: Vec3, area: f32| {
+                let at = at / AIR_STEP - 0.5 - first.as_vec3();
+                let cell = at.floor().as_ivec3();
+                if cell.cmpge(IVec3::NEG_ONE).all() && cell.cmplt(size).all() {
+                    found.push((cell, at - at.floor(), area));
+                }
+            };
+            for run in tris.chunks(4) {
+                // Neighbours that are small are one point together.
+                let corners = || run.iter().flat_map(|t| t.corners());
+                let (lo, hi) =
+                    corners().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
+                if (hi - lo).max_element() < POINT {
+                    let area = run.iter().map(|t| area(t.corners())).sum();
+                    put(corners().sum::<Vec3>() / (3 * run.len()) as f32, area);
+                } else {
+                    run.iter().for_each(|t| points(t.corners(), POINT, &mut put));
                 }
             }
-        };
-        for run in figures.tris().chunks(4) {
-            // Neighbours that are small are one point together.
-            let corners = || run.iter().flat_map(|t| t.corners());
-            let (lo, hi) = corners().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
-            if (hi - lo).max_element() < POINT {
-                let area = run.iter().map(|t| area(t.corners())).sum();
-                put(corners().sum::<Vec3>() / (3 * run.len()) as f32, area);
-            } else {
-                run.iter().for_each(|t| points(t.corners(), POINT, &mut put));
+            found
+        });
+        // Each point goes to the eight cells about it. A thread to a layer, so that no two write to one cell.
+        let mut layers: Vec<(&mut [f32], Vec<IVec3>)> = skin.chunks_mut(CELLS).map(|s| (s, Vec::new())).collect();
+        bands(&mut layers, 1, |z, layer| {
+            let (skin, filled) = &mut layer[0];
+            for &(cell, part, area) in found.iter().flatten() {
+                let up = z as i32 - cell.z;
+                if up != 0 && up != 1 {
+                    continue;
+                }
+                for i in 0..4 {
+                    let corner = ivec3(i & 1, i >> 1, up);
+                    let share = Vec3::select(corner.cmpeq(IVec3::ONE), part, 1.0 - part).element_product();
+                    let c = cell + corner;
+                    if c.cmpge(IVec3::ZERO).all() && c.cmplt(size).all() && share > 0.0 {
+                        let held = &mut skin[place(c.with_z(0))];
+                        if *held == 0.0 {
+                            filled.push(c);
+                        }
+                        *held += area * share;
+                    }
+                }
             }
-        }
+        });
+        filled.extend(layers.into_iter().flat_map(|layer| layer.1));
         let (skin, filled) = (&self.skin, &self.filled);
         const SPAN: i32 = (REACH / AIR_STEP) as i32;
         const WIDTH: usize = 2 * SPAN as usize + 1;
@@ -286,8 +307,8 @@ impl Shade {
         let first = (centre / CAST_TEXEL).floor().as_ivec2() - CAST_SIDE as i32 / 2;
         let end = first + CAST_SIDE as i32 - 1;
         let (toward, span) = (plane.toward, plane.span);
-        let (marked, side) = (&mut self.marked, IVec2::splat(TILES as i32));
-        let mut mark = |lo: Vec2, hi: Vec2| {
+        let side = IVec2::splat(TILES as i32);
+        let mark = |marked: &mut [bool], lo: Vec2, hi: Vec2| {
             let texel = |p: Vec2| (p / CAST_TEXEL).floor().as_ivec2();
             let (lo, hi) = (texel(lo).max(first), texel(hi).min(end));
             let (lo, hi) = (lo.div_euclid(IVec2::splat(TILE as i32)), hi.div_euclid(IVec2::splat(TILE as i32)));
@@ -298,9 +319,17 @@ impl Shade {
                 }
             }
         };
-        for t in figures.tris() {
-            let [a, b, c] = t.corners().map(|p| plane.at(p));
-            mark(a.min(b).min(c), a.max(b).max(c));
+        let marks = gathered(figures.tris(), SHARE, |tris| {
+            let mut marked = [false; TILES * TILES];
+            for t in tris {
+                let [a, b, c] = t.corners().map(|p| plane.at(p));
+                mark(&mut marked, a.min(b).min(c), a.max(b).max(c));
+            }
+            marked
+        });
+        let marked = &mut self.marked;
+        for some in marks {
+            marked.iter_mut().zip(some).for_each(|(all, one)| *all |= one);
         }
         let unit = toward.normalize();
         // The ellipse in which a ball of smoke stands before the light, by where it lies on the ground.
@@ -308,7 +337,7 @@ impl Shade {
             .iter()
             .map(|&(at, r, dense)| {
                 let ground = plane.at(at);
-                mark(ground - r / unit.z, ground + r / unit.z);
+                mark(marked, ground - r / unit.z, ground + r / unit.z);
                 (ground, r, dense, at.z)
             })
             .collect();

@@ -116,21 +116,30 @@ pub struct Glow<'a> {
 pub struct Shadowers(BTreeMap<[i32; 2], (u64, Vec2, Vec2)>);
 
 impl Shadowers {
-    /// Takes the figures of this trace, and gives the rectangles of ground where they differ from the last one's.
-    pub fn stir<'a>(&mut self, tris: impl IntoIterator<Item = &'a Tri>) -> Vec<(Vec2, Vec2)> {
-        let mut now = BTreeMap::<[i32; 2], (u64, Vec2, Vec2)>::new();
-        for t in tris {
-            let [a, b, c] = t.corners();
-            let hash = [a, b, c]
-                .iter()
-                .flat_map(|v| v.to_array())
-                .fold(0xcbf2_9ce4_8422_2325, |h: u64, x| (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3));
-            let at = ((a + b + c).truncate() / (3.0 * CELL)).floor().as_ivec2().to_array();
-            let cell = now.entry(at).or_insert((0, Vec2::INFINITY, Vec2::NEG_INFINITY));
-            // Summed, so that the order of the triangles does not count.
-            cell.0 = cell.0.wrapping_add(hash);
-            cell.1 = cell.1.min(a.min(b).min(c).truncate());
-            cell.2 = cell.2.max(a.max(b).max(c).truncate());
+    /// Takes the figures of this trace, and gives the rectangles of ground where they differ from the last one's. Those
+    /// that glow do not count.
+    pub fn stir(&mut self, tris: &[Tri]) -> Vec<(Vec2, Vec2)> {
+        // Summed, so that the order of the triangles does not count.
+        let join = |cell: &mut (u64, Vec2, Vec2), (hash, lo, hi): (u64, Vec2, Vec2)| {
+            *cell = (cell.0.wrapping_add(hash), cell.1.min(lo), cell.2.max(hi));
+        };
+        const NONE: (u64, Vec2, Vec2) = (0, Vec2::INFINITY, Vec2::NEG_INFINITY);
+        let shares = trace::gathered(tris, trace::SHARE, |tris| {
+            let mut now = BTreeMap::<[i32; 2], (u64, Vec2, Vec2)>::new();
+            for t in tris.iter().filter(|t| !t.glows()) {
+                let [a, b, c] = t.corners();
+                let hash = [a, b, c].iter().flat_map(|v| v.to_array()).fold(0xcbf2_9ce4_8422_2325, |h: u64, x| {
+                    (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3)
+                });
+                let at = ((a + b + c).truncate() / (3.0 * CELL)).floor().as_ivec2().to_array();
+                let (lo, hi) = (a.min(b).min(c).truncate(), a.max(b).max(c).truncate());
+                join(now.entry(at).or_insert(NONE), (hash, lo, hi));
+            }
+            now
+        });
+        let mut now = BTreeMap::new();
+        for (at, cell) in shares.into_iter().flatten() {
+            join(now.entry(at).or_insert(NONE), cell);
         }
         let was = std::mem::replace(&mut self.0, now);
         let differing = |from: &BTreeMap<[i32; 2], (u64, Vec2, Vec2)>, to: &BTreeMap<_, (u64, Vec2, Vec2)>| {
