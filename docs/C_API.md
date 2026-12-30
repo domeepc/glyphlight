@@ -94,6 +94,7 @@ ids are 64 bits wide.
 - You free what a `_new` function returns, once, with its `_free`. Freeing NULL does nothing.
 - Never free a sound or a physics world twice. This is not checked.
 - A `GlyFlight *` is yours from `gly_flight_load` until `gly_flight_free`. A freed one is refused.
+- A `GlySaves *` is yours from `gly_saves_new` until `gly_saves_free`. A freed one is refused.
 - `GlyApp *` and the batches of `gly_layer` are borrowed. They are good only inside the callback. Never free a layer.
 - Everything you pass in is copied. You may free or change it right after the call.
 
@@ -102,6 +103,7 @@ ids are 64 bits wide.
 - Call `gly_run` once in a program. On macOS call it from the main thread.
 - Use a `GlyApp *` only inside the callback, on the thread that runs it.
 - Batches, sounds, physics worlds and nets may be used on any thread, but by one thread at a time.
+- A `GlySaves` may be used on any thread, by one thread at a time a handle.
 - Callbacks must not throw or `longjmp`.
 
 ## Functions
@@ -290,6 +292,11 @@ ids are 64 bits wide.
 |  | `gly_inputs_push` | Adds one and gives its number |
 |  | `gly_inputs_confirm` | Lets go of those up to a number |
 |  | `gly_inputs_get` | One of those left, to do again |
+| Saves | `gly_saves_new` | A game's saves, in the system's folder or one of its own |
+|  | `gly_saves_free` | Frees it |
+|  | `gly_saves_write` | Saves a slot and keeps the old save as the backup |
+|  | `gly_saves_read` | The save of a slot, or its backup |
+|  | `gly_saves_list` | The slots written, newest first |
 
 A `GlyRig` and its `GlyPose`s are handles of their own kinds: each call checks that they are live, of the right
 kind, and that the pose has a transform for every bone of the rig. Loading takes the bytes of a `.glb` file, not a
@@ -341,12 +348,31 @@ gly_net_send(net, 1, state, state_len, GLY_SEND_ONCE);
 gly_net_flush(net);
 ```
 
+## Saves
+
+The rules, the folders and the limits are in [the guide](GUIDE.md#saving). The bytes are yours: give them a version, and
+check them when they come back. The `bytes` of a `GlySave` are borrowed from the `GlySaves`: they are good until the next
+`gly_saves_read` or `gly_saves_free` with it, and writing does not change them.
+
+```c
+GlySaves *saves = gly_saves_new("The Wood", NULL); /* NULL: the system's folder */
+GlySave save;
+uint32_t found = gly_saves_read(saves, "slot-1", &save);
+if (found == GLY_SAVE_READ_REFUSED) { /* say so, and do not start afresh over it */ }
+if (found >= GLY_SAVE_READ_NEWEST && save.version == 1) { /* parse save.len of save.bytes */ }
+gly_saves_write(saves, "slot-1", 1, state, state_len); /* when input.closing, and now and then */
+GlySlot slots[8];
+size_t count = gly_saves_list(saves, slots, 8); /* how many there are, newest first */
+gly_saves_free(saves);
+```
+
 ## Failure
 
 Bad input never crashes. The call does nothing, writes one line to stderr and returns `false`, `NULL`, 0,
 `GLY_NO_BODY` or `GLY_NO_JOINT`. `gly_ray_cast`, `gly_next_contact`, `gly_net_next`,
 `gly_track_step` and `gly_inputs_get` also return `false`, silently, when there is nothing to report, and so do
-`gly_net_send` and `gly_net_remove` for a peer that is gone.
+`gly_net_send` and `gly_net_remove` for a peer that is gone. So is `GLY_SAVE_READ_NONE`, of a slot never written; the
+failure value of `gly_saves_read` is `GLY_SAVE_READ_REFUSED`, 0.
 
 Refused input includes:
 
@@ -377,6 +403,7 @@ Refused input includes:
   100, a slider with `low` not below `high` or a `step` below 0, a style's size outside 4 to 200 or colour outside 0 to 16
 - a `gly_ui_text` buffer with no NUL within `capacity`, a capacity outside 1 to 65536, or text that is not UTF-8 (which
   is left as it is); a widget outside a panel, or an end without its begin
+- a slot or a game name that is not one, an empty save folder, a save over 64 MiB
 
 A scene with bad numbers is replaced by a plain view of the origin.
 

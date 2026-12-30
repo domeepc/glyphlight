@@ -2,8 +2,8 @@
 name: glyphlight-game
 description: >
   Makes a game with the Glyphlight engine: opening the window with app::run, the frame loop, keyboard,
-  mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, multiplayer, saving frames
-  and the C interface. Start here; it says which other Glyphlight skill to load. Use for "make a game
+  mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, multiplayer, saving games
+  and frames and the C interface. Start here; it says which other Glyphlight skill to load. Use for "make a game
   with glyphlight", "move the player", "follow camera", "add a menu", "settings screen", "add sound", "call it from C or Python". Not for
   lighting and the look (glyphlight-visuals), bodies and cloth (glyphlight-physics) or changing the
   engine itself (glyphlight-engine).
@@ -26,7 +26,7 @@ frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bod
 ## Workflow
 
 1. **Inspect.** Read the engine version in `Cargo.lock`, the game's frame function and `examples/demo.rs`.
-2. **Place the work.** One-time setup goes under `app.frame == 0`, saving under `app.closing`, the rest runs
+2. **Place the work.** One-time setup goes under `app.frame == 0`, `save::Saves` under `app.closing`, the rest runs
    each frame: input, simulation, fill `app.layers`, return a `Scene`.
 3. **Choose the world path.** `load_world` for a world that fits, `Renderer::add` / `remove` for one that does
    not. Guide: "What to draw where" and "A world too large to load at once".
@@ -34,7 +34,7 @@ frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bod
    `magick a.ppm a.png` and look, once wide and once narrow (such as 560x900). A pass shows the player, the
    ground and the words on screen. Ask the user to play and report how input and sound feel.
 
-Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Games for several players", "Sound".
+Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Games for several players", "Saving", "Sound".
 
 For friends over the network start from `examples/coop.rs`: the host decides, a guest moves its own figure at once
 (`net::Inputs`), others are smoothed (`net::Track`), and every message that arrives is checked. Try it with `Net::worsen`.
@@ -119,7 +119,10 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
   wall-clock time.
 - **No sound and no error to handle** → no audio device; the engine prints a line and runs silent. One-shots
   past 32 at once are dropped, and loops are silent until `set_loop` raises them.
-- **Progress lost on close** → nothing saved in the last call → save when `app.closing` is set.
+- **Progress lost on close** → nothing saved in the last call → `Saves::write` (C: `gly_saves_write`) when `app.closing`
+  is set, and now and then before.
+- **A broken save is wiped** → `Err` of `Saves::read` taken for `None` → `Err` is not `None`: never start afresh over it
+  silently.
 - **A PlayStation or Switch pad does nothing on Windows** → only XInput is read there → keep a keyboard path.
 
 ## Related skills
