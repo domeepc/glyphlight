@@ -463,6 +463,12 @@ fn menus(app: &mut App, ui: &mut Ui, page: &mut Page, volume: &mut f32) {
 }
 ```
 
+With a window loop of your own, without `App`, fill a `ui::Controls` from your events and call `ui.start(&controls)`,
+the panels, then `ui.finish(&mut batch)`. A game that draws its menus itself keeps the `Ui` for what it does: it hangs
+its panel where it wants with `panel_at`, hands `finish` a batch it throws away, and paints at `ui.widgets()`, which
+says where each widget lies, which one has the focus and where a slider's track is. `ui.focus(n)` moves the focus, for
+a page that remembers its row.
+
 The widgets are `label`, `button`, `checkbox`, `slider`, `list` and `text`. In a panel they stand one below the other;
 `row(n, ..)` puts them side by side in `n` cells of one width, and `column` stacks several in one cell. A panel is as
 many characters wide as you say and as high as what is in it. `place` is 0 to 1 of the window, y up: (0, 0) is the bottom

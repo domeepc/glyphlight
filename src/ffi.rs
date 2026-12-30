@@ -27,7 +27,7 @@ use crate::renderer::{
 use crate::rig::{Place, Pose, Rig, Transform};
 use crate::save::{self, Saves};
 use crate::text::{self, Face};
-use crate::ui::{Given, Part, Style, Ui};
+use crate::ui::{Controls, Part, Style, Ui};
 use glam::{Quat, Vec2, Vec3, ivec2, vec2, vec3};
 use miniquad::MouseButton;
 use std::collections::BTreeSet;
@@ -1653,7 +1653,7 @@ pub unsafe extern "C" fn gly_ui_begin(app: *mut App) -> bool {
     done("gly_ui_begin", || {
         let app = some(app)?;
         unsafe {
-            let given = Given {
+            let given = Controls {
                 frame: (*app).frame,
                 dt: (*app).dt,
                 screen: (*app).screen,
@@ -4685,7 +4685,7 @@ mod tests {
             frame += 1;
             let screen = vec2(1280.0, 720.0);
             let pad = PadState::default();
-            ui.start(&Given {
+            ui.start(&Controls {
                 frame,
                 dt: 0.02,
                 screen,
