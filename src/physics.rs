@@ -2,22 +2,25 @@
 //!
 //! Scene queries (`ray_cast`, `move_character`) see the world as of the last `step`: a body added or moved since
 //! is not found there until the next one, and before the first step nothing is.
-//! shortcut: bodies are not interpolated between steps, so motion can judder above 60 Hz.
+//! `transform` and `draw_cloth` give the last step's state, which judders above 60 Hz; `smooth_transform` and
+//! `draw_cloth_smooth` blend the last two steps by the time left over, and so lag up to a step behind.
 use crate::mesh::{Batch, Material};
 use glam::{Quat, Vec3};
 use rapier3d::control::KinematicCharacterController;
 use rapier3d::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
 
 /// Seconds of one simulation step.
 pub const STEP: f32 = 1.0 / 60.0;
 /// A stall is not caught up with beyond this.
 const BACKLOG: f32 = 0.25;
-/// Contacts kept for a caller who does not read them; the oldest go first.
+/// Contacts, and visits, kept for a caller who does not read them; the oldest go first.
 const CONTACTS: usize = 1024;
 /// The most a cloth stands off what it lies on, and half of what two keep between them.
 const THICK: f32 = 0.0625;
+/// The `user_data` of a zone's collider, which tells it from a sensor a game put into `world` itself.
+const ZONE: u128 = u128::from_le_bytes(*b"glyphlight zone\0");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyId(pub u64);
@@ -164,6 +167,14 @@ pub struct Contact {
     pub started: bool,
 }
 
+/// A body began or stopped being inside a zone.
+#[derive(Clone, Copy, Debug)]
+pub struct Visit {
+    pub zone: BodyId,
+    pub body: BodyId,
+    pub entered: bool,
+}
+
 /// A rectangle of cloth to be added, flat as given: `cols` x `rows` points joined into a sheet. Its points are named by
 /// column, counted along `across`, and row, counted along `down`. It drapes over bodies and shoves them, but passes
 /// through itself.
@@ -212,9 +223,37 @@ fn pose(position: Vec3, rotation: Quat) -> Pose {
     Pose::from_parts(there(position), Rotation::from_array(rotation.to_array()))
 }
 
+fn collider_shape(shape: Shape) -> SharedShape {
+    match shape {
+        Shape::Ball(radius) => SharedShape::ball(radius),
+        Shape::Block(half) => SharedShape::cuboid(half.x, half.y, half.z),
+        Shape::Capsule { half, radius } => SharedShape::capsule_z(half, radius),
+    }
+}
+
+fn zone(collider: &Collider) -> bool {
+    collider.user_data == ZONE && collider.is_sensor()
+}
+
+fn positions(sheet: &SoftBody) -> Vec<Vec3> {
+    sheet.particle_positions().map(back).collect()
+}
+
+/// Both sides of a cloth of these points.
+fn model(points: &[Vec3], cols: usize, out: &mut Batch, color: Vec3, material: Material) {
+    let normals = normals(points, cols);
+    // Two sheets a hair apart: nothing culls, so the nearer one, lit for its own side, hides the other.
+    for side in [1.0, -1.0] {
+        let base = out.vertices.len();
+        for (&at, &normal) in points.iter().zip(&normals) {
+            out.vertex(at + normal * side * 0.01, normal * side, color, material);
+        }
+        out.stitch(base, normals.len() / cols, cols);
+    }
+}
+
 /// The unit normal at every point of a cloth, from its neighbours in the grid.
-fn normals(sheet: &SoftBody, cols: usize) -> Vec<Vec3> {
-    let points: Vec<Vec3> = sheet.particle_positions().map(back).collect();
+fn normals(points: &[Vec3], cols: usize) -> Vec<Vec3> {
     let rows = points.len() / cols;
     (0..points.len())
         .map(|i| {
@@ -249,6 +288,10 @@ pub struct Physics {
     /// The body, of no shape, that joints to the world hang on; made when first wanted.
     anchor: Option<RigidBodyHandle>,
     contacts: VecDeque<Contact>,
+    visits: VecDeque<Visit>,
+    /// Where bodies that can move, and cloths' points, were before the last step.
+    poses: HashMap<RigidBodyHandle, Pose>,
+    points: HashMap<RigidBodyHandle, Vec<Vec3>>,
 }
 
 impl Physics {
@@ -258,7 +301,16 @@ impl Physics {
         world.integration_parameters.dt = STEP;
         // Or two cloths that were once pulled into one another stay so: rapier only lets go of them there.
         world.integration_parameters.soft_bodies.recovery.crossing_repulsion = true;
-        Self { world, wind: Vec3::ZERO, backlog: 0.0, anchor: None, contacts: VecDeque::new() }
+        Self {
+            world,
+            wind: Vec3::ZERO,
+            backlog: 0.0,
+            anchor: None,
+            contacts: VecDeque::new(),
+            visits: VecDeque::new(),
+            poses: HashMap::new(),
+            points: HashMap::new(),
+        }
     }
 
     /// Lets `dt` seconds pass, in whole steps of `STEP`; what is left over is kept for next time.
@@ -267,8 +319,30 @@ impl Physics {
         // The slack keeps rounding from losing a step.
         while self.backlog >= STEP - 1e-5 {
             self.backlog -= STEP;
+            // Only the last step is blended from.
+            if self.backlog < STEP - 1e-5 {
+                self.note();
+            }
             self.advance();
         }
+    }
+
+    fn note(&mut self) {
+        self.poses.clear();
+        self.points.clear();
+        // A kinematic body may be asleep and yet be sent somewhere by this step.
+        let moving = self.world.bodies.iter().filter(|(_, b)| b.is_kinematic() || !(b.is_fixed() || b.is_sleeping()));
+        self.poses.extend(moving.map(|(handle, b)| (handle, *b.position())));
+        for (_, sheet) in self.world.soft_bodies.iter() {
+            if sheet.user_data != 0 && !sheet.is_sleeping() {
+                self.points.insert(sheet.root_body(), positions(sheet));
+            }
+        }
+    }
+
+    /// How far from the noted state to the present one the time left over reaches.
+    fn blend(&self) -> f32 {
+        (self.backlog / STEP).clamp(0.0, 1.0)
     }
 
     /// The air drags on cloth, mostly across its face. Without that, even in still air, a hung cloth never comes
@@ -281,7 +355,7 @@ impl Physics {
             }
             // Capped at 1, or the drag on a light cloth would overshoot the air and blow up.
             let drag = (1.2 * STEP / weight(sheet)).min(1.0);
-            for (i, normal) in normals(sheet, columns(sheet)).into_iter().enumerate() {
+            for (i, normal) in normals(&positions(sheet), columns(sheet)).into_iter().enumerate() {
                 let past = wind - back(sheet.particle_velocity(i));
                 let push = (normal * past.dot(normal) * 0.9 + past * 0.1) * drag;
                 let mass = sheet.particles()[i].mass();
@@ -311,17 +385,67 @@ impl Physics {
         let events = ChannelEventCollector::new(collisions, channel().0, channel().0);
         self.world.step_with_events(&(), &events);
         for event in inbox.try_iter() {
-            let body = |c: ColliderHandle| self.world.colliders.get(c)?.parent().map(BodyId::of);
-            let (Some(a), Some(b)) = (body(event.collider1()), body(event.collider2())) else { continue };
-            if self.contacts.len() == CONTACTS {
-                self.contacts.pop_front();
+            let found = |c: ColliderHandle| self.world.colliders.get(c);
+            let (Some(one), Some(two)) = (found(event.collider1()), found(event.collider2())) else { continue };
+            let (Some(a), Some(b)) = (one.parent(), two.parent()) else { continue };
+            if zone(one) || zone(two) {
+                let (at, other, collider) = if zone(one) { (a, b, two) } else { (b, a, one) };
+                if let Some(visit) = self.visit(at, other, collider, event.started()) {
+                    queue(&mut self.visits, visit);
+                }
+            } else {
+                queue(&mut self.contacts, Contact { a: BodyId::of(a), b: BodyId::of(b), started: event.started() });
             }
-            self.contacts.push_back(Contact { a, b, started: event.started() });
         }
+    }
+
+    /// `None` for scenery and other zones, which are no visitors.
+    fn visit(&self, at: RigidBodyHandle, body: RigidBodyHandle, of: &Collider, entered: bool) -> Option<Visit> {
+        let visitor = !zone(of) && !self.world.bodies.get(body)?.is_fixed();
+        visitor.then(|| Visit { zone: BodyId::of(at), body: BodyId::of(body), entered })
     }
 
     pub fn next_contact(&mut self) -> Option<Contact> {
         self.contacts.pop_front()
+    }
+
+    pub fn next_visit(&mut self) -> Option<Visit> {
+        self.visits.pop_front()
+    }
+
+    /// A place that bodies pass through, which tells through `next_visit` of each that enters or leaves it: every
+    /// one that can move, and cloth. It makes no contacts, and rays and walkers pass it by. It is kinematic, so
+    /// `move_to`, `set_transform`, `set_layers` and `remove` work on it.
+    pub fn add_zone(&mut self, shape: Shape, position: Vec3, rotation: Quat) -> BodyId {
+        let builder = RigidBodyBuilder::kinematic_position_based().pose(pose(position, rotation));
+        let collider = touchy(ColliderBuilder::new(collider_shape(shape))).sensor(true).user_data(ZONE);
+        BodyId::of(self.world.insert(builder, collider).0)
+    }
+
+    /// Puts a body, a cloth or a zone into the layers `is`, a bit each, and lets it meet only what is in `meets`.
+    /// Two things meet if each is something the other meets; all begin in every layer, meeting every one. A
+    /// walker passes what he does not meet.
+    pub fn set_layers(&mut self, body: BodyId, is: u32, meets: u32) -> bool {
+        let handle = body.handle();
+        let Some(found) = self.world.bodies.get(handle) else { return false };
+        let (own, sheet) = (found.colliders().to_vec(), found.soft_body());
+        let groups = InteractionGroups::new(is.into(), meets.into(), InteractionTestMode::And);
+        // What lies asleep on it, or it on, must notice.
+        let mut wake = vec![handle];
+        for collider in own {
+            for pair in self.world.narrow_phase.contact_pairs_with(collider) {
+                let other = if pair.collider1 == collider { pair.collider2 } else { pair.collider1 };
+                wake.extend(self.world.colliders.get(other).and_then(|c| c.parent()));
+            }
+            self.world.colliders[collider].set_collision_groups(groups);
+        }
+        for body in wake {
+            self.world.islands.wake_up(&mut self.world.bodies, body, true);
+        }
+        if let Some(sheet) = sheet.and_then(|s| self.world.soft_bodies.get_mut(s)) {
+            sheet.wake_up();
+        }
+        true
     }
 
     pub fn add(&mut self, body: &Body) -> BodyId {
@@ -330,11 +454,7 @@ impl Physics {
             BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
             BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
         };
-        let collider = match body.shape {
-            Shape::Ball(radius) => ColliderBuilder::ball(radius),
-            Shape::Block(half) => ColliderBuilder::cuboid(half.x, half.y, half.z),
-            Shape::Capsule { half, radius } => ColliderBuilder::capsule_z(half, radius),
-        };
+        let collider = ColliderBuilder::new(collider_shape(body.shape));
         let collider = touchy(collider).density(body.density).friction(body.friction).restitution(body.restitution);
         BodyId::of(self.world.insert(builder.pose(pose(body.position, body.rotation)), collider).0)
     }
@@ -437,16 +557,20 @@ impl Physics {
     /// Models a cloth into `out` as it now is, both of its sides.
     pub fn draw_cloth(&self, cloth: BodyId, out: &mut Batch, color: Vec3, material: Material) -> bool {
         let Some((_, sheet)) = self.sheet(cloth) else { return false };
-        let cols = columns(sheet);
-        let normals = normals(sheet, cols);
-        // Two sheets a hair apart: nothing culls, so the nearer one, lit for its own side, hides the other.
-        for side in [1.0, -1.0] {
-            let base = out.vertices.len();
-            for (at, &normal) in sheet.particle_positions().zip(&normals) {
-                out.vertex(back(at) + normal * side * 0.01, normal * side, color, material);
+        model(&positions(sheet), columns(sheet), out, color, material);
+        true
+    }
+
+    /// `draw_cloth`, blended between the last two steps as `smooth_transform` is.
+    pub fn draw_cloth_smooth(&self, cloth: BodyId, out: &mut Batch, color: Vec3, material: Material) -> bool {
+        let Some((_, sheet)) = self.sheet(cloth) else { return false };
+        let mut points = positions(sheet);
+        if let Some(noted) = self.points.get(&cloth.handle()) {
+            for (now, was) in points.iter_mut().zip(noted) {
+                *now = was.lerp(*now, self.blend());
             }
-            out.stitch(base, normals.len() / cols, cols);
         }
+        model(&points, columns(sheet), out, color, material);
         true
     }
 
@@ -534,12 +658,45 @@ impl Physics {
 
     /// False if there is no such body, as with all that follows.
     pub fn remove(&mut self, body: BodyId) -> bool {
+        self.leave(body.handle());
+        self.poses.remove(&body.handle());
+        self.points.remove(&body.handle());
         self.world.remove_body(body.handle()).is_some()
+    }
+
+    /// The visits that end with a body or a zone: rapier's own word of it comes when the collider is already gone.
+    fn leave(&mut self, body: RigidBodyHandle) {
+        let Some(found) = self.world.bodies.get(body) else { return };
+        for &collider in found.colliders() {
+            for (one, two, inside) in self.world.narrow_phase.intersection_pairs_with(collider) {
+                let other = if one == collider { two } else { one };
+                let both = (self.world.colliders.get(collider), self.world.colliders.get(other));
+                let (true, (Some(own), Some(met))) = (inside, both) else { continue };
+                let Some(parent) = met.parent() else { continue };
+                let visit = match () {
+                    () if zone(own) => self.visit(body, parent, met, false),
+                    () if zone(met) => self.visit(parent, body, own, false),
+                    () => None,
+                };
+                if let Some(visit) = visit {
+                    queue(&mut self.visits, visit);
+                }
+            }
+        }
     }
 
     pub fn transform(&self, body: BodyId) -> Option<(Vec3, Quat)> {
         let pose = self.world.bodies.get(body.handle())?.position();
         Some((back(pose.translation), Quat::from_array(pose.rotation.to_array())))
+    }
+
+    /// `transform`, blended between the last two steps by the time left over, so that motion does not judder above
+    /// 60 Hz.
+    pub fn smooth_transform(&self, body: BodyId) -> Option<(Vec3, Quat)> {
+        let (position, rotation) = self.transform(body)?;
+        let Some(was) = self.poses.get(&body.handle()) else { return Some((position, rotation)) };
+        let (at, turned) = (back(was.translation), Quat::from_array(was.rotation.to_array()));
+        Some((at.lerp(position, self.blend()), turned.slerp(rotation, self.blend())))
     }
 
     pub fn kind(&self, body: BodyId) -> Option<BodyKind> {
@@ -558,6 +715,8 @@ impl Physics {
 
     /// Puts it there at once, pushing nothing on the way.
     pub fn set_transform(&mut self, body: BodyId, position: Vec3, rotation: Quat) -> bool {
+        // Or it would be seen to glide there.
+        self.poses.remove(&body.handle());
         self.body(body).map(|b| b.set_position(pose(position, rotation), true)).is_some()
     }
 
@@ -580,18 +739,19 @@ impl Physics {
 
     /// Walks a kinematic body `by`, sliding along what it cannot pass and shoving what it can. It climbs no
     /// steps and feels no gravity but what is in `by`. Cloth does not stop it, but is pushed aside by the step.
-    /// Returns whether it stands on something; `None` if there is no such body, it is a cloth or it has no shape.
+    /// Returns whether it stands on something; `None` if there is no such body, it is a cloth or a zone, or it has
+    /// no shape.
     pub fn move_character(&mut self, body: BodyId, by: Vec3, dt: f32) -> Option<bool> {
         let handle = body.handle();
         let found = self.world.bodies.get(handle).filter(|b| !b.is_soft_frame())?;
         // Not from where it is: moves made since the last step would be lost.
         let from = *found.next_position();
-        let collider = self.world.colliders.get(*found.colliders().first()?)?;
-        let (shape, mass) = (collider.shared_shape().clone(), collider.mass());
+        let collider = self.world.colliders.get(*found.colliders().first()?).filter(|c| !zone(c))?;
+        let (shape, mass, groups) = (collider.shared_shape().clone(), collider.mass(), collider.collision_groups());
         let controller = KinematicCharacterController { up: there(Vec3::Z), ..Default::default() };
         // Or a walker would be stopped by his own cape.
-        let solid = |_: ColliderHandle, c: &Collider| c.deformable_mesh_ref().is_none();
-        let filter = QueryFilter::default().exclude_rigid_body(handle).predicate(&solid);
+        let solid = |_: ColliderHandle, c: &Collider| c.deformable_mesh_ref().is_none() && !zone(c);
+        let filter = QueryFilter::default().exclude_rigid_body(handle).groups(groups).predicate(&solid);
         let mut hits = Vec::new();
         let queries = self.world.query_pipeline_with_filter(filter);
         let moved = controller.move_shape(dt, &queries, &*shape, &from, there(by), |hit| hits.push(hit));
@@ -611,11 +771,50 @@ impl Physics {
 
     /// The first body along `direction` within `max` units. A ray starting inside one hits it at 0.
     pub fn ray_cast(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<Hit> {
+        self.ray(origin, direction, max, &|_, c| !zone(c))
+    }
+
+    /// `ray_cast`, seeing only what is in one of the layers `meets`; what those things meet does not count.
+    pub fn ray_cast_layers(&self, origin: Vec3, direction: Vec3, max: f32, meets: u32) -> Option<Hit> {
+        self.ray(origin, direction, max, &|_, c| !zone(c) && c.collision_groups().memberships.bits() & meets != 0)
+    }
+
+    fn ray(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max: f32,
+        seen: &dyn Fn(ColliderHandle, &Collider) -> bool,
+    ) -> Option<Hit> {
         let ray = Ray::new(there(origin), there(direction.try_normalize()?));
-        let (collider, hit) = self.world.cast_ray_and_get_normal(&ray, max, true, QueryFilter::default())?;
+        let filter = QueryFilter::default().predicate(&seen);
+        let (collider, hit) = self.world.cast_ray_and_get_normal(&ray, max, true, filter)?;
         let body = BodyId::of(self.world.colliders.get(collider)?.parent()?);
         Some(Hit { body, distance: hit.time_of_impact, normal: back(hit.normal) })
     }
+
+    /// The bodies in one of the layers `meets` that `shape` there would overlap, as of the last step, sorted by id;
+    /// zones are not among them. A mesh counts by its surface: a shape wholly inside it misses.
+    pub fn overlapping(&self, shape: Shape, position: Vec3, rotation: Quat, meets: u32) -> Vec<BodyId> {
+        let seen = |_: ColliderHandle, c: &Collider| !zone(c) && c.collision_groups().memberships.bits() & meets != 0;
+        let filter = QueryFilter::default().predicate(&seen);
+        let shape = collider_shape(shape);
+        let mut found: Vec<BodyId> = self
+            .world
+            .intersect_shape(pose(position, rotation), &*shape, filter)
+            .filter_map(|(_, c)| c.parent().map(BodyId::of))
+            .collect();
+        found.sort_by_key(|b| b.0);
+        found.dedup();
+        found
+    }
+}
+
+fn queue<T>(queue: &mut VecDeque<T>, item: T) {
+    if queue.len() == CONTACTS {
+        queue.pop_front();
+    }
+    queue.push_back(item);
 }
 
 #[cfg(test)]
@@ -1050,6 +1249,196 @@ mod tests {
         let ball = physics.add(&Body::default());
         let again = physics.join(&Joint { body: ball, ..good }).unwrap();
         assert!(again != hinge && again != fixed && !physics.unjoin(hinge) && physics.unjoin(again));
+    }
+
+    fn visits(physics: &mut Physics) -> Vec<(BodyId, BodyId, bool)> {
+        std::iter::from_fn(|| physics.next_visit()).map(|v| (v.zone, v.body, v.entered)).collect()
+    }
+
+    fn zone_at(physics: &mut Physics, position: Vec3, half: f32) -> BodyId {
+        physics.add_zone(Shape::Block(Vec3::splat(half)), position, Quat::IDENTITY)
+    }
+
+    #[test]
+    fn a_zone_tells_of_each_who_passes_and_touches_nothing() {
+        let fall = |zoned: bool| {
+            let mut physics = Physics::new(DOWN);
+            let ground = floor(&mut physics);
+            let ball = physics.add(&Body { position: vec3(5.0, 5.0, 6.0), restitution: 0.3, ..Default::default() });
+            // In the air, and one on the ground that also holds floor and the other zone.
+            let zones =
+                zoned.then(|| [(3.0, 0.5), (0.0, 1.5)].map(|(z, h)| zone_at(&mut physics, vec3(5.0, 5.0, z), h)));
+            let mut path = Vec::new();
+            for _ in 0..240 {
+                physics.step(STEP);
+                path.push(physics.transform(ball).unwrap());
+            }
+            (physics, ball, ground, zones, path)
+        };
+        let (mut physics, ball, ground, zones, path) = fall(true);
+        let [high, low] = zones.unwrap();
+        let (mut bare, .., alone) = fall(false);
+        assert_eq!(path, alone);
+        assert_eq!(visits(&mut physics), [(high, ball, true), (high, ball, false), (low, ball, true)]);
+        let contacts =
+            |p: &mut Physics| std::iter::from_fn(|| p.next_contact()).map(|c| (c.a, c.b)).collect::<Vec<_>>();
+        assert_eq!(contacts(&mut physics), contacts(&mut bare));
+        // Rays, shapes and walkers pass it by.
+        assert_eq!(physics.ray_cast(vec3(5.0, 5.0, 9.0), Vec3::NEG_Z, 20.0).unwrap().body, ball);
+        assert!(physics.overlapping(Shape::Ball(0.2), vec3(5.0, 5.0, 3.0), Quat::IDENTITY, u32::MAX).is_empty());
+        assert!(physics.move_character(high, Vec3::X, STEP).is_none());
+
+        // Removed with the body inside, then nothing more.
+        assert!(physics.remove(ball));
+        assert_eq!(visits(&mut physics), [(low, ball, false)]);
+        physics.step(STEP);
+        assert!(visits(&mut physics).is_empty() && physics.next_contact().is_none());
+
+        // Moved onto a sleeping body, and removed with it inside.
+        let other = physics.add(&Body { position: vec3(12.0, 12.0, 0.5), ..Default::default() });
+        run(&mut physics, 4.0);
+        assert!(physics.world.bodies[other.handle()].is_sleeping() && visits(&mut physics).is_empty());
+        assert!(physics.move_to(high, vec3(12.0, 12.0, 0.5)));
+        run(&mut physics, 0.1);
+        assert_eq!(visits(&mut physics), [(high, other, true)]);
+        assert!(physics.set_transform(high, vec3(2.0, 2.0, 9.0), Quat::IDENTITY));
+        physics.step(STEP);
+        assert_eq!(visits(&mut physics), [(high, other, false)]);
+        assert!(physics.set_transform(high, vec3(12.0, 12.0, 0.5), Quat::IDENTITY));
+        physics.step(STEP);
+        assert_eq!(visits(&mut physics), [(high, other, true)]);
+        assert!(physics.remove(high));
+        assert_eq!(visits(&mut physics), [(high, other, false)]);
+        physics.step(STEP);
+        assert!(visits(&mut physics).is_empty() && physics.remove(ground));
+    }
+
+    #[test]
+    fn zones_and_shapes_notice_cloth_and_layers_part_it() {
+        let mut physics = Physics::new(DOWN);
+        let ground = floor(&mut physics);
+        let area = zone_at(&mut physics, vec3(5.5, 5.5, 0.0), 1.0);
+        let cloth = square(&mut physics, vec3(5.0, 5.0, 2.0), Vec3::Y);
+        run(&mut physics, 3.0);
+        assert_eq!(visits(&mut physics), [(area, cloth, true)]);
+        let found = physics.overlapping(Shape::Ball(0.3), vec3(5.5, 5.5, 0.0), Quat::IDENTITY, u32::MAX);
+        assert_eq!(found, [ground, cloth]);
+        assert!(physics.remove(cloth));
+        assert_eq!(visits(&mut physics), [(area, cloth, false)]);
+
+        // Lying asleep on the floor, then no longer of one layer with it.
+        let cloth = square(&mut physics, vec3(9.0, 9.0, 0.2), Vec3::Y);
+        run(&mut physics, 6.0);
+        assert!(asleep(&physics, cloth));
+        assert!(physics.set_layers(cloth, 2, 2) && physics.set_layers(ground, 1, 1));
+        run(&mut physics, 1.0);
+        assert!(points(&physics, cloth).iter().all(|p| p.z < -1.0));
+
+        // Two cloths of layers apart fall through one another.
+        let [low, high] = [1.0, 2.0].map(|z| square(&mut physics, vec3(2.0, 2.0, z), Vec3::Y));
+        assert!(physics.set_layers(low, 4, 4) && physics.set_layers(high, 8, 8));
+        for col in [0, 8] {
+            assert!(physics.hold(low, col, 0, None) && physics.hold(low, col, 8, None));
+        }
+        run(&mut physics, 3.0);
+        assert!(points(&physics, high).iter().all(|p| p.z < -1.0));
+    }
+
+    #[test]
+    fn layers_part_bodies_walkers_rays_and_zones() {
+        let mut physics = Physics::new(DOWN);
+        let ground = floor(&mut physics);
+        let [ball, ghost] =
+            [5.0, 9.0].map(|x| physics.add(&Body { position: vec3(x, 5.0, 1.0), ..Default::default() }));
+        assert!(physics.set_layers(ground, 1, 1) && physics.set_layers(ghost, 2, 2));
+        assert!(!physics.set_layers(BodyId(12345), 1, 1));
+        run(&mut physics, 3.0);
+        assert!((physics.transform(ball).unwrap().0.z - 0.5).abs() < 0.02);
+        assert!(physics.transform(ghost).unwrap().0.z < -5.0);
+
+        // Asleep on the floor until it stops meeting it.
+        assert!(physics.world.bodies[ball.handle()].is_sleeping());
+        assert!(physics.set_layers(ball, 2, 2));
+        run(&mut physics, 0.5);
+        assert!(physics.transform(ball).unwrap().0.z < 0.0);
+
+        let mut physics = Physics::new(Vec3::ZERO);
+        let wall = block(&mut physics, BodyKind::Fixed, vec3(2.0, 0.0, 0.0), vec3(0.2, 2.0, 2.0));
+        let [stopped, through] = [0.0, 1.0].map(|y| walker(&mut physics, vec3(0.0, y, 0.0)));
+        // Of the walkers' layer, but not one that meets theirs: each must meet the other.
+        assert!(
+            physics.set_layers(wall, 4, 1) && physics.set_layers(stopped, 1, 4) && physics.set_layers(through, 2, 4)
+        );
+        physics.step(STEP);
+        for him in [stopped, through] {
+            physics.move_character(him, Vec3::X * 4.0, STEP);
+        }
+        physics.step(STEP);
+        assert!(physics.transform(stopped).unwrap().0.x < 2.0 && physics.transform(through).unwrap().0.x > 3.9);
+
+        // A ray goes by what a thing is, not by what it meets.
+        let from = vec3(2.0, 0.0, 9.0);
+        assert_eq!(physics.ray_cast_layers(from, Vec3::NEG_Z, 20.0, 4).unwrap().body, wall);
+        assert!(physics.ray_cast_layers(from, Vec3::NEG_Z, 20.0, 1).is_none());
+        assert_eq!(physics.ray_cast(from, Vec3::NEG_Z, 20.0).unwrap().body, wall);
+
+        let area = zone_at(&mut physics, vec3(8.0, 0.0, 0.0), 1.0);
+        let body = physics.add(&Body { position: vec3(8.0, 0.0, 0.0), ..Default::default() });
+        physics.step(STEP);
+        assert_eq!(visits(&mut physics), [(area, body, true)]);
+        assert!(physics.set_layers(area, 1, 2) && physics.set_layers(body, 4, u32::MAX));
+        physics.step(STEP);
+        assert_eq!(visits(&mut physics), [(area, body, false)]);
+        assert!(physics.set_layers(body, 2, u32::MAX));
+        physics.step(STEP);
+        assert_eq!(visits(&mut physics), [(area, body, true)]);
+    }
+
+    #[test]
+    fn overlapping_finds_what_a_shape_would_in_order_of_id() {
+        let mut physics = Physics::new(Vec3::ZERO);
+        let near = [1.0, 0.0, 9.0].map(|x| physics.add(&Body { position: vec3(x, 0.0, 0.0), ..Default::default() }));
+        assert!(physics.set_layers(near[1], 2, 0));
+        let ask = |p: &Physics, at, meets| p.overlapping(Shape::Ball(1.0), at, Quat::IDENTITY, meets);
+        assert!(ask(&physics, Vec3::ZERO, u32::MAX).is_empty(), "not there before a step");
+        physics.step(STEP);
+        assert_eq!(ask(&physics, Vec3::ZERO, u32::MAX), [near[0], near[1]]);
+        assert_eq!(ask(&physics, Vec3::ZERO, 2), [near[0], near[1]]);
+        assert_eq!(ask(&physics, Vec3::ZERO, 4), [near[0]]);
+        assert!(ask(&physics, vec3(5.0, 0.0, 0.0), u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn smooth_is_between_the_last_two_steps_and_does_not_smear_a_teleport() {
+        let mut physics = Physics::new(Vec3::ZERO);
+        let ball = physics.add(&Body::default());
+        let wall = block(&mut physics, BodyKind::Fixed, vec3(9.0, 9.0, 0.0), Vec3::ONE);
+        physics.set_velocity(ball, Vec3::X * 6.0);
+        let cloth = square(&mut physics, vec3(0.0, 5.0, 0.0), Vec3::Y);
+        physics.wind = vec3(0.0, 0.0, 9.0);
+        physics.step(STEP);
+        physics.step(STEP * 1.5);
+        let x = |p: &Physics| p.smooth_transform(ball).unwrap().0.x;
+        let now = physics.transform(ball).unwrap().0.x;
+        assert!((now - 0.2).abs() < 1e-4 && (x(&physics) - 0.15).abs() < 1e-3, "{now} {}", x(&physics));
+        assert_eq!(physics.smooth_transform(wall), physics.transform(wall));
+
+        let drawn = |smooth: bool, p: &Physics| {
+            let mut b = Batch::default();
+            let draw = if smooth { Physics::draw_cloth_smooth } else { Physics::draw_cloth };
+            assert!(draw(p, cloth, &mut b, Vec3::ONE, Material::Cloth));
+            b.vertices.iter().map(|v| v.pos.z).sum::<f32>()
+        };
+        let (smooth, last) = (drawn(true, &physics), drawn(false, &physics));
+        assert!(smooth > 0.0 && smooth < last, "{smooth} {last}");
+
+        assert!(physics.set_transform(ball, Vec3::Z * 7.0, Quat::IDENTITY));
+        assert_eq!(physics.smooth_transform(ball), physics.transform(ball));
+        assert!(physics.remove(ball) && physics.smooth_transform(ball).is_none());
+        assert!(
+            physics.remove(cloth)
+                && !physics.draw_cloth_smooth(cloth, &mut Batch::default(), Vec3::ONE, Material::Cloth)
+        );
     }
 
     #[test]
