@@ -83,6 +83,8 @@ const DAMP: f32 = 3.5;
 /// Texels to the side of a square traced in one go, against the trees that can reach it.
 const TILE: usize = 32;
 const LEAF: usize = 4;
+/// Triangles of the figures handed to a thread at a time.
+pub(super) const SHARE: usize = 4096;
 /// Figures this near the lantern cast nothing: whoever carries it must not stand in its light.
 const CARRIED: f32 = 0.7;
 /// A great light that has moved this far in radians has the map traced again, a little each frame; one that has
@@ -323,16 +325,15 @@ impl Bvh {
 
     /// Writes `texels` over `out`, of `texel_count`, on all cores.
     pub(super) fn pack(&self, out: &mut [[f32; 4]]) {
-        const RUN: usize = 4096;
         let bound = |v: Vec3A| v.clamp(Vec3A::splat(-1e30), Vec3A::splat(1e30)).extend(0.0).to_array();
         let (nodes, tris) = out.split_at_mut(2 * self.nodes.len());
-        bands(nodes, 2 * RUN, |i, texels| {
-            for (two, n) in texels.as_chunks_mut::<2>().0.iter_mut().zip(&self.nodes[i * RUN..]) {
+        bands(nodes, 2 * SHARE, |i, texels| {
+            for (two, n) in texels.as_chunks_mut::<2>().0.iter_mut().zip(&self.nodes[i * SHARE..]) {
                 *two = [bound(n.lo), bound(n.hi)];
             }
         });
-        bands(tris, 3 * RUN, |i, texels| {
-            for (three, t) in texels.as_chunks_mut::<3>().0.iter_mut().zip(&self.tris[i * RUN..]) {
+        bands(tris, 3 * SHARE, |i, texels| {
+            for (three, t) in texels.as_chunks_mut::<3>().0.iter_mut().zip(&self.tris[i * SHARE..]) {
                 *three = [(t.a, t.color.x), (t.ab, t.color.y), (t.ac, t.color.z)].map(|(v, c)| v.extend(c).to_array());
             }
         });
@@ -479,6 +480,13 @@ pub(super) fn bands<T: Send>(out: &mut [T], run: usize, work: impl Fn(usize, &mu
         resume_unwind(panic);
     }
     assert_eq!(answered, sent, "a tracing thread panicked");
+}
+
+/// What `work` makes of each `run` of `items`, in their order, over all cores, by `bands`.
+pub(super) fn gathered<T: Sync, R: Send>(items: &[T], run: usize, work: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+    let mut out: Vec<Option<R>> = items.chunks(run).map(|_| None).collect();
+    bands(&mut out, 1, |i, out| out[0] = Some(work(&items[i * run..items.len().min((i + 1) * run)])));
+    out.into_iter().flatten().collect()
 }
 
 /// 0..1 as 16 bits, high byte first: 8 would move shadow edges in visible steps.
@@ -1467,7 +1475,7 @@ impl Light {
         // The GPU relights from the hits; here only the open sky is eased.
         let lamp = if gpu { (lamp.0, 0.0, lamp.2) } else { lamp };
         let moved = std::mem::take(&mut self.moved);
-        let stirred = self.shadowers.stir(figures.into_iter().flat_map(Bvh::tris).filter(|t| !t.glows()));
+        let stirred = self.shadowers.stir(figures.map_or(&[][..], |f| f.tris()));
         let trees: Vec<&Bvh> = self.parts.iter().flatten().map(|p| &p.solids).filter(|t| !t.is_empty()).collect();
         // With them the paper and the glass, as the probes have always had.
         let thin = self.parts.iter().flatten().flat_map(|p| [&p.paper, &p.glass]).filter(|t| !t.is_empty());
@@ -1825,6 +1833,13 @@ mod tests {
         let hit = |counts: fn(&Tri) -> bool| tree.hit_of(vec3(1.7, 0.0, 5.0), Vec3::NEG_Z, 0.0, &mut 9.0, counts);
         assert!(hit(|_| true).is_some() && hit(|t| !t.glows()).is_none());
         assert_eq!(solids(&b).len(), 24);
+    }
+
+    #[test]
+    fn what_threads_gather_comes_in_order_with_nothing_left_out() {
+        let items: Vec<u32> = (0..1003).collect();
+        assert_eq!(gathered(&items, 10, |run| run.to_vec()).concat(), items);
+        assert!(gathered(&[0u32; 0], 10, |run| run.len()).is_empty());
     }
 
     #[test]
