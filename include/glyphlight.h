@@ -1711,6 +1711,14 @@ bool gly_pose_draw(const struct GlyPose *pose,
                    struct GlyPlace at,
                    struct GlyBatch *batch);
 
+// `gly_pose_draw`, but bent on the graphics card from a model kept there, which spares the processor nearly all of it:
+// for crowds. The batch does not get the solids themselves, so no coat grows on them. It is for the layers of moving
+// things: a batch loaded as the world shows none. False, and nothing added, on bad input.
+bool gly_pose_draw_instanced(const struct GlyPose *pose,
+                             const struct GlyRig *rig,
+                             struct GlyPlace at,
+                             struct GlyBatch *batch);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

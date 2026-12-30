@@ -1,11 +1,13 @@
-//! Skeletons and their animation: bones, clips, poses, two bone IK and skinning on the CPU into a `Batch`.
+//! Skeletons and their animation: bones, clips, poses, two bone IK and skinning, on the CPU into a `Batch` or as
+//! instances on the graphics card.
 //!
 //! A rig comes from a `.glb` file (`Rig::load`) or is built in code (`Rig::add_bone`, `Rig::add_part`). Poses are
 //! local to each bone's parent, z is up, and at `Place::yaw` 0 a figure made in Blender faces -y as it did there.
 use super::glb;
-use super::mesh::{Batch, FINE, Vertex};
+use super::mesh::{Batch, FINE, Model, Vertex, blended};
 use glam::{Affine3A, Mat3, Quat, Vec3, Vec3A};
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 /// Where a bone is in its parent: scaled, then turned, then moved.
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +151,12 @@ pub struct Rig {
     /// For each skin its joints: the bone, and the way from the mesh's space into the bone's at rest.
     pub(crate) skins: Vec<Vec<(usize, Affine3A)>>,
     pub clips: Vec<Clip>,
+    /// See `whole`; made when first drawn so.
+    model: OnceLock<Whole>,
 }
+
+/// All parts of a rig as one model, and for each of its joints the bone it goes with and `Rig::skins`' way there.
+type Whole = (Arc<Model>, Vec<(usize, Affine3A)>);
 
 impl Rig {
     /// Reads a binary glTF file (`.glb`), as Blender exports it.
@@ -172,6 +179,7 @@ impl Rig {
     /// Panics if there is no such bone.
     pub fn add_part(&mut self, bone: usize, batch: &Batch) {
         assert!(bone < self.bones.len(), "no such bone");
+        self.model = OnceLock::new();
         let (vertices, indices) = (batch.vertices.clone(), batch.indices.clone());
         let shadowless = batch.shadowless.clone();
         self.parts.push(Part { bind: Bind::Rigid(bone), vertices, indices, shadowless, weights: Vec::new() });
@@ -333,6 +341,48 @@ impl Rig {
         true
     }
 
+    /// `draw`, but bent on the graphics card from a model kept there, which spares the processor nearly all of it: for
+    /// crowds. What needs the solids themselves, as a `Coat` does, needs `draw`. Not for the static world.
+    pub fn draw_instanced(&self, pose: &Pose, place: &Place, out: &mut Batch) {
+        let (model, joints) = self.model.get_or_init(|| self.whole());
+        let worlds = self.worlds(pose, place);
+        out.instance(model, joints.iter().map(|&(bone, bind)| worlds[bone] * bind).collect());
+    }
+
+    fn whole(&self) -> Whole {
+        let mut joints = Vec::new();
+        // Where the joints of each skin begin.
+        let mut skins = Vec::new();
+        for skin in &self.skins {
+            skins.push(joints.len() as u32);
+            joints.extend_from_slice(skin);
+        }
+        let (mut all, mut weights) = (Batch::default(), Vec::new());
+        for part in &self.parts {
+            match part.bind {
+                Bind::Skin(skin) => {
+                    weights.extend(part.weights.iter().map(|&(at, much)| (at.map(|j| skins[skin] + j as u32), much)));
+                }
+                Bind::Rigid(bone) => {
+                    weights.resize(
+                        weights.len() + part.vertices.len(),
+                        ([joints.len() as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+                    );
+                    joints.push((bone, Affine3A::IDENTITY));
+                }
+            }
+            let (base, first) = (all.vertices.len() as u32, all.indices.len());
+            all.vertices.extend_from_slice(&part.vertices);
+            all.indices.extend(part.indices.iter().map(|i| base + i));
+            all.shadowless.extend(part.shadowless.iter().map(|r| r.start + first..r.end + first));
+        }
+        let model = Model::new(&all, weights).unwrap_or_else(|why| {
+            eprintln!("glyphlight: this rig cannot be drawn instanced: {why}");
+            Arc::default()
+        });
+        (model, joints)
+    }
+
     /// Models the rig as posed into `out`, standing at `place`. The pose must be one of this rig.
     pub fn draw(&self, pose: &Pose, place: &Place, out: &mut Batch) {
         let worlds = self.worlds(pose, place);
@@ -347,17 +397,7 @@ impl Rig {
             let mirrored = joints.first().is_some_and(|j| j.matrix3.determinant() < 0.0);
             out.vertices.extend(part.vertices.iter().enumerate().map(|(i, v)| {
                 let m = match part.weights.get(i) {
-                    Some((at, much)) => {
-                        let mut sum = Affine3A::ZERO;
-                        for (&j, &w) in at.iter().zip(much) {
-                            if w > 0.0 {
-                                let joint = joints[j as usize];
-                                sum.matrix3 += joint.matrix3 * w;
-                                sum.translation += joint.translation * w;
-                            }
-                        }
-                        sum
-                    }
+                    Some((at, much)) => blended(&joints, at.iter().map(|&j| j as usize).zip(much.iter().copied())),
                     None => joints[0],
                 };
                 // Cofactors, which keep normals square to a surface that was scaled unevenly.
@@ -402,6 +442,7 @@ fn swing(from: [Vec3; 2], to: [Vec3; 2]) -> Quat {
 mod tests {
     use super::*;
     use crate::mesh::Material;
+    use crate::trace;
     use glam::vec3;
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
@@ -521,6 +562,39 @@ mod tests {
         rig.draw(&rig.rest(), &Place::default(), &mut out);
         assert!(out.indices.len() > batch.indices.len());
         assert_eq!(crate::trace::solids(&out).len(), bald * 2);
+    }
+
+    #[test]
+    fn an_instance_throws_the_shadows_of_what_draw_draws() {
+        let mut rig = Rig::load(include_bytes!("../tests/figure.glb")).unwrap();
+        let (hand, walk) = (rig.bone("hand.R").unwrap(), rig.clip("walk").unwrap());
+        // Something rigid that glows, with fur on it, which throws none.
+        let mut torch = Batch::default();
+        torch.block(Vec3::ZERO, Vec3::splat(0.1), 0.0, vec3(1.0, 0.5, 0.2), Material::Glow);
+        torch.fur(0, &Default::default());
+        rig.draw_instanced(&rig.rest(), &Place::default(), &mut Batch::default());
+        rig.add_part(hand, &torch);
+        let mut pose = rig.sample(walk, 0.3, true);
+        // Mirrored.
+        pose.bones[0].scale.x *= -1.0;
+        let place = Place { pos: vec3(3.0, -2.0, 0.5), yaw: 1.0, scale: 1.3 };
+        let (mut solid, mut bent) = (Batch::default(), Batch::default());
+        rig.draw(&pose, &place, &mut solid);
+        rig.draw_instanced(&pose, &place, &mut bent);
+        rig.draw_instanced(&pose, &place, &mut bent);
+        assert!(bent.vertices.is_empty() && Arc::ptr_eq(&bent.instances[0].model, &bent.instances[1].model));
+        let (mut casts, mut glows) = (Vec::new(), Vec::new());
+        trace::sort_out(&solid, Some(&mut casts), Some(&mut glows));
+        let got = trace::bend(&[(bent.instances[0].clone(), true)]).remove(0);
+        assert!(casts.len() > 1000 && glows.len() == 12);
+        for (got, expected) in got.iter().zip([casts, glows]) {
+            assert_eq!(got.len(), expected.len());
+            for (a, b) in got.iter().zip(&expected) {
+                // Mirrored ones are listed the other way round, which light does not mind.
+                assert!(a.color() == b.color() && b.corners().iter().all(|p| a.corners().iter().any(|q| near(*p, *q))));
+            }
+        }
+        assert!(trace::bend(&[(bent.instances.remove(0), false)])[0][0].is_empty());
     }
 
     #[test]

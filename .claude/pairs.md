@@ -26,6 +26,8 @@ One fact a line, for searching, not for reading whole: `rg -i 'NAME|NAME' .claud
 - `Shade`'s layouts and `cast_at`, `past_smoke`, `lamp_soft` and `air_at` in `common.glsl`; `u_shade` is `Look::shadows` of the traced frame and the height of the lowest layer of air.
 - `Batch::puff` packs opacity and thickness into a `Glyph`, `Glyph::smoke` and the `puff` part of `glyph.vert` unpack them.
 - `mesh::Vertex` / `mesh::Glyph` fields and the vertex attributes in `Renderer::new`.
+- `solid.vert` bends a `mesh::Instance` (`figure.y` above 0; `Renderer::unbent` gives plain solids 0) as `mesh::blended`, `Rig::draw` and `trace::bend` (its shadows) do: change all four. `renderer::Skinned` is its vertex, `Renderer::bind_instances` writes `u_bones`: rows of `gpu::WIDE` texels, three a joint, the rows of its matrix.
+- Whatever reads or takes back what a `Batch` holds must think of `Batch::instances` too: `clear`, `append`, `Renderer::aim`, `ffi.rs`.
 - `Batch::water_tile` packs a floating character into a `Glyph`; the `FLOATING` part of `glyph.vert` unpacks it.
 - `u_grid`: z = 1 off the world grid, 2 for mirrored figures, 3 for mirrored scenery, 4 for the depth of both; w = 1 on close-ups.
 - Pure black means contact shadow to `letters.frag`: nothing else may output it. With `Look::shadows` `solid.frag` leaves it out.
@@ -45,4 +47,4 @@ One fact a line, for searching, not for reading whole: `rg -i 'NAME|NAME' .claud
 - What `glb.rs` reads or leaves out, and the export settings in the guide, `figure.py` and `glyphlight-animation`.
 - The lamps' table: `lamps::table`, `Grid`, `STARTS`, `ENTRIES` and `sheet::Lantern::list` write it (`Sheet::LISTS_AT`, words of 4 bytes, little end first, rows of `ROOM.x`); `word`, `listed`, `lamp_of` and `u_tiles` in `common.glsl` read it, for `lamps()`, `glints()`, relit (`trace.frag`) and `dust()` (`solid.frag`), whose grid goes by the feet of the view's rays: its `0.612` / `0.5` and `0.45` are in `lamps::table` too.
 - `Look::lamps` (`gly_set_lamp_limit`) makes `u_lantern` anew: `Renderer::set_limit` rebinds what holds its id and marks what is sent only when it changes (`Shade::resend`); `aim` gives the tracer the number that fits (`Lamps::hold`).
-- The order of `Renderer::light_images` is that of the images in `programs()` for `solid` and the glyph programs.
+- The order of `Renderer::light_images` is that of the images in `programs()` for `solid` (`solid_images`, with `u_bones` last) and the glyph programs.

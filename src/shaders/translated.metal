@@ -1,4 +1,4 @@
-//@ solid.vert e4a54c977673806a
+//@ solid.vert 56bac15d882f49fb
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -48,61 +48,105 @@ struct main0_in
     float3 pos [[attribute(0)]];
     float3 normal [[attribute(1)]];
     float4 color [[attribute(2)]];
+    float4 joints [[attribute(3)]];
+    float4 weights [[attribute(4)]];
+    float2 figure [[attribute(5)]];
 };
 
 static inline __attribute__((always_inline))
-float2 unturned(thread const float2& v, constant Uniforms& _41)
+void bend(thread float3& at, thread float3& n, thread float& row, thread float4& weights, thread float2& figure, thread float4& joints, texture2d<float> u_bones, sampler u_bonesSmplr)
 {
-    return float2((v.x * _41.u_turn.x) + (v.y * _41.u_turn.y), (v.y * _41.u_turn.x) - (v.x * _41.u_turn.y));
+    float4 x = float4(0.0);
+    float4 y = float4(0.0);
+    float4 z = float4(0.0);
+    for (int k = 0; k < 4; k++)
+    {
+        if (weights[k] <= 0.0)
+        {
+            continue;
+        }
+        int i = int(figure.x) + (3 * int(joints[k]));
+        x += (u_bones.read(uint2(int2(i & 2047, i >> 11)), 0) * weights[k]);
+        y += (u_bones.read(uint2(int2((i + 1) & 2047, (i + 1) >> 11)), 0) * weights[k]);
+        z += (u_bones.read(uint2(int2((i + 2) & 2047, (i + 2) >> 11)), 0) * weights[k]);
+    }
+    at = float3(dot(x, float4(at, 1.0)), dot(y, float4(at, 1.0)), dot(z, float4(at, 1.0)));
+    float3 a = float3(x.x, y.x, z.x);
+    float3 b = float3(x.y, y.y, z.y);
+    float3 c = float3(x.z, y.z, z.z);
+    n = (((cross(b, c) * n.x) + (cross(c, a) * n.y)) + (cross(a, b) * n.z)) * ((dot(a, cross(b, c)) < 0.0) ? (-1.0) : 1.0);
+    float3 _331;
+    if (dot(n, n) > 0.0)
+    {
+        _331 = fast::normalize(n);
+    }
+    else
+    {
+        _331 = float3(0.0, 0.0, 1.0);
+    }
+    n = _331;
+    if ((figure.y > 1.5) && (row < 16.0))
+    {
+        row += 16.0;
+    }
 }
 
 static inline __attribute__((always_inline))
-float3 iso(thread const float3& p, constant Uniforms& _41)
+float2 unturned(thread const float2& v, constant Uniforms& _47)
+{
+    return float2((v.x * _47.u_turn.x) + (v.y * _47.u_turn.y), (v.y * _47.u_turn.x) - (v.x * _47.u_turn.y));
+}
+
+static inline __attribute__((always_inline))
+float3 iso(thread const float3& p, constant Uniforms& _47)
 {
     float2 param = p.xy;
-    float2 q = unturned(param, _41);
+    float2 q = unturned(param, _47);
     float right = (q.x - q.y) * 0.707106769084930419921875;
     float away = (q.x + q.y) * 0.707106769084930419921875;
-    float depth = ((((away * 0.865999996662139892578125) - (p.z * 0.5)) - _41.u_mood.w) / 40.0) * _41.u_tall.z;
-    return float3(float2(right, (away * 0.5) + (p.z * 0.865999996662139892578125)) * _41.u_player.w, depth);
+    float depth = ((((away * 0.865999996662139892578125) - (p.z * 0.5)) - _47.u_mood.w) / 40.0) * _47.u_tall.z;
+    return float3(float2(right, (away * 0.5) + (p.z * 0.865999996662139892578125)) * _47.u_player.w, depth);
 }
 
 static inline __attribute__((always_inline))
-float4 to_clip(thread const float3& iso_px, constant Uniforms& _41)
+float4 to_clip(thread const float3& iso_px, constant Uniforms& _47)
 {
-    return float4((((iso_px.xy - _41.u_view.xy) / _41.u_view.zw) * 2.0) - float2(1.0), iso_px.z, 1.0);
+    return float4((((iso_px.xy - _47.u_view.xy) / _47.u_view.zw) * 2.0) - float2(1.0), iso_px.z, 1.0);
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _41 [[buffer(0)]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _47 [[buffer(0)]], texture2d<float> u_bones [[texture(4)]], sampler u_bonesSmplr [[sampler(4)]])
 {
     main0_out out = {};
     bool loose = false;
-    out.v_pos = in.pos;
-    out.v_normal = in.normal;
-    out.v_color = in.color;
-    float3 _173;
-    if (_41.u_grid.z > 1.5)
+    float3 at = in.pos;
+    float3 n = in.normal;
+    float row = in.color.w;
+    if (in.figure.y > 0.5)
     {
-        _173 = float3(in.pos.xy, (-0.4000000059604644775390625) - in.pos.z);
+        float3 param = at;
+        float3 param_1 = n;
+        float param_2 = row;
+        bend(param, param_1, param_2, in.weights, in.figure, in.joints, u_bones, u_bonesSmplr);
+        at = param;
+        n = param_1;
+        row = param_2;
+    }
+    out.v_pos = at;
+    out.v_normal = n;
+    out.v_color = float4(in.color.xyz, row);
+    float3 _399;
+    if (_47.u_grid.z > 1.5)
+    {
+        _399 = float3(at.xy, (-0.4000000059604644775390625) - at.z);
     }
     else
     {
-        _173 = in.pos;
+        _399 = at;
     }
-    float3 param = _173;
-    float3 param_1 = iso(param, _41);
-    out.gl_Position = to_clip(param_1, _41);
-    bool _196 = _41.u_grid.w > 1.5;
-    bool _203;
-    if (_196)
-    {
-        _203 = in.color.w < 16.0;
-    }
-    else
-    {
-        _203 = _196;
-    }
-    if (_203)
+    float3 param_3 = _399;
+    float3 param_4 = iso(param_3, _47);
+    out.gl_Position = to_clip(param_4, _47);
+    if ((_47.u_grid.w > 1.5) && (row < 16.0))
     {
         out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
     }

@@ -5,7 +5,7 @@
 //! camera instead, traced a tile at a time.
 use super::glow::{self, Emitter, Glow, Shadowers};
 use super::lamps::{Grid, Lamps};
-use super::mesh::{Batch, Material, WATER_LEVEL};
+use super::mesh::{Batch, Instance, Material, WATER_LEVEL, blended};
 use super::probes::{self, Probes};
 use super::renderer::{Heights, Lamp};
 use super::shade::{Puff, Shade};
@@ -206,14 +206,63 @@ pub(super) fn sort_out(b: &Batch, mut figures: Option<&mut Vec<Tri>>, mut glows:
     });
 }
 
+/// The triangles of a batch that are not fur, which is leapt over, as it may be most of them.
+fn shadowing(b: &Batch) -> impl Iterator<Item = &[u32; 3]> {
+    let all = b.indices.len();
+    let mut from = 0;
+    let bare = b.shadowless.iter().map(move |r| (r.start.min(all), r.end.min(all))).chain([(all, all)]);
+    bare.flat_map(move |(start, end)| {
+        let run = &b.indices[from.min(start)..start];
+        from = from.max(end);
+        run.as_chunks::<3>().0
+    })
+}
+
+/// For a `Model`: the triangles of `solids` however it is bent, and whether each glows.
+pub(super) fn casting(b: &Batch) -> Vec<([u32; 3], bool)> {
+    let of = |i: &[u32; 3]| {
+        let a = &b.vertices[i[0] as usize];
+        let material = a.material % crate::mesh::FINE;
+        (stops(material) && a.color != Vec3::ZERO).then_some((*i, material == Material::Glow as u8 as f32))
+    };
+    shadowing(b).filter_map(of).collect()
+}
+
+/// `sort_out` for instances: of each, bent as it now is, the triangles that stop light, if it is to throw shadows, and
+/// what glows.
+pub(super) fn bend(instances: &[(Instance, bool)]) -> Vec<[Vec<Tri>; 2]> {
+    gathered(instances, 1, |one| {
+        let (Instance { model, joints, .. }, casts) = &one[0];
+        let all = model.vertices.iter().zip(&model.weights);
+        let at: Vec<Vec3> = all
+            .map(|(v, (at, much))| {
+                let follows = at.iter().map(|&j| j as usize).zip(much.iter().copied());
+                blended(joints, follows).transform_point3(v.pos)
+            })
+            .collect();
+        let mut out = [Vec::with_capacity(if *casts { model.casts.len() } else { 0 }), Vec::new()];
+        for &(i, glows) in &model.casts {
+            let [a, p, q] = i.map(|i| at[i as usize]);
+            let (ab, ac) = (p - a, q - a);
+            let size = ab.cross(ac).length_squared();
+            if !(size > 1e-12 && size.is_finite()) {
+                continue;
+            }
+            let color = model.vertices[i[0] as usize].color;
+            if *casts {
+                out[0].push(Tri { a, ab, ac, color: if glows { Vec3::NEG_ONE } else { color.max(Vec3::ZERO) } });
+            }
+            if glows {
+                out[1].push(Tri { a, ab, ac, color });
+            }
+        }
+        out
+    })
+}
+
 /// Every triangle of a batch that can stop or give light, with its material: not fur, pure black or without area.
 fn walk(b: &Batch, mut each: impl FnMut(f32, Tri)) {
-    let mut furry = b.shadowless.iter().peekable();
-    for (n, i) in b.indices.as_chunks::<3>().0.iter().enumerate() {
-        while furry.next_if(|r| r.end <= n * 3).is_some() {}
-        if furry.peek().is_some_and(|r| n * 3 >= r.start) {
-            continue;
-        }
+    for i in shadowing(b) {
         let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
         let (ab, ac) = (p.pos - a.pos, q.pos - a.pos);
         if a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12 {

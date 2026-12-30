@@ -640,7 +640,7 @@ It comes to rest only in still air, and a steady wind gives little flutter: vary
 ## Animation
 
 `glyphlight::rig` moves a skeleton and models it into a batch each frame: clips, crossfades and two bone IK, skinned on
-the CPU. A `Rig` comes from a Blender file or is built in code.
+the CPU or, with `Rig::draw_instanced`, on the graphics card. A `Rig` comes from a Blender file or is built in code.
 
 ```rust
 # use glyphlight::{app::App, glam::{Vec3, Vec3Swizzles}, rig::{Place, Rig}};
@@ -673,6 +673,13 @@ Keep the yaw of the last movement while the figure stands, or it turns to face +
   chest's with `Physics::move_hold`.
 - A footfall is a foot bone that was raised and is down again. Call `Renderer::ripple` there, and keep
   `Renderer::walkers` to where figures other than the player stand.
+- For crowds, `rig.draw_instanced(&pose, &place, &mut app.layers.actors)` looks the same as `draw` and takes the same
+  arguments, but keeps the model on the graphics card and sends only its joints: 80 figures of 1400 triangles cost
+  the game's thread a tenth of a millisecond. Shadows and light are theirs as before. Use `draw` where something needs the
+  solids themselves: a `Coat` does. Not for the static world.
+- A game that bends its own shapes gets the same from `mesh::Model::new(&batch, weights)`, up to four joints a vertex
+  and once for each shape, and each frame `batch.instance(&model, joints)`, a matrix for each joint from where it was
+  modelled to where it is in the world.
 - A rig built in code has `add_bone` and `add_part`, the solids of a part modelled round its bone's joint; animate it
   by writing `pose.bones`, or fill `rig.clips`.
 

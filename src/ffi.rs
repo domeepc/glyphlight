@@ -3395,6 +3395,30 @@ pub unsafe extern "C" fn gly_pose_draw(pose: *const Pose, rig: *const Rig, at: G
     })
 }
 
+/// `gly_pose_draw`, but bent on the graphics card from a model kept there, which spares the processor nearly all of it:
+/// for crowds. The batch does not get the solids themselves, so no coat grows on them. It is for the layers of moving
+/// things: a batch loaded as the world shows none. False, and nothing added, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_draw_instanced(
+    pose: *const Pose,
+    rig: *const Rig,
+    at: GlyPlace,
+    batch: *mut Batch,
+) -> bool {
+    done("gly_pose_draw_instanced", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let at = place(at)?;
+        let batch = unsafe { get_mut(batch) }?;
+        let before = batch.instances.len();
+        rig.draw_instanced(pose, &at, batch);
+        if batch.instances[before..].iter().all(|i| i.joints.iter().all(|j| j.is_finite())) {
+            return Ok(());
+        }
+        batch.instances.truncate(before);
+        Err("these numbers make no finite shape")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3917,6 +3941,13 @@ mod tests {
             let other = gly_pose_new(loaded);
             let out = gly_batch_new();
             assert!(gly_pose_draw(pose, rig, at, out) && !(*out).vertices.is_empty());
+            assert!(gly_pose_draw_instanced(pose, rig, at, out) && (*out).instances.len() == 1);
+            let far = GlyPlace { scale: f32::MAX, ..at };
+            for (pose, rig, at) in [(other, rig, at), (pose, rig, far), (null_mut(), rig, at), (pose, pose.cast(), at)]
+            {
+                assert!(!gly_pose_draw_instanced(pose, rig, at, out) && (*out).instances.len() == 1);
+            }
+            assert!(!gly_pose_draw_instanced(pose, rig, at, null_mut()));
             assert!(gly_pose_blend(pose, pose, 0.5, rig, 1) && gly_pose_set(pose, rig, 1, rest));
             let mut got = GlyTransform::default();
             let (mut position, mut rotation) = (NONE, GlyQuat::default());
