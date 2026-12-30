@@ -61,7 +61,7 @@ impl Emitter {
             if trees.iter().any(|t| t.hit(p, to / d, 0.0, &mut far).is_some()) {
                 return Vec3::ZERO;
             }
-            if figures.is_some_and(|t| t.hit(p, to / d, BODY, &mut far).is_some()) {
+            if figures.is_some_and(|t| t.hit_of(p, to / d, BODY, &mut far, |t| !t.glows()).is_some()) {
                 return Vec3::ZERO;
             }
         }
@@ -117,7 +117,7 @@ pub struct Shadowers(BTreeMap<[i32; 2], (u64, Vec2, Vec2)>);
 
 impl Shadowers {
     /// Takes the figures of this trace, and gives the rectangles of ground where they differ from the last one's.
-    pub fn stir(&mut self, tris: &[Tri]) -> Vec<(Vec2, Vec2)> {
+    pub fn stir<'a>(&mut self, tris: impl IntoIterator<Item = &'a Tri>) -> Vec<(Vec2, Vec2)> {
         let mut now = BTreeMap::<[i32; 2], (u64, Vec2, Vec2)>::new();
         for t in tris {
             let [a, b, c] = t.corners();

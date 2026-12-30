@@ -246,7 +246,7 @@ pub(super) struct Gpu {
     /// The map for the light on its way.
     coming: Option<(TextureId, RenderPass, UVec2)>,
     /// How this trace's trees are found, see `stand`.
-    found: [[f32; 4]; 3],
+    found: [[f32; 4]; 2],
     /// The passes into the renderer's `u_fog` and `u_probes`.
     fog: RenderPass,
     probes: RenderPass,
@@ -305,7 +305,7 @@ impl Gpu {
             turned,
             moon: None,
             coming: None,
-            found: [[0.0; 4]; 3],
+            found: [[0.0; 4]; 2],
             fog,
             probes,
             sums: State::new(ctx, UVec2::splat(fog::SIDE as u32)),
@@ -381,17 +381,20 @@ impl Gpu {
         Ok(())
     }
 
-    /// Writes this trace's `moving`: the tree over the parts' trees, the figures', and that of those which shade the
-    /// light of what glows, `shading`. Gives how each is found.
+    /// Writes this trace's `moving`: the figures' tree as the tracer has `packed` it, and from the next row on the tree
+    /// over the parts' trees and the `tiles`. Gives how both trees are found.
     fn stand(
         &mut self,
         ctx: &mut Context,
         figures: Option<&Bvh>,
-        shading: Option<&Bvh>,
+        packed: &mut Vec<[f32; 4]>,
         tiles: [&Tiles; 2],
-    ) -> Result<[[f32; 4]; 3], String> {
+    ) -> Result<[[f32; 4]; 2], String> {
         let trees: Vec<(&Placed, &Tree)> =
             self.parts.iter().flatten().flat_map(|p| p.trees.iter().map(move |t| (p, t))).collect();
+        let figures = figures.filter(|f| !f.is_empty());
+        let row = figures.map_or(0, |_| packed.len().div_ceil(WIDE));
+        let base = row * WIDE;
         let mut texels = Vec::new();
         let top = Bvh::over(trees.iter().map(|(_, t)| (t.lo, t.hi)));
         let [nodes, first_leaf, tris] = top.texels(&mut texels);
@@ -403,40 +406,34 @@ impl Gpu {
             texels[at + 1][3] = part.row as f32;
             texels[at + 2] = [tree.nodes, tree.first_leaf, tree.tris, tree.count].map(|n| n as f32);
         }
-        let mut found = [[nodes, first_leaf, tris, trees.len()].map(|n| n as f32), [0.0; 4], [0.0; 4]];
-        let mut put = |tree: &Bvh| {
-            let [nodes, first_leaf, tris] = tree.texels(&mut texels);
-            [nodes, first_leaf, tris, tree.tris().len()].map(|n| n as f32)
-        };
-        let figures = figures.filter(|f| !f.is_empty());
-        if let Some(figures) = figures {
-            found[1] = put(figures);
-        }
-        if let Some(shading) = shading {
-            let same = figures.is_some_and(|f| std::ptr::eq(f, shading));
-            found[2] = if same { found[1] } else { put(shading) };
-        }
+        let found = [
+            [base + nodes, first_leaf, base + tris, trees.len()],
+            figures.map_or([0; 4], |f| [0, f.first_leaf(), f.texel_count() - 3 * f.tris().len(), f.tris().len()]),
+        ];
         for (block, tiles) in tiles.into_iter().enumerate() {
             let table = texels.len();
-            self.tables[block] = table;
+            self.tables[block] = base + table;
             texels.resize(table + tiles.tiles.len(), [0.0; 4]);
             for (i, tile) in tiles.tiles.iter().enumerate() {
-                let start = texels.len();
+                let start = base + texels.len();
                 texels[table + i] = [start as f32, tile.list.len() as f32, tile.restless as f32, 0.0];
                 for e in &tile.list {
                     texels.extend([e.at.extend(e.q).to_array(), e.color.extend(e.reach).to_array()]);
                 }
             }
         }
-        let rows = texels.len().div_ceil(WIDE) as u32;
+        let rows = (row + texels.len().div_ceil(WIDE)) as u32;
         if rows > self.most_rows {
             return Err("the figures are more than a texture holds".into());
         }
         if rows > self.moving.size.y {
             self.moving.grow(ctx, rows.next_power_of_two().min(self.most_rows));
         }
-        self.moving.write_rows(ctx, 0, &mut texels);
-        Ok(found)
+        if row > 0 {
+            self.moving.write_rows(ctx, 0, packed);
+        }
+        self.moving.write_rows(ctx, row as u32, &mut texels);
+        Ok(found.map(|tree| tree.map(|n| n as f32)))
     }
 
     /// One quad over the rectangle at `at` of the target of the pass, `target` texels large.
@@ -496,7 +493,7 @@ impl Gpu {
     fn ready(&mut self, ctx: &mut Context, work: &mut Work) -> Result<(), String> {
         self.sync(ctx, &mut work.light)?;
         let [fine, deep] = work.light.blocks().map(|block| std::mem::take(&mut block.tiles));
-        let found = self.stand(ctx, work.stood.as_ref(), work.glow_figures(), [&fine, &deep]);
+        let found = self.stand(ctx, work.stood.as_ref(), &mut work.packed, [&fine, &deep]);
         let [a, b] = work.light.blocks();
         (a.tiles, b.tiles) = (fine, deep);
         self.found = found?;
@@ -678,7 +675,8 @@ impl Gpu {
     /// Draws the light of the trace that `work` holds. `moon` is the great light's map, already brought up to it.
     fn draw(&mut self, ctx: &mut Context, profile: &mut Profile, work: &mut Work, moon: TextureId, lantern: &Lantern) {
         let Some(frame) = work.frame else { return };
-        let [top, figures, shading] = self.found;
+        let [top, figures] = self.found;
+        let shading = if work.glow_figures().is_some() { figures } else { [0.0; 4] };
         let changed: Vec<usize> = work.light.lamps.changed().map(|(slot, _)| slot + 1).collect();
         let light = &work.light;
         let (from, radius) = frame.lamp;
