@@ -1,6 +1,6 @@
 // A courtyard at night, through the C interface alone: a walker with a lantern among falling balls, and a banner.
 //
-// Walk with WASD or the arrows, Space drops another ball, Escape leaves.
+// Walk with WASD or the arrows, Space drops another ball, M opens the menu, Escape closes it or leaves.
 // C opens the camera flight editor on flight.txt, V plays that file (and stops it).
 // demo --shot <file.ppm> [<width>x<height>] saves one picture and exits.
 #include "glyphlight.h"
@@ -41,6 +41,8 @@ struct Demo {
     uint64_t walker = GLY_NO_BODY;
     uint64_t banner = GLY_NO_BODY;
     float clock = 0.0f;  // Seconds gone by, for the gusts.
+    bool menu = false;
+    float gusts = 1.0f;  // The wind's strength, set in the menu.
     GlyFlight *flight = nullptr;  // The one being played.
     float flown = 0.0f;           // Seconds into it.
     std::vector<Ball> balls;
@@ -247,9 +249,15 @@ struct Demo {
         if (!gly_input(app, &input) || input.closing) return;
         if (input.frame == 0) start(app);
 
-        auto held = [app](GlyKey a, GlyKey b) { return gly_key_down(app, a) || gly_key_down(app, b) ? 1.0f : 0.0f; };
-        float right = held(GLY_KEY_D, GLY_KEY_RIGHT) - held(GLY_KEY_A, GLY_KEY_LEFT) + input.pad.stick.x;
-        float away = held(GLY_KEY_W, GLY_KEY_UP) - held(GLY_KEY_S, GLY_KEY_DOWN) + input.pad.stick.y;
+        // While the menu is open, the keys and the pad are its own.
+        gly_ui_begin(app);
+        const bool busy = gly_ui_wants_keys(app);
+        auto held = [app, busy](GlyKey a, GlyKey b) {
+            return !busy && (gly_key_down(app, a) || gly_key_down(app, b)) ? 1.0f : 0.0f;
+        };
+        auto pressed = [app, busy](GlyKey key) { return !busy && gly_key_pressed(app, key); };
+        float right = held(GLY_KEY_D, GLY_KEY_RIGHT) - held(GLY_KEY_A, GLY_KEY_LEFT) + (busy ? 0.0f : input.pad.stick.x);
+        float away = held(GLY_KEY_W, GLY_KEY_UP) - held(GLY_KEY_S, GLY_KEY_DOWN) + (busy ? 0.0f : input.pad.stick.y);
         float dt = input.dt, time = input.time;
         if (shot) {
             // The same picture every time: a fixed clock, and a walk into the balls.
@@ -263,16 +271,16 @@ struct Demo {
             }
             if (input.frame == 215) drop_ball(3.2f);
         }
-        if (gly_key_pressed(app, GLY_KEY_SPACE)) drop_ball(6.0f);
+        if (pressed(GLY_KEY_SPACE)) drop_ball(6.0f);
         // P shows where each frame's time goes, O measures what each switch of the look costs.
         static bool profiled = false;
-        if (gly_key_pressed(app, GLY_KEY_P)) gly_set_profile(app, profiled = !profiled);
-        if (gly_key_pressed(app, GLY_KEY_O)) {
+        if (pressed(GLY_KEY_P)) gly_set_profile(app, profiled = !profiled);
+        if (pressed(GLY_KEY_O)) {
             gly_set_profile(app, profiled = true);
             gly_compare(app);
         }
-        const bool edit = gly_key_pressed(app, GLY_KEY_C);
-        const bool play = gly_key_pressed(app, GLY_KEY_V);
+        const bool edit = pressed(GLY_KEY_C);
+        const bool play = pressed(GLY_KEY_V);
         if ((edit || play) && flight) {
             gly_set_turn(app, 0.0f);
             gly_flight_free(flight);
@@ -284,14 +292,15 @@ struct Demo {
             flown = 0.0f;
         }
         if (edit) gly_edit_flight(app, "flight.txt");
-        if (gly_key_pressed(app, GLY_KEY_ESCAPE)) gly_quit(app);
+        if (pressed(GLY_KEY_ESCAPE)) gly_quit(app);
+        if (pressed(GLY_KEY_M)) menu = true;
 
         const float length = std::hypot(right, away);
         const float speed = length > 0.0f ? 2.6f * dt / length : 0.0f;
         // Gusts from behind the wall: cloth hardly flutters in a steady wind.
         clock += dt;
-        const float gust = 2.0f + 1.6f * std::sin(clock * 2.3f);
-        const float side = 1.5f * std::sin(clock * 1.3f);
+        const float gust = gusts * (2.0f + 1.6f * std::sin(clock * 2.3f));
+        const float side = gusts * 1.5f * std::sin(clock * 1.3f);
         gly_physics_wind(physics, {(side - gust) * DIAGONAL, (-side - gust) * DIAGONAL, 0.0f});
         gly_physics_step(physics, dt);
         gly_character_move(physics, walker,
@@ -314,6 +323,15 @@ struct Demo {
         // A dark copy behind, so that it reads over anything.
         gly_batch_text(ui, {x - 2.0f, input.height * 0.08f - 2.0f}, GLY_FACE_TITLE, size, {0.0f, 0.0f, 0.0f}, words);
         gly_batch_text(ui, {x, input.height * 0.08f}, GLY_FACE_TITLE, size, {0.85f, 0.8f, 0.68f}, words);
+
+        if (menu) {
+            gly_ui_panel(app, {0.5f, 0.6f}, 32);
+            gly_ui_slider(app, "Wind", &gusts, 0.0f, 3.0f, 0.1f);
+            if (gly_ui_button(app, "Drop a ball")) drop_ball(6.0f);
+            if (gly_ui_button(app, "Close") || gly_ui_back(app)) menu = false;
+            gly_ui_panel_end(app);
+        }
+        gly_ui_end(app);
 
         scene->camera_target = at(0.0f, 0.8f, 0.8f);
         // Stands further off in a narrow window, so that the lamps stay in view.

@@ -24,6 +24,7 @@ use crate::renderer::{
 };
 use crate::rig::{Place, Pose, Rig, Transform};
 use crate::text::{self, Face};
+use crate::ui::{Given, Part, Style, Ui};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use miniquad::MouseButton;
 use std::collections::BTreeSet;
@@ -336,6 +337,24 @@ pub struct GlyCursorGlyph {
     /// Radians anticlockwise.
     pub angle: f32,
     pub color: GlyVec3,
+}
+
+/// How the menus look, see `gly_ui_style`. All fields count.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyUiStyle {
+    /// Height of a character in pixels where the window's shorter side is 720, 4 to 200. Starts at 22.
+    pub size: f32,
+    /// The colours, each part 0 to 16. Starts at (0.9, 0.95, 0.85).
+    pub text: GlyVec3,
+    /// The panel, and the inside of the focused text field. Starts at (0.03, 0.035, 0.05).
+    pub back: GlyVec3,
+    /// Behind a widget. Starts at (0.09, 0.10, 0.13).
+    pub field: GlyVec3,
+    /// Behind the focused one. Starts at (0.42, 0.27, 0.08).
+    pub focus: GlyVec3,
+    /// Text of the focused one, and the caret. Starts at (1.0, 0.9, 0.6).
+    pub lit: GlyVec3,
 }
 
 /// The gamepad. All zero without one.
@@ -1542,6 +1561,263 @@ pub unsafe extern "C" fn gly_project(app: *mut App, scene: *const GlyScene, poin
         *out = out2(scene.camera.project(three(point)?));
         Ok(())
     })
+}
+
+// --- UI ---
+
+/// A widget's label, copied. Unlike `words` it goes by characters, so that one not in the atlas is one `?`.
+unsafe fn label(p: *const c_char) -> Checked<String> {
+    if p.is_null() {
+        return Err("null text");
+    }
+    Ok(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+/// The app's `Ui`, reached through the pointer alone.
+unsafe fn ui_of<'a>(app: *mut App) -> Checked<&'a mut Ui> {
+    let app = some(app)?;
+    Ok(unsafe { &mut (*app).ui })
+}
+
+/// Takes the frame's input for the menus. Call this and `gly_ui_end` once every frame, also with no menu open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_begin(app: *mut App) -> bool {
+    done("gly_ui_begin", || {
+        let app = some(app)?;
+        unsafe {
+            let given = Given {
+                frame: (*app).frame,
+                dt: (*app).dt,
+                screen: (*app).screen,
+                mouse: (*app).mouse,
+                wheel: (*app).wheel.y,
+                clicked: (*app).buttons.pressed.contains(&MouseButton::Left),
+                held: (*app).buttons.held.contains(&MouseButton::Left),
+                pad: (*app).pad,
+                strokes: &(*app).strokes,
+            };
+            (*app).ui.start(&given);
+        }
+        Ok(())
+    })
+}
+
+/// Draws what was made since `gly_ui_begin` into `GLY_LAYER_UI`. False without a begin, or with a panel not ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_end(app: *mut App) -> bool {
+    done("gly_ui_end", || {
+        let app = some(app)?;
+        unsafe { (*app).ui.finish(&mut (*app).layers.ui) }
+    })
+}
+
+/// Sets how the menus look from the next widget on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_style(app: *mut App, style: *const GlyUiStyle) -> bool {
+    done("gly_ui_style", || {
+        let ui = unsafe { ui_of(app) }?;
+        let style = *unsafe { get(style) }?;
+        let color = |c: GlyVec3| -> Checked<Vec3> {
+            for part in [c.x, c.y, c.z] {
+                within(part, 0.0, 16.0, "a colour outside 0 to 16")?;
+            }
+            Ok(vec3(c.x, c.y, c.z))
+        };
+        ui.style = Style {
+            size: within(style.size, 4.0, 200.0, "a size outside 4 to 200")?,
+            text: color(style.text)?,
+            back: color(style.back)?,
+            field: color(style.field)?,
+            focus: color(style.focus)?,
+            lit: color(style.lit)?,
+        };
+        Ok(())
+    })
+}
+
+/// Opens a box of widgets `columns` characters wide (1 to 200). `place` is 0 to 1 of the window, y up.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_panel(app: *mut App, place: GlyVec2, columns: usize) -> bool {
+    done("gly_ui_panel", || {
+        let ui = unsafe { ui_of(app) }?;
+        for part in [place.x, place.y] {
+            within(part, 0.0, 1.0, "a place outside 0 to 1")?;
+        }
+        if !(1..=200).contains(&columns) {
+            return Err("columns outside 1 to 200");
+        }
+        ui.open_panel(vec2(place.x, place.y), columns)
+    })
+}
+
+/// Closes the panel of `gly_ui_panel`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_panel_end(app: *mut App) -> bool {
+    done("gly_ui_panel_end", || unsafe { ui_of(app) }?.close(Part::Panel))
+}
+
+/// The widgets up to `gly_ui_row_end` stand side by side, `cells` of them (1 to 64) sharing the width.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_row(app: *mut App, cells: usize) -> bool {
+    done("gly_ui_row", || {
+        let ui = unsafe { ui_of(app) }?;
+        if !(1..=64).contains(&cells) {
+            return Err("cells outside 1 to 64");
+        }
+        ui.open(Part::Row, cells)
+    })
+}
+
+/// Closes the row of `gly_ui_row`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_row_end(app: *mut App) -> bool {
+    done("gly_ui_row_end", || unsafe { ui_of(app) }?.close(Part::Row))
+}
+
+/// The widgets up to `gly_ui_column_end` stand one below the other, in one cell of a row.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_column(app: *mut App) -> bool {
+    done("gly_ui_column", || unsafe { ui_of(app) }?.open(Part::Column, 1))
+}
+
+/// Closes the column of `gly_ui_column`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_column_end(app: *mut App) -> bool {
+    done("gly_ui_column_end", || unsafe { ui_of(app) }?.close(Part::Column))
+}
+
+/// One line of text. True if it was drawn.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_label(app: *mut App, text: *const c_char) -> bool {
+    done("gly_ui_label", || {
+        let ui = unsafe { ui_of(app) }?;
+        let text = unsafe { label(text) }?;
+        if !ui.in_panel() {
+            return Err("a widget outside a panel");
+        }
+        ui.label(&text);
+        Ok(())
+    })
+}
+
+/// True when pressed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_button(app: *mut App, text: *const c_char) -> bool {
+    tried("gly_ui_button", false, || {
+        let ui = unsafe { ui_of(app) }?;
+        Ok(ui.button(&unsafe { label(text) }?))
+    })
+}
+
+/// True when toggled, and `*on` is the new state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_checkbox(app: *mut App, text: *const c_char, on: *mut bool) -> bool {
+    tried("gly_ui_checkbox", false, || {
+        let ui = unsafe { ui_of(app) }?;
+        let text = unsafe { label(text) }?;
+        Ok(ui.checkbox(&text, unsafe { get_mut(on) }?))
+    })
+}
+
+/// A value from `low` to `high`, moved in `step`s; a `step` of 0 is smooth. True when changed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_slider(
+    app: *mut App,
+    text: *const c_char,
+    value: *mut f32,
+    low: f32,
+    high: f32,
+    step: f32,
+) -> bool {
+    tried("gly_ui_slider", false, || {
+        let ui = unsafe { ui_of(app) }?;
+        let text = unsafe { label(text) }?;
+        let value = unsafe { get_mut(value) }?;
+        sane(&[*value, low, high, step])?;
+        if low >= high {
+            return Err("low is not below high");
+        }
+        if step < 0.0 {
+            return Err("a step below 0");
+        }
+        Ok(ui.slider(&text, value, low..=high, step))
+    })
+}
+
+/// `rows` (1 to 100) of the `n` items at a time, `*chosen` of them marked. True when the choice moves or an item is
+/// pressed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_list(
+    app: *mut App,
+    text: *const c_char,
+    items: *const *const c_char,
+    n: usize,
+    chosen: *mut usize,
+    rows: usize,
+) -> bool {
+    tried("gly_ui_list", false, || {
+        let ui = unsafe { ui_of(app) }?;
+        let text = unsafe { label(text) }?;
+        let items = unsafe { slice(items, n) }?;
+        let items = items.iter().map(|&item| unsafe { label(item) }).collect::<Checked<Vec<_>>>()?;
+        let chosen = unsafe { get_mut(chosen) }?;
+        if !(1..=100).contains(&rows) {
+            return Err("rows outside 1 to 100");
+        }
+        Ok(ui.list(&text, &items, chosen, rows))
+    })
+}
+
+/// The body of `gly_ui_text`, apart so that a test needs no `App`.
+unsafe fn edit(ui: &mut Ui, text: &str, buffer: *mut c_char, capacity: usize) -> Checked<bool> {
+    if buffer.is_null() {
+        return Err("null buffer");
+    }
+    if !(1..=65536).contains(&capacity) {
+        return Err("a capacity outside 1 to 65536");
+    }
+    // Byte by byte: what lies past the NUL may never have been written.
+    let n = (0..capacity).find(|&i| unsafe { *buffer.add(i) } == 0).ok_or("no NUL within the capacity")?;
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), n) };
+    // A lossy copy written back would destroy it.
+    let mut typed = std::str::from_utf8(bytes).map_err(|_| "the text is not UTF-8")?.to_owned();
+    // Each typed character is one byte.
+    let most = capacity - 1 - (n - typed.chars().count());
+    let changed = ui.text(text, &mut typed, most);
+    if changed && typed.len() < capacity {
+        unsafe {
+            std::ptr::copy_nonoverlapping(typed.as_ptr(), buffer.cast::<u8>(), typed.len());
+            *buffer.add(typed.len()) = 0;
+        }
+    }
+    Ok(changed)
+}
+
+/// A line to type in: UTF-8 ending in NUL within `capacity` (1 to 65536) bytes, edited in place. True when changed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_text(app: *mut App, text: *const c_char, buffer: *mut c_char, capacity: usize) -> bool {
+    tried("gly_ui_text", false, || {
+        let ui = unsafe { ui_of(app) }?;
+        unsafe { edit(ui, &label(text)?, buffer, capacity) }
+    })
+}
+
+/// Escape or the pad's east button, on a frame after one with a panel. True once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_back(app: *mut App) -> bool {
+    tried("gly_ui_back", false, || Ok(unsafe { ui_of(app) }?.back()))
+}
+
+/// The mouse is over a panel, or its button was pressed on one. As of `gly_ui_begin`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_wants_mouse(app: *mut App) -> bool {
+    tried("gly_ui_wants_mouse", false, || Ok(unsafe { ui_of(app) }?.wants_mouse()))
+}
+
+/// There were widgets last frame: the keys and the pad are theirs. As of `gly_ui_begin`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_ui_wants_keys(app: *mut App) -> bool {
+    tried("gly_ui_wants_keys", false, || Ok(unsafe { ui_of(app) }?.wants_keys()))
 }
 
 // --- Batches ---
@@ -3867,6 +4143,61 @@ mod tests {
             }
             gly_physics_free(p);
         }
+    }
+
+    #[test]
+    fn no_menu_call_without_an_app_crashes() {
+        let (app, s) = (null_mut(), c"a".as_ptr());
+        let style = GlyUiStyle { size: 22.0, text: ONE, back: NONE, field: NONE, focus: NONE, lit: ONE };
+        let place = GlyVec2 { x: 0.5, y: 0.5 };
+        unsafe {
+            assert!(!gly_ui_begin(app) && !gly_ui_end(app) && !gly_ui_style(app, &style));
+            assert!(!gly_ui_panel(app, place, 10) && !gly_ui_panel_end(app));
+            assert!(!gly_ui_row(app, 2) && !gly_ui_row_end(app) && !gly_ui_column(app) && !gly_ui_column_end(app));
+            assert!(!gly_ui_label(app, s) && !gly_ui_button(app, s) && !gly_ui_checkbox(app, s, null_mut()));
+            assert!(!gly_ui_slider(app, s, null_mut(), 0.0, 1.0, 0.0));
+            assert!(!gly_ui_list(app, s, null(), 0, null_mut(), 1) && !gly_ui_text(app, s, null_mut(), 8));
+            assert!(!gly_ui_back(app) && !gly_ui_wants_mouse(app) && !gly_ui_wants_keys(app));
+        }
+    }
+
+    #[test]
+    fn a_text_field_keeps_within_its_buffer() {
+        use crate::app::Stroke;
+        let mut ui = Ui::default();
+        // One frame with a panel that holds the field alone, which has the focus from the second on.
+        let mut frame = 0;
+        let mut run = |strokes: &[Stroke], buffer: &mut [u8], capacity: usize| {
+            frame += 1;
+            let screen = vec2(1280.0, 720.0);
+            let pad = PadState::default();
+            ui.start(&Given {
+                frame,
+                dt: 0.02,
+                screen,
+                mouse: Vec2::ZERO,
+                wheel: 0.0,
+                clicked: false,
+                held: false,
+                pad,
+                strokes,
+            });
+            ui.open_panel(vec2(0.5, 0.5), 20).unwrap();
+            let changed = unsafe { edit(&mut ui, "name", buffer.as_mut_ptr().cast(), capacity) };
+            ui.close(Part::Panel).unwrap();
+            ui.finish(&mut Batch::default()).unwrap();
+            changed
+        };
+        assert!(run(&[], &mut b"abc".to_owned(), 3).is_err() && run(&[], &mut [0], 0).is_err());
+        let mut latin = *b"\xfc\0";
+        assert!(run(&[], &mut latin, 2).is_err() && latin == *b"\xfc\0");
+        let mut full = *b"\xc3\xbc\0";
+        run(&[], &mut full, 3).unwrap();
+        assert_eq!(run(&[Stroke::Char(b'a')], &mut full, 3), Ok(false));
+        assert_eq!(full, *b"\xc3\xbc\0");
+        let mut room = *b"\xc3\xbc\0??";
+        assert_eq!(run(&[Stroke::Char(b'a'), Stroke::Char(b'b')], &mut room, 4), Ok(true));
+        assert_eq!(room, *b"\xc3\xbca\0?");
     }
 
     #[test]
