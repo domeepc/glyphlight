@@ -2762,6 +2762,184 @@ mod tests {
         }
     }
 
+    /// 100 figures walking in smoke at 1920x1080, some in fur, scales or long hair and some with a light, all within
+    /// `FIGURE_TRIANGLES`: what each stage takes, and by itself each part of what the game and the renderer do for them.
+    #[cfg(not(target_os = "macos"))]
+    fn hundred_figures() {
+        use crate::hair::{Coat, Fur, Hair, Kind, scalp};
+        use crate::mesh::Material;
+        use crate::particles::Emitter;
+        use crate::profile::{Part, STAGES, Stage};
+        use crate::rig::{Place, Rig};
+        use std::collections::BTreeMap;
+        const FRAMES: usize = 480;
+        /// From here on the parts are timed too, which does their work twice.
+        const PARTS: usize = 300;
+        let mut r = Renderer::new();
+        let mut b = Batch::default();
+        b.sheet(vec2(-24.0, -24.0), 48.0, 96, Material::Ground, |_| (0.0, Vec3::splat(0.25)));
+        for i in 0..36 {
+            let at = vec2((i % 6) as f32, (i / 6) as f32) * 6.0 - 15.0;
+            b.block(at.extend(1.0), vec3(0.4, 0.4, 1.0), 0.3, vec3(0.5, 0.45, 0.4), Material::Stone);
+        }
+        r.load_world(&[(Vec2::ZERO, b)]);
+        r.lamps = (0..4)
+            .map(|i| {
+                let at = vec2((i % 2) as f32, (i / 2) as f32) * 8.0 - 4.0;
+                Lamp { at: at.extend(2.5), radius: 10.0, color: vec3(1.5, 0.7, 0.4) }
+            })
+            .collect();
+        let rig = Rig::load(include_bytes!("../tests/figure.glb")).unwrap();
+        let walk = rig.clip("walk").unwrap();
+        let head = rig.bone("head").unwrap();
+        let mut coats: Vec<Option<Coat>> = (0..20).map(|_| None).collect();
+        let mut manes: Vec<Hair> =
+            (0..10).map(|_| Hair::new(&scalp(Vec3::splat(0.12), Vec3::NEG_Y, 24), 0.4)).collect();
+        let mut smoke: Vec<Emitter> =
+            (0..4).map(|i| Emitter::smoke(vec3(i as f32 * 4.0 - 6.0, 2.0, 0.2), 0.4, i)).collect();
+        r.profile.on = true;
+        (r.look.shadows, r.look.glow_shadows, r.look.glow_light) = (true, true, 1.0);
+        let mut read = vec![0; fog::SIDE * fog::SIDE * 4];
+        let mut layers = Layers::default();
+        let mut time = 0.0;
+        for deep in [false, true] {
+            r.look.deep = deep;
+            let mut times = BTreeMap::<&str, Vec<f32>>::new();
+            let mut stages = vec![Vec::new(); STAGES.len()];
+            for frame in 0..FRAMES {
+                time += 1.0 / 60.0;
+                let mut spent = BTreeMap::<&str, f32>::new();
+                let mut clock = |name: &'static str, began: Instant| {
+                    *spent.entry(name).or_default() += began.elapsed().as_secs_f32() * 1000.0;
+                };
+                layers.clear();
+                let out = &mut layers.actors;
+                for i in 0..100 {
+                    let began = Instant::now();
+                    let pose = rig.sample(walk, time + i as f32 * 0.37, true);
+                    let at =
+                        vec2((i % 10) as f32, (i / 10) as f32) * 1.5 - 6.75 + vec2(0.0, (time * 0.5 + i as f32).sin());
+                    let place = Place { pos: at.extend(0.0), yaw: i as f32, scale: 1.0 };
+                    clock("sample", began);
+                    let (from, began) = (out.indices.len(), Instant::now());
+                    rig.draw(&pose, &place, out);
+                    clock("Rig::draw", began);
+                    let began = Instant::now();
+                    if let Some(coat) = coats.get_mut(i) {
+                        let kind = if i < 10 { Kind::Hair } else { Kind::Scales };
+                        let fur = match kind {
+                            Kind::Hair => Fur { length: 0.08, density: 1200.0, ..Default::default() },
+                            Kind::Scales => Fur { length: 0.08, thick: 0.05, ..Default::default() },
+                        };
+                        let coat = coat.get_or_insert_with(|| Coat::new(out, from, fur, kind));
+                        coat.grow(out, from, 1.0 / 60.0, Vec3::X * 0.5);
+                        clock(if i < 10 { "Coat::grow, fur" } else { "Coat::grow, scales" }, began);
+                    } else if let Some(mane) = manes.get_mut(i - 20) {
+                        let bone = rig.bone_at(&pose, &place, head);
+                        let (_, turn, at) = bone.to_scale_rotation_translation();
+                        mane.step(1.0 / 60.0, at, turn.normalize(), Vec3::X * 0.5, &[(at, 0.12)]);
+                        mane.draw(out, vec3(0.2, 0.1, 0.05), vec3(0.4, 0.2, 0.1), Material::Cloth);
+                        clock("Hair", began);
+                    } else if i < 40 {
+                        let at = rig.bone_at(&pose, &place, head).translation;
+                        out.block(at.into(), Vec3::splat(0.04), 0.0, vec3(1.0, 0.7, 0.3), Material::Glow);
+                    }
+                }
+                let began = Instant::now();
+                for e in &mut smoke {
+                    e.step(1.0 / 60.0, vec2(0.2, 0.0), |_, _| None);
+                    e.draw(&mut layers.still);
+                }
+                clock("smoke", began);
+                let screen = vec2(1920.0, 1080.0);
+                let scene = Scene {
+                    camera: Camera { target: vec3(0.0, 0.0, 0.8), screen, zoom: 1.0, turn: 0.0 },
+                    time,
+                    player: Vec3::ZERO,
+                    lantern: (vec3(0.4, -0.3, 1.0), 8.0),
+                    moonlight: 1.0,
+                    dread: 0.0,
+                    memory: 0.0,
+                    cut_away: 0.0,
+                    cut: 0,
+                };
+                r.draw(&scene, &layers);
+                if frame >= PARTS {
+                    let actors = &layers.actors;
+                    let mut part = |name: &'static str, run: &mut dyn FnMut()| {
+                        let began = Instant::now();
+                        run();
+                        clock(name, began);
+                    };
+                    part("in draw: trace::solids", &mut || drop(std::hint::black_box(trace::solids(actors))));
+                    part("in draw: trace::unlit", &mut || drop(std::hint::black_box(trace::unlit(actors))));
+                    part("in draw: glow::glowing", &mut || drop(std::hint::black_box(glow::glowing(actors))));
+                    let mut sent = None;
+                    part("in draw: figures' upload", &mut || sent = Some(r.bind_solids(actors, BufferUsage::Stream)));
+                    let sent = sent.unwrap();
+                    r.ctx.delete_buffer(sent.vertex_buffers[0]);
+                    r.ctx.delete_buffer(sent.index_buffer);
+                    let work = r.tracer.work();
+                    let lights: Vec<_> = work.light.lamps.stand().collect();
+                    let stood = work.stood.as_ref().unwrap();
+                    part("in upload: pack the figures' trees", &mut || {
+                        let mut texels = Vec::new();
+                        for tree in [Some(stood), work.glow_figures()].into_iter().flatten() {
+                            tree.texels(&mut texels);
+                        }
+                        drop(std::hint::black_box(texels));
+                    });
+                    let shade = &mut work.light.shade;
+                    part("in shade: fill_air", &mut || shade.fill_air(stood, Vec2::ZERO));
+                    let slots = 1 + work.light.lamps.most();
+                    part("in shade: fill_veils", &mut || shade.fill_veils(&work.smoke, &lights, slots));
+                }
+                // Waits for the graphics card, or its clocks would be read before they stop.
+                r.ctx.texture_read_pixels(r.fog, &mut read);
+                // The first ones trace the maps, plant the coats and fill the smoke.
+                if frame >= 120 {
+                    spent.into_iter().for_each(|(name, ms)| times.entry(name).or_default().push(ms));
+                }
+                if (120..PARTS).contains(&frame) {
+                    for &(stage, ..) in STAGES {
+                        stages[stage as usize].extend(r.profile.get(stage));
+                    }
+                }
+            }
+            let median = |all: &mut Vec<f32>| {
+                all.sort_by(f32::total_cmp);
+                all.get(all.len() / 2).copied().unwrap_or(0.0)
+            };
+            let count = |b: &Batch| b.indices.len() / 3;
+            let bodies = count(&layers.actors) - layers.actors.shadowless.iter().map(|r| r.len() / 3).sum::<usize>();
+            assert!(bodies <= FIGURE_TRIANGLES, "{bodies} triangles: these figures throw no shadows");
+            println!("deep {deep}: {} triangles, {bodies} of them not fur", count(&layers.actors));
+            let mut of = [0.0; 3];
+            for &(stage, name, part) in STAGES {
+                let seen = &mut stages[stage as usize];
+                // One that never changes is smoothed no more: a map drawn once, at the start.
+                let ms = if seen.iter().any(|ms| *ms != seen[0]) { median(seen) } else { 0.0 };
+                if !matches!(stage, Stage::Frame | Stage::Game | Stage::Wait) {
+                    of[part as usize] += ms;
+                }
+                println!("  {:<38}{ms:>7.2}", format!("{part:?} {}", name.to_string_lossy()));
+            }
+            for (name, all) in &mut times {
+                let ms = median(all);
+                of[Part::Main as usize] += if name.starts_with("in ") { 0.0 } else { ms };
+                println!("  {name:<38}{ms:>7.2}");
+            }
+            println!("main {:.2} ms, trace {:.2} ms, gpu {:.2} ms", of[0], of[1], of[2]);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[ignore = "needs a window and a graphics card; run with --release"]
+    fn a_hundred_figures() {
+        in_a_window("a_hundred_figures", hundred_figures);
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore = "needs a window and a graphics card; run with --release"]
