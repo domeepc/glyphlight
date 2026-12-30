@@ -85,7 +85,8 @@ screen shows. `camera.project(point)` gives window pixels with y up, the same as
 `app.edit_flight(path)` (`gly_edit_flight`) opens the in-engine camera editor; bind it to a debug key. Play what it
 saved with `scene.camera = flight.at(time, app.screen)` from `film::Flight::load` (`gly_flight_load`,
 `gly_flight_at`), counting `time` yourself. The game runs on under it: pause what must wait while `app.editing()` or
-while a flight plays, and stream a large world round the flight's target. See the guide, "Camera flights".
+while a flight plays, and stream a large world round the flight's target. With a window loop of your own, run `film::Editor`
+yourself; its `origin` shows a flight stored relative to a spot. See the guide, "Camera flights".
 
 ### The C route
 

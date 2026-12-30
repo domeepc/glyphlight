@@ -1,10 +1,11 @@
 //! Camera flights for cutscenes: `Flight` is the data a game plays, `Editor` the in-engine mode that makes one.
-use crate::app::{Input, shadowed};
+use crate::app::shadowed;
 use crate::camera::Camera;
 use crate::mesh::Batch;
 use crate::text::{self, BLOCK, Face};
 use glam::{Vec2, Vec3, vec2, vec3};
 use miniquad::{KeyCode, MouseButton};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -173,8 +174,26 @@ fn read(path: &Path) -> Result<Flight, String> {
     Ok(Flight::parse(&text)?)
 }
 
-/// The mode that flies a free camera and keeps its keys in a file. The engine owns it, see `App::edit_flight`.
-pub(crate) struct Editor {
+/// What the `Editor` is told of one frame's input.
+#[derive(Clone, Copy)]
+pub struct Controls<'a> {
+    pub keys_held: &'a HashSet<KeyCode>,
+    /// Went down since the last frame; a key repeating does not count.
+    pub keys_pressed: &'a HashSet<KeyCode>,
+    pub buttons_held: &'a HashSet<MouseButton>,
+    pub buttons_pressed: &'a HashSet<MouseButton>,
+    /// How far the wheel turned since the last frame.
+    pub wheel: Vec2,
+    /// The pointer in window pixels, y up.
+    pub pointer: Vec2,
+}
+
+/// The mode that flies a free camera and keeps its keys in a file. `App::edit_flight` runs one by itself; with a window
+/// loop of your own, open one, `step` it every frame until it says it is over, and `save` it if the window closes first.
+pub struct Editor {
+    /// The keys in the file are counted from this spot, and the flight is shown there. Whoever plays it adds the spot
+    /// to the target of `Flight::at`.
+    pub origin: Vec3,
     path: PathBuf,
     flight: Flight,
     /// Changed since the file was read or written.
@@ -191,15 +210,14 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
-    /// Opens `path` in `slot`. A missing file starts empty; one that does not read is refused, so that saving can
-    /// never overwrite it.
-    pub(crate) fn open(slot: &mut Option<Editor>, path: &Path) -> Result<(), String> {
-        if slot.is_some() {
-            return Err("a flight is open already".into());
-        }
+    /// Opens `path`. A missing file starts empty; one that does not read is refused, so that saving can never overwrite
+    /// it.
+    pub fn open(path: impl AsRef<Path>) -> Result<Editor, String> {
+        let path = path.as_ref();
         let missing = matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         let flight = if missing { Flight::default() } else { Flight::load(path)? };
-        *slot = Some(Editor {
+        Ok(Editor {
+            origin: Vec3::ZERO,
             path: path.to_path_buf(),
             view: (!flight.keys.is_empty()).then(|| flight.key_at(0.0)),
             flight,
@@ -208,12 +226,11 @@ impl Editor {
             playing: false,
             mouse: Vec2::ZERO,
             note: if missing { "a new flight".into() } else { String::new() },
-        });
-        Ok(())
+        })
     }
 
-    /// Writes unsaved changes. False, with the reason in `note`, if it could not.
-    pub(crate) fn save(&mut self) -> bool {
+    /// Writes unsaved changes. False if it could not, with the reason on screen and on stderr.
+    pub fn save(&mut self) -> bool {
         if self.dirty {
             match self.flight.save(&self.path) {
                 Ok(()) => (self.dirty, self.note) = (false, "saved".into()),
@@ -232,14 +249,18 @@ impl Editor {
         (0..self.flight.keys.len()).min_by(|a, b| far(a).total_cmp(&far(b)))
     }
 
-    /// Takes one frame's input. Gives the camera to look through, and whether the editor is left.
-    pub(crate) fn step(&mut self, input: &Input, mouse: Vec2, dt: f32, game: &Camera) -> (Camera, bool) {
-        let down = |key| input.keys.held.contains(&key);
-        let pressed = |key| input.keys.pressed.contains(&key);
+    /// Takes one frame's input and draws the editor into `ui`, where the game's own labels would be out of place. Gives
+    /// the camera to look through, and whether the editor is over and to be dropped. `game` is the camera the game would
+    /// have used, with the window's size.
+    pub fn step(&mut self, input: &Controls, dt: f32, game: &Camera, ui: &mut Batch) -> (Camera, bool) {
+        let down = |key| input.keys_held.contains(&key);
+        let pressed = |key| input.keys_pressed.contains(&key);
         let axis = |plus, minus| down(plus) as i32 as f32 - down(minus) as i32 as f32;
-        let moved = mouse - self.mouse;
-        self.mouse = mouse;
-        let mut view = self.view.unwrap_or(Key { time: 0.0, target: game.target, zoom: game.zoom, turn: game.turn });
+        let moved = input.pointer - self.mouse;
+        self.mouse = input.pointer;
+        // The view, like the keys, is counted from `origin`.
+        let new = || Key { time: 0.0, target: game.target - self.origin, zoom: game.zoom, turn: game.turn };
+        let mut view = self.view.unwrap_or_else(new);
         let at = Camera { target: view.target, screen: game.screen, zoom: view.zoom, turn: view.turn };
 
         // Flying.
@@ -252,7 +273,7 @@ impl Editor {
             view.zoom *= (input.wheel.y.clamp(-1.0, 1.0) * 0.1).exp();
         }
         // A drag starts where the button went down, not where the pointer was before.
-        let drags = |b| input.buttons.held.contains(&b) && !input.buttons.pressed.contains(&b);
+        let drags = |b| input.buttons_held.contains(&b) && !input.buttons_pressed.contains(&b);
         let ppu = at.pixels_per_unit();
         if drags(MouseButton::Left) && ppu > 0.0 {
             view.target -= ((at.right() * moved.x + at.away() * moved.y * 2.0) / ppu).extend(0.0);
@@ -318,7 +339,10 @@ impl Editor {
         if pressed(KeyCode::Escape) {
             leave |= self.save();
         }
-        (Camera { target: view.target, screen: game.screen, zoom: view.zoom, turn: view.turn }, leave)
+        let target = view.target + self.origin;
+        let camera = Camera { target, screen: game.screen, zoom: view.zoom, turn: view.turn };
+        self.draw(&camera, ui);
+        (camera, leave)
     }
 
     /// Sets `view` as the key at the playhead, in place of one close by.
@@ -355,7 +379,7 @@ impl Editor {
     }
 
     /// The path, the marks of the keys and, along the bottom, the list, the help and the timeline.
-    pub(crate) fn draw(&self, camera: &Camera, ui: &mut Batch) {
+    fn draw(&self, camera: &Camera, ui: &mut Batch) {
         let screen = camera.screen;
         let size = (screen.y / 40.0).min(screen.x / 30.0).min(18.0);
         let (pale, warm, lit) = (vec3(0.9, 0.95, 0.85), vec3(1.0, 0.75, 0.3), vec3(0.4, 1.0, 1.0));
@@ -367,14 +391,14 @@ impl Editor {
         if keys.len() > 1 {
             let dots = (keys.len() * 24).min(600);
             for i in 0..=dots {
-                let p = camera.project(self.flight.key_at(duration * i as f32 / dots as f32).target);
+                let p = camera.project(self.flight.key_at(duration * i as f32 / dots as f32).target + self.origin);
                 if seen(p) {
                     shadowed(ui, p, size, warm, ".");
                 }
             }
         }
         for (i, key) in keys.iter().enumerate() {
-            let p = camera.project(key.target);
+            let p = camera.project(key.target + self.origin);
             if seen(p) {
                 let color = if nearest == Some(i) { lit } else { warm };
                 shadowed(ui, p, size * 1.2, color, &format!("+{}", i + 1));
@@ -506,19 +530,42 @@ mod tests {
     }
 
     fn press(editor: &mut Editor, keys: &[KeyCode]) -> bool {
-        let mut input = Input::default();
-        input.keys.pressed.extend(keys);
+        step(editor, keys).1
+    }
+
+    fn step(editor: &mut Editor, keys: &[KeyCode]) -> (Camera, bool) {
+        let (keys, none, buttons) = (keys.iter().copied().collect(), HashSet::new(), HashSet::new());
+        let input = Controls {
+            keys_held: &none,
+            keys_pressed: &keys,
+            buttons_held: &buttons,
+            buttons_pressed: &buttons,
+            wheel: Vec2::ZERO,
+            pointer: Vec2::ZERO,
+        };
         let game = Camera { target: vec3(3.0, 4.0, 0.0), screen: vec2(800.0, 600.0), zoom: 2.0, turn: 1.0 };
-        editor.step(&input, Vec2::ZERO, 0.02, &game).1
+        editor.step(&input, 0.02, &game, &mut Batch::default())
+    }
+
+    #[test]
+    fn keys_are_counted_from_the_origin_and_shown_there() {
+        let path = scratch("origin");
+        let mut editor = Editor::open(&path).unwrap();
+        editor.origin = vec3(10.0, 20.0, 1.0);
+        let (camera, _) = step(&mut editor, &[KeyCode::K]);
+        assert_eq!(camera.target, vec3(3.0, 4.0, 0.0), "a new flight starts at the game's camera");
+        assert!(press(&mut editor, &[KeyCode::Escape]));
+        assert_eq!(Flight::load(&path).unwrap().keys[0].target, vec3(-7.0, -16.0, -1.0));
+        let mut editor = Editor::open(&path).unwrap();
+        editor.origin = vec3(100.0, 0.0, 0.0);
+        assert_eq!(step(&mut editor, &[]).0.target, vec3(93.0, -16.0, -1.0));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn the_editor_sets_moves_and_deletes_keys_and_keeps_the_file_safe() {
         let path = scratch("editor");
-        let mut slot = None;
-        Editor::open(&mut slot, &path).unwrap();
-        assert!(Editor::open(&mut slot, &path).is_err(), "not twice");
-        let editor = slot.as_mut().unwrap();
+        let editor = &mut Editor::open(&path).unwrap();
         press(editor, &[KeyCode::K]);
         press(editor, &[KeyCode::K]);
         let times = |e: &Editor| e.flight.keys.iter().map(|k| k.time).collect::<Vec<_>>();
@@ -540,15 +587,13 @@ mod tests {
         assert_eq!(Flight::load(&path).unwrap().keys.len(), 1);
 
         // Backspace drops, and a file that does not read is refused.
-        let mut slot = None;
-        Editor::open(&mut slot, &path).unwrap();
-        let editor = slot.as_mut().unwrap();
+        let editor = &mut Editor::open(&path).unwrap();
         editor.time = 5.0;
         press(editor, &[KeyCode::K]);
         assert!(press(editor, &[KeyCode::Backspace]));
         assert_eq!(Flight::load(&path).unwrap().keys.len(), 1);
         std::fs::write(&path, "my notes").unwrap();
-        assert!(Editor::open(&mut None, &path).is_err());
+        assert!(Editor::open(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "my notes");
         std::fs::remove_file(&path).unwrap();
     }
