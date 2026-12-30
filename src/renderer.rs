@@ -31,7 +31,7 @@ use super::sheet::Sheet;
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
 use super::trace::{self, Light, Part};
 use super::tracer::{Frame, LATE, Tracer};
-use glam::{IVec2, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
+use glam::{IVec2, UVec2, Vec2, Vec3, Vec4, uvec2, vec2, vec3};
 use miniquad::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -160,6 +160,8 @@ pub struct Look {
     pub stroke: f32,
     /// A cut through the finished picture. None is usual.
     pub slice: Slice,
+    /// Darkness from the window's edges. None is usual.
+    pub shade: Shade,
     /// The great light: where it stands and what colour it gives.
     pub sky: Sky,
     /// Rain, snow and wind. None is usual.
@@ -344,6 +346,25 @@ impl Slice {
     }
 }
 
+/// Darkness that falls over the finished picture from its edges, with no line where it ends: room for words to stand
+/// in. The words of `Layers::ui` stay as bright as they are.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Shade {
+    /// How far in from the left, bottom, right and top edges the darkness reaches, as a share of the window: whole over
+    /// the first half of that, then thinning to nothing. 0 is none from that edge.
+    pub reach: Vec4,
+    /// 0..1: how dark it is where whole. 0 is off, as usual.
+    pub dark: f32,
+}
+
+impl Shade {
+    /// For `compose`. Nothing that is not a number darkens.
+    fn uniforms(self) -> ([f32; 4], f32) {
+        let share = |v: f32, most| if v.is_nan() { 0.0 } else { v.clamp(0.0, most) };
+        (self.reach.to_array().map(|v| share(v, 4.0)), share(self.dark, 1.0))
+    }
+}
+
 impl Default for Look {
     fn default() -> Self {
         let (lamp_tint, sky_tint) = (Vec3::ONE, Vec3::ONE);
@@ -361,6 +382,7 @@ impl Default for Look {
             figures: Figures::default(),
             stroke: 1.0,
             slice,
+            shade: Shade::default(),
             sky: Sky::default(),
             weather: Weather::default(),
             deep: false,
@@ -2284,7 +2306,9 @@ impl Renderer {
         ctx.apply_pipeline(&self.compose);
         ctx.apply_bindings(&post.compose);
         let (cell, grid) = look.slice.uniforms();
-        ctx.apply_uniforms(UniformsSource::table(&Uniforms { cell, grid, ..plain }));
+        let (fx, dark) = look.shade.uniforms();
+        let cell = [cell[0], cell[1], dark, 0.0];
+        ctx.apply_uniforms(UniformsSource::table(&Uniforms { cell, grid, fx, ..plain }));
         ctx.draw(0, 6, 1);
         ctx.apply_pipeline(&self.ui);
         ctx.apply_bindings(&ui_glyphs);

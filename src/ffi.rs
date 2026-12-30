@@ -22,13 +22,13 @@ use crate::plants::Plant;
 use crate::profile::STAGES;
 use crate::reload::Watch;
 use crate::renderer::{
-    Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Sky, Slice, Weather,
+    Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Shade, Sky, Slice, Weather,
 };
 use crate::rig::{Place, Pose, Rig, Transform};
 use crate::save::{self, Saves};
 use crate::text::{self, Face};
 use crate::ui::{Controls, Part, Style, Ui};
-use glam::{Quat, Vec2, Vec3, ivec2, vec2, vec3};
+use glam::{Quat, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
 use miniquad::MouseButton;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char, c_void};
@@ -1257,6 +1257,24 @@ pub unsafe extern "C" fn gly_set_slice(app: *mut App, x: f32, y: f32, angle: f32
         let app = some(app)?;
         let cut = parted(x, y, angle, apart)?;
         unsafe { (*app).renderer.look.slice = cut };
+        Ok(())
+    })
+}
+
+/// Darkens the finished picture from now on from its edges, for words to stand in. `left`, `bottom`, `right` and `top`
+/// are how far in the darkness reaches from each, 0 to 4 as a share of the window, whole over the first half of that
+/// and then thinning to nothing; `dark`, 0 to 1, is how dark it is where whole. The UI layer stays as it is. `dark` 0 is
+/// none, as at the start. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_shade(app: *mut App, left: f32, bottom: f32, right: f32, top: f32, dark: f32) -> bool {
+    done("gly_set_shade", || {
+        let app = some(app)?;
+        let reach = |v: f32| within(v, 0.0, 4.0, "a reach is 0 to 4 of the window");
+        let shade = Shade {
+            reach: Vec4::new(reach(left)?, reach(bottom)?, reach(right)?, reach(top)?),
+            dark: within(dark, 0.0, 1.0, "dark is 0 to 1")?,
+        };
+        unsafe { (*app).renderer.look.shade = shade };
         Ok(())
     })
 }
