@@ -53,8 +53,9 @@ bool down(sampler2D s, int nodes, inout int at, inout uint left, vec3 from, vec3
     return true;
 }
 
-// `Bvh::hit`: pulls `far` in to the first triangle met, and gives its colour.
-void tree(sampler2D s, int nodes, int leaf, int tris, int count, vec3 from, vec3 dir, vec3 inv, float near,
+// `Bvh::hit_of`: pulls `far` in to the first triangle met, and gives its colour. With `dull` a figure's that glows is
+// passed by, see `Tri::glows`.
+void tree(sampler2D s, int nodes, int leaf, int tris, int count, vec3 from, vec3 dir, vec3 inv, float near, bool dull,
           inout float far, inout bool met, inout vec3 colour) {
     int at = 0;
     uint left = 0u;
@@ -70,7 +71,7 @@ void tree(sampler2D s, int nodes, int leaf, int tris, int count, vec3 from, vec3
                 vec3 q = cross(o, ab.xyz);
                 float v = dot(dir, q) * over;
                 float d = dot(ac.xyz, q) * over;
-                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > near && d < far) {
+                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > near && d < far && !(dull && a.w < 0.0)) {
                     far = d;
                     met = true;
                     colour = vec3(a.w, ab.w, ac.w);
@@ -100,7 +101,8 @@ void world(int mask, vec3 from, vec3 dir, vec3 inv, float near, inout float far,
                 vec4 c = texel(u_moving, i + 2);
                 int nodes = base + int(c.x);
                 if (enter(u_world, nodes, from, inv, near, far) < NONE) {
-                    tree(u_world, nodes, int(c.y), base + int(c.z), int(c.w), from, dir, inv, near, far, met, colour);
+                    tree(u_world, nodes, int(c.y), base + int(c.z), int(c.w), from, dir, inv, near, false, far, met,
+                         colour);
                 }
             }
         } else if (down(u_moving, top.x, at, left, from, inv, near, far)) {
@@ -155,7 +157,7 @@ void main() {
     world(SOLID, from, dir, inv, u_rings[3].y, far, met, colour);
     ivec4 figures = ivec4(u_rings[1]);
     if (figures.w > 0 && enter(u_moving, figures.x, from, inv, CARRIED, far) < NONE) {
-        tree(u_moving, figures.x, figures.y, figures.z, figures.w, from, dir, inv, CARRIED, far, met, colour);
+        tree(u_moving, figures.x, figures.y, figures.z, figures.w, from, dir, inv, CARRIED, false, far, met, colour);
     }
     bool thin = false;
     world(PAPER, from, dir, inv, THIN, paper, thin, colour);
@@ -182,7 +184,7 @@ void main() {
     if (mask != 0) world(mask, from, dir, inv, 0.0, far, met, colour);
     ivec4 figures = ivec4(u_rings[1]);
     if (u_rings[4].z > 0.5 && enter(u_moving, figures.x, from, inv, 0.0, far) < NONE) {
-        tree(u_moving, figures.x, figures.y, figures.z, figures.w, from, dir, inv, 0.0, far, met, colour);
+        tree(u_moving, figures.x, figures.y, figures.z, figures.w, from, dir, inv, 0.0, false, far, met, colour);
     }
     vec2 low = bytes((top - far * to.z - u_span.x) / u_rings[4].x);
     if (u_rings[4].w > 0.5) {
@@ -391,7 +393,8 @@ void main() {
             world(DARK, p, dir, inv, 0.0, far, met, colour);
             ivec4 figures = ivec4(u_rings[3]);
             if (!met && figures.w > 0 && enter(u_moving, figures.x, p, inv, BODY, far) < NONE) {
-                tree(u_moving, figures.x, figures.y, figures.z, figures.w, p, dir, inv, BODY, far, met, colour);
+                tree(u_moving, figures.x, figures.y, figures.z, figures.w, p, dir, inv, BODY, true, far, met,
+                     colour);
             }
             if (met) continue;
         }
