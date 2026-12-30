@@ -19,6 +19,7 @@ pub mod mesh;
 mod metal;
 pub mod net;
 pub mod particles;
+pub mod path;
 pub mod physics;
 pub mod plants;
 pub mod probes;
