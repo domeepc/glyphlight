@@ -20,6 +20,7 @@ include = [
     "Material", "Plant", "Face", "KeyCode", "GlyLayer", "GlyButton", "GlyBody", "GlyShape", "GlyJointKind", "GlyEmitterKind",
     "GlyEmitterShape", "GlyMeets", "GlySend", "GlyNetKind", "GlyNetWhy",
     "GlySaveRead",
+    "GlyRoute",
 ]
 # No constants: the Rust crate's own, and miniquad's, are no part of this.
 item_types = ["enums", "structs", "unions", "typedefs", "opaque", "functions"]
@@ -29,6 +30,7 @@ exclude = ["MTLCPUCacheMode", "MTLHazardTrackingMode", "MTLStorageMode"]
 
 [export.rename]
 "App" = "GlyApp"
+"Grid" = "GlyGrid"
 "Batch" = "GlyBatch"
 "Rig" = "GlyRig"
 "Pose" = "GlyPose"

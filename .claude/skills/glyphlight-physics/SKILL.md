@@ -124,7 +124,7 @@ few frames. Add one, look, then the next.
 - **Rays and moves find nothing at the start** → queries see the last `step` → step once first.
 - **Motor does nothing** → `force` too small for the weight, or a fixed or ball joint (`set_motor` says false).
 - **Walker hangs in the air** → no downward part in `by` → add the fall, as above.
-- **Stuck on a low step** → it climbs none → make ramps.
+- **Stuck on a low step** → it climbs none, not even on a way from `path` with a `step` → make ramps.
 - **Walls you walk through** → water and pure black are left out of `add_mesh`, or the move was a
   `set_transform` or `move_to`, which do not slide → walk with `move_character`.
 - **A fast body passes a thin wall** → make walls thicker or bodies slower.

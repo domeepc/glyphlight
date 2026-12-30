@@ -21,6 +21,7 @@ from C, C++ and any language that can call C.
 - **Anti-aliasing** by drawing at twice the size (4 samples a pixel).
 - **Physics** on [Rapier](https://rapier.rs): balls, boxes, capsules, cloth in the wind, trigger zones and collision layers,
   scenery as a mesh, a character that walks, rays, contacts, joints with limits and motors.
+- **Pathfinding** over a grid the game fills: heights, costs, chunk by chunk, the same way on every system.
 - **Games for several players**: friends join a host by its address and a key, over an encrypted line that may lose
   packets, with what it takes to make everyone move smoothly.
 - **Saves** in named slots in the system's folder, never half written, with the one before as a backup.
@@ -95,6 +96,7 @@ app.renderer.lamps = fire.lamp().into_iter().collect();
 - Players find each other by address: there is no lobby, no relay and no way round a router that does not forward the
   port. When the host leaves, the game ends.
 - A save holds bytes that the game makes itself. There is no cloud and no encryption.
+- Pathfinding knows one height a cell and no width of the walker: no bridges or floors, and ways touch corners.
 - There is one gamepad: a stick, the D-pad and six buttons. On Windows only pads that speak XInput, as Xbox's do. Not yet
   tried with a real pad on macOS and Windows.
 
