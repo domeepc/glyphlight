@@ -36,7 +36,8 @@ description: >
 6. **Check.** `tools/check.sh`, then the pictures below. A pass is all clean, defaults unchanged, the new effect seen. After a change to the traced
    light also `cargo test --lib the_gpu_draws -- --ignored` (needs a window and a graphics card): it compares the
    maps both ways, frame by frame for a streamed world under a turning light, with more lamps than usual. Speed with
-   many lamps: `cargo test --release --lib a_hundred_lamps -- --ignored --nocapture`. What glows lights the probes by
+   many lamps: `cargo test --release --lib a_hundred_lamps -- --ignored --nocapture`; with many figures and fur:
+   `a_hundred_figures` the same way. What glows lights the probes by
    `src/glow.rs` and the `SHINE` pass; `Look::glow_light` is on by default (the one switch that is, since 0.4.0).
    With `Look::glow_shadows` the figures that do not glow shade it too (`glow::Shadowers` says which tiles to redo).
    With `Look::heights` the ground is triangles (`Part::ground`), the great light's map is a window that lies at
