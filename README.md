@@ -65,7 +65,7 @@ Building needs Rust, a C compiler and libclang.
 From Rust, in `Cargo.toml`:
 
 ```toml
-glyphlight = "0.6"
+glyphlight = "0.7"
 ```
 
 Then read the [guide](docs/GUIDE.md). From C++ or another language, read [the C interface](docs/C_API.md); there are
