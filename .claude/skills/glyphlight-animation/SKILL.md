@@ -110,8 +110,8 @@ figures other than the player, so that plants part round them.
 For crowds call `rig.draw_instanced` in place of `rig.draw`: the same picture, bent on the graphics card. A `Coat` needs
 the solids of `rig.draw`. A game with its own skinning keeps a `mesh::Model` and calls `Batch::instance`.
 
-An animal's fur or scales is a `hair::Coat`: `Coat::new` once on what the rig draws at rest, `coat.grow` on what it draws
-each frame, one coat per limb. `Batch::fur` is for moss and pelts. `hair::Hair` is stepped each frame at the head (guide:
+An animal's fur or scales is a `hair::Coat`: `Coat::new` once on what the rig draws at rest, `coat.grow_instanced` on
+what `rig.draw` adds each frame, one coat per limb. `Batch::fur` is for moss and pelts. `hair::Hair` is stepped each frame at the head (guide:
 "Fur and hair"; `--example fur`).
 
 ## Gotchas

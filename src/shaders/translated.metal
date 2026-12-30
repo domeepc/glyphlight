@@ -1,10 +1,49 @@
-//@ solid.vert 56bac15d882f49fb
+//@ solid.vert 99ebbc7a5aca5b26
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
 
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
 
 struct Uniforms
 {
@@ -54,7 +93,199 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-void bend(thread float3& at, thread float3& n, thread float& row, thread float4& weights, thread float2& figure, thread float4& joints, texture2d<float> u_bones, sampler u_bonesSmplr)
+float4 texel(thread const int& i, texture2d<float> u_bones, sampler u_bonesSmplr)
+{
+    return u_bones.read(uint2(int2(i & 2047, i >> 11)), 0);
+}
+
+static inline __attribute__((always_inline))
+float3 rooted(thread const float3x3& of, thread float4& weights)
+{
+    return (of[0] + ((of[1] - of[0]) * weights.x)) + ((of[2] - of[0]) * weights.y);
+}
+
+static inline __attribute__((always_inline))
+float3 unit(thread const float3& v, thread const float3& other)
+{
+    float d = dot(v, v);
+    float3 _207;
+    if (d > 0.0)
+    {
+        _207 = v * rsqrt(d);
+    }
+    else
+    {
+        _207 = other;
+    }
+    return _207;
+}
+
+static inline __attribute__((always_inline))
+float3 square_to(thread const float3& v)
+{
+    float s = (v.z < 0.0) ? (-1.0) : 1.0;
+    float a = (-1.0) / (s + v.z);
+    return float3((v.x * v.y) * a, s + ((v.y * v.y) * a), -v.y);
+}
+
+static inline __attribute__((always_inline))
+void grow(thread float3& at, thread float3& n, thread float4& paint, texture2d<float> u_bones, sampler u_bonesSmplr, thread float4& weights, thread float2& figure, thread float4& joints, thread float3& normal, thread float3& pos, thread float4& color)
+{
+    int first = int(figure.x);
+    int param = first;
+    float4 shape = texel(param, u_bones, u_bonesSmplr);
+    int param_1 = first + 1;
+    float4 dark = texel(param_1, u_bones, u_bonesSmplr);
+    int param_2 = first + 2;
+    float4 light = texel(param_2, u_bones, u_bonesSmplr);
+    float3x3 corners;
+    float3x3 normals;
+    float3x3 colors;
+    for (int k = 0; k < 3; k++)
+    {
+        int i = ((first + 3) + int(light.w)) + (3 * int(joints[k]));
+        int param_3 = i;
+        float4 corner = texel(param_3, u_bones, u_bonesSmplr);
+        corners[k] = corner.xyz;
+        int param_4 = i + 1;
+        normals[k] = texel(param_4, u_bones, u_bonesSmplr).xyz;
+        int param_5 = i + 2;
+        colors[k] = texel(param_5, u_bones, u_bonesSmplr).xyz;
+        if (k == 0)
+        {
+            paint.w = corner.w;
+        }
+    }
+    float3x3 param_6 = corners;
+    float3 root = rooted(param_6, weights);
+    float3x3 param_7 = normals;
+    float3 param_8 = rooted(param_7, weights);
+    float3 param_9 = float3(0.0, 0.0, 1.0);
+    float3 up = unit(param_8, param_9);
+    float3 comb = ((corners[1] - corners[0]) * weights.z) + ((corners[2] - corners[0]) * weights.w);
+    comb -= (up * dot(comb, up));
+    float3 param_10 = up;
+    float3 param_11 = comb;
+    float3 param_12 = square_to(param_10);
+    float3 along = unit(param_11, param_12);
+    float3 across = cross(up, along);
+    float3x3 param_13 = colors;
+    float3 tint = rooted(param_13, weights) * normal.z;
+    float len = shape.x;
+    float thick = shape.y;
+    float3 round_up = up;
+    int joint = int(pos.x);
+    int last = 2;
+    spvUnsafeArray<float3, 4> path;
+    float wide;
+    float2 form;
+    if (figure.y < 3.5)
+    {
+        float lean = length(comb);
+        float clump = shape.w;
+        float2 aside = normal.xy;
+        float3 astray = (((along * color.x) + (across * color.y)) + (up * abs(color.z))) * shape.z;
+        float3 param_14 = (up + ((along * lean) * 0.5)) + (astray * 0.5);
+        float3 param_15 = up;
+        float3 low = unit(param_14, param_15);
+        float3 param_16 = ((up * 0.4000000059604644775390625) + (along * lean)) + astray;
+        float3 param_17 = up;
+        float3 high = unit(param_16, param_17);
+        float3 gather = ((-(((across * aside.y) / float3(1.60000002384185791015625)) + ((along * aside.x) * 0.4000000059604644775390625))) * dark.w) * clump;
+        int param_18 = (first + 3) + int(joints.w);
+        float3 drift = texel(param_18, u_bones, u_bonesSmplr).xyz;
+        len *= color.w;
+        path[0] = root;
+        path[1] = ((root + ((low * len) * 0.449999988079071044921875)) + (gather * 0.4000000059604644775390625)) + (drift * 0.300000011920928955078125);
+        path[2] = ((path[1] + ((high * len) * 0.550000011920928955078125)) + (gather * 0.60000002384185791015625)) + (drift * 0.699999988079071044921875);
+        path[3] = path[2];
+        float _570;
+        if (joint == 0)
+        {
+            _570 = 1.0;
+        }
+        else
+        {
+            _570 = (joint == 1) ? 0.800000011920928955078125 : 0.0;
+        }
+        wide = (thick * 0.5) * _570;
+        form = float2(1.0, 0.449999988079071044921875);
+        float rim = fast::min(length(aside), 1.2000000476837158203125);
+        float deep = 1.0 - (((0.60000002384185791015625 * clump) * rim) * rim);
+        float3 param_19 = up + ((((across * aside.y) + ((along * aside.x) * 0.60000002384185791015625)) * 0.89999997615814208984375) * clump);
+        float3 param_20 = up;
+        round_up = unit(param_19, param_20);
+        float3 _631 = tint * mix(dark.xyz * deep, light.xyz * (0.5 + (0.5 * deep)), float3(float(joint) / 2.0));
+        paint.x = _631.x;
+        paint.y = _631.y;
+        paint.z = _631.z;
+    }
+    else
+    {
+        last = 3;
+        float3 param_21 = along + (up * 0.2199999988079071044921875);
+        float3 param_22 = up;
+        float3 way = unit(param_21, param_22);
+        root += ((up * thick) * 0.039999999105930328369140625);
+        path[0] = root;
+        path[1] = root + ((way * len) * 0.550000011920928955078125);
+        path[2] = root + ((way * len) * 0.85000002384185791015625);
+        path[3] = root + (way * len);
+        float _684;
+        if (joint == 0)
+        {
+            _684 = 0.800000011920928955078125;
+        }
+        else
+        {
+            float _690;
+            if (joint == 1)
+            {
+                _690 = 1.0;
+            }
+            else
+            {
+                _690 = (joint == 2) ? 0.60000002384185791015625 : 0.0;
+            }
+            _684 = _690;
+        }
+        wide = (thick * 0.62000000476837158203125) * _684;
+        form = float2(0.300000011920928955078125, 0.699999988079071044921875);
+        float3 _704;
+        if (joint < 2)
+        {
+            _704 = dark.xyz;
+        }
+        else
+        {
+            _704 = light.xyz * ((joint == 2) ? 1.0 : 0.60000002384185791015625);
+        }
+        float3 _717 = tint * _704;
+        paint.x = _717.x;
+        paint.y = _717.y;
+        paint.z = _717.z;
+    }
+    float3 param_23 = path[min((joint + 1), last)] - path[max((joint - 1), 0)];
+    float3 param_24 = float3(0.0, 0.0, 1.0);
+    float3 way_1 = unit(param_23, param_24);
+    float3 param_25 = way_1;
+    float3 param_26 = cross(way_1, round_up);
+    float3 param_27 = square_to(param_25);
+    float3 u = unit(param_26, param_27);
+    float3 v = cross(u, way_1);
+    at = path[joint] + (((u * pos.y) + ((v * pos.z) * form.x)) * wide);
+    float3 param_28 = round_up + (((u * pos.y) + (v * pos.z)) * form.y);
+    float3 param_29 = round_up;
+    n = unit(param_28, param_29);
+    float4 _790 = paint;
+    float3 _794 = fast::max(_790.xyz, float3(0.0040000001899898052215576171875));
+    paint.x = _794.x;
+    paint.y = _794.y;
+    paint.z = _794.z;
+}
+
+static inline __attribute__((always_inline))
+void bend(thread float3& at, thread float3& n, thread float& row, texture2d<float> u_bones, sampler u_bonesSmplr, thread float4& weights, thread float2& figure, thread float4& joints)
 {
     float4 x = float4(0.0);
     float4 y = float4(0.0);
@@ -66,25 +297,21 @@ void bend(thread float3& at, thread float3& n, thread float& row, thread float4&
             continue;
         }
         int i = int(figure.x) + (3 * int(joints[k]));
-        x += (u_bones.read(uint2(int2(i & 2047, i >> 11)), 0) * weights[k]);
-        y += (u_bones.read(uint2(int2((i + 1) & 2047, (i + 1) >> 11)), 0) * weights[k]);
-        z += (u_bones.read(uint2(int2((i + 2) & 2047, (i + 2) >> 11)), 0) * weights[k]);
+        int param = i;
+        x += (texel(param, u_bones, u_bonesSmplr) * weights[k]);
+        int param_1 = i + 1;
+        y += (texel(param_1, u_bones, u_bonesSmplr) * weights[k]);
+        int param_2 = i + 2;
+        z += (texel(param_2, u_bones, u_bonesSmplr) * weights[k]);
     }
     at = float3(dot(x, float4(at, 1.0)), dot(y, float4(at, 1.0)), dot(z, float4(at, 1.0)));
     float3 a = float3(x.x, y.x, z.x);
     float3 b = float3(x.y, y.y, z.y);
     float3 c = float3(x.z, y.z, z.z);
     n = (((cross(b, c) * n.x) + (cross(c, a) * n.y)) + (cross(a, b) * n.z)) * ((dot(a, cross(b, c)) < 0.0) ? (-1.0) : 1.0);
-    float3 _331;
-    if (dot(n, n) > 0.0)
-    {
-        _331 = fast::normalize(n);
-    }
-    else
-    {
-        _331 = float3(0.0, 0.0, 1.0);
-    }
-    n = _331;
+    float3 param_3 = n;
+    float3 param_4 = float3(0.0, 0.0, 1.0);
+    n = unit(param_3, param_4);
     if ((figure.y > 1.5) && (row < 16.0))
     {
         row += 16.0;
@@ -92,61 +319,84 @@ void bend(thread float3& at, thread float3& n, thread float& row, thread float4&
 }
 
 static inline __attribute__((always_inline))
-float2 unturned(thread const float2& v, constant Uniforms& _47)
+float2 unturned(thread const float2& v, constant Uniforms& _74)
 {
-    return float2((v.x * _47.u_turn.x) + (v.y * _47.u_turn.y), (v.y * _47.u_turn.x) - (v.x * _47.u_turn.y));
+    return float2((v.x * _74.u_turn.x) + (v.y * _74.u_turn.y), (v.y * _74.u_turn.x) - (v.x * _74.u_turn.y));
 }
 
 static inline __attribute__((always_inline))
-float3 iso(thread const float3& p, constant Uniforms& _47)
+float3 iso(thread const float3& p, constant Uniforms& _74)
 {
     float2 param = p.xy;
-    float2 q = unturned(param, _47);
+    float2 q = unturned(param, _74);
     float right = (q.x - q.y) * 0.707106769084930419921875;
     float away = (q.x + q.y) * 0.707106769084930419921875;
-    float depth = ((((away * 0.865999996662139892578125) - (p.z * 0.5)) - _47.u_mood.w) / 40.0) * _47.u_tall.z;
-    return float3(float2(right, (away * 0.5) + (p.z * 0.865999996662139892578125)) * _47.u_player.w, depth);
+    float depth = ((((away * 0.865999996662139892578125) - (p.z * 0.5)) - _74.u_mood.w) / 40.0) * _74.u_tall.z;
+    return float3(float2(right, (away * 0.5) + (p.z * 0.865999996662139892578125)) * _74.u_player.w, depth);
 }
 
 static inline __attribute__((always_inline))
-float4 to_clip(thread const float3& iso_px, constant Uniforms& _47)
+float4 to_clip(thread const float3& iso_px, constant Uniforms& _74)
 {
-    return float4((((iso_px.xy - _47.u_view.xy) / _47.u_view.zw) * 2.0) - float2(1.0), iso_px.z, 1.0);
+    return float4((((iso_px.xy - _74.u_view.xy) / _74.u_view.zw) * 2.0) - float2(1.0), iso_px.z, 1.0);
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _47 [[buffer(0)]], texture2d<float> u_bones [[texture(4)]], sampler u_bonesSmplr [[sampler(4)]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Uniforms& _74 [[buffer(0)]], texture2d<float> u_bones [[texture(4)]], sampler u_bonesSmplr [[sampler(4)]])
 {
     main0_out out = {};
     bool loose = false;
     float3 at = in.pos;
     float3 n = in.normal;
-    float row = in.color.w;
-    if (in.figure.y > 0.5)
+    float4 paint = in.color;
+    if (in.figure.y > 2.5)
     {
-        float3 param = at;
-        float3 param_1 = n;
-        float param_2 = row;
-        bend(param, param_1, param_2, in.weights, in.figure, in.joints, u_bones, u_bonesSmplr);
+        float3 param;
+        float3 param_1;
+        float4 param_2;
+        grow(param, param_1, param_2, u_bones, u_bonesSmplr, in.weights, in.figure, in.joints, in.normal, in.pos, in.color);
         at = param;
         n = param_1;
-        row = param_2;
-    }
-    out.v_pos = at;
-    out.v_normal = n;
-    out.v_color = float4(in.color.xyz, row);
-    float3 _399;
-    if (_47.u_grid.z > 1.5)
-    {
-        _399 = float3(at.xy, (-0.4000000059604644775390625) - at.z);
+        paint = param_2;
     }
     else
     {
-        _399 = at;
+        if (in.figure.y > 0.5)
+        {
+            float3 param_3 = at;
+            float3 param_4 = n;
+            float param_5 = paint.w;
+            bend(param_3, param_4, param_5, u_bones, u_bonesSmplr, in.weights, in.figure, in.joints);
+            at = param_3;
+            n = param_4;
+            paint.w = param_5;
+        }
     }
-    float3 param_3 = _399;
-    float3 param_4 = iso(param_3, _47);
-    out.gl_Position = to_clip(param_4, _47);
-    if ((_47.u_grid.w > 1.5) && (row < 16.0))
+    out.v_pos = at;
+    out.v_normal = n;
+    out.v_color = paint;
+    float3 _1005;
+    if (_74.u_grid.z > 1.5)
+    {
+        _1005 = float3(at.xy, (-0.4000000059604644775390625) - at.z);
+    }
+    else
+    {
+        _1005 = at;
+    }
+    float3 param_6 = _1005;
+    float3 param_7 = iso(param_6, _74);
+    out.gl_Position = to_clip(param_7, _74);
+    bool _1027 = _74.u_grid.w > 1.5;
+    bool _1033;
+    if (_1027)
+    {
+        _1033 = paint.w < 16.0;
+    }
+    else
+    {
+        _1033 = _1027;
+    }
+    if (_1033)
     {
         out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
     }

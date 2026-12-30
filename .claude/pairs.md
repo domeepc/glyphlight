@@ -27,7 +27,8 @@ One fact a line, for searching, not for reading whole: `rg -i 'NAME|NAME' .claud
 - `Batch::puff` packs opacity and thickness into a `Glyph`, `Glyph::smoke` and the `puff` part of `glyph.vert` unpack them.
 - `mesh::Vertex` / `mesh::Glyph` fields and the vertex attributes in `Renderer::new`.
 - `solid.vert` bends a `mesh::Instance` (`figure.y` above 0; `Renderer::unbent` gives plain solids 0) as `mesh::blended`, `Rig::draw` and `trace::bend` (its shadows) do: change all four. `renderer::Skinned` is its vertex, `Renderer::bind_instances` writes `u_bones`: rows of `gpu::WIDE` texels, three a joint, the rows of its matrix.
-- Whatever reads or takes back what a `Batch` holds must think of `Batch::instances` too: `clear`, `append`, `Renderer::aim`, `ffi.rs`.
+- `grow` in `solid.vert` (`figure.y` 3 hair, 4 scales) is `Root::seat`, `Coat::comb`, `Coat::lay` and `Batch::blade`: change both, and check with `cargo test --lib the_gpu_draws_coats -- --ignored`. `hair::Strand` lies in the order of the attributes `normal`, `color`, `joints`, `weights` of `Renderer::coated`; `Grown::texels` follow the joints in `u_bones`.
+- Whatever reads or takes back what a `Batch` holds must think of `Batch::instances` and `Batch::coats` too: `clear`, `append`, `Renderer::aim`, `ffi.rs`.
 - `Batch::water_tile` packs a floating character into a `Glyph`; the `FLOATING` part of `glyph.vert` unpacks it.
 - `u_grid`: z = 1 off the world grid, 2 for mirrored figures, 3 for mirrored scenery, 4 for the depth of both; w = 1 on close-ups.
 - Pure black means contact shadow to `letters.frag`: nothing else may output it. With `Look::shadows` `solid.frag` leaves it out.

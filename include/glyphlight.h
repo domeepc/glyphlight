@@ -1283,6 +1283,16 @@ bool gly_coat_grow(struct GlyCoatState *coat,
                    float dt,
                    struct GlyVec3 wind);
 
+// `gly_coat_grow`, but each strand is built on the graphics card, which spares the processor nearly all of it: for
+// crowds and thick coats, with the same picture. The batch still holds the shape itself, and does not count the strands
+// among its indices. It is for the layers of moving things: a batch loaded as the world shows no such coat. False, and
+// nothing added, on bad input or if the batch holds too few triangles from there.
+bool gly_coat_grow_instanced(struct GlyCoatState *coat,
+                             struct GlyBatch *batch,
+                             size_t from,
+                             float dt,
+                             struct GlyVec3 wind);
+
 // Writes up to `n` roots for a head shaped like an ellipsoid of `radii`, whose face looks along `face`, combed back from
 // it. Gives how many it wrote, or 0 on bad input.
 size_t gly_scalp(struct GlyVec3 radii,

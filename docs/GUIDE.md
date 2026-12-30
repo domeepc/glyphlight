@@ -514,6 +514,11 @@ each limb its own coat, combed its own way and shorter on head and legs. Where a
 snout, rows of scales spread out. Keep to 10000 strands an animal and 20000 on screen (area times `density`): 9000
 take about 2 ms a frame.
 
+`coat.grow_instanced`, with the same arguments, draws the same picture but builds the strands on the graphics card, which
+keeps their roots: the game's thread only moves the tips of the locks and sends the shape, a twentieth of the time. It
+suits any solids: what `Rig::draw` added, a tube, or a skin you bend yourself. The shape must stay in the batch, and its
+strands are not among `Batch::indices`. Not for the static world, where only `grow` shows.
+
 ```rust,ignore
 let roots = scalp(vec3(0.16, 0.16, 0.2), face, 90);          // or your own: (place, way it grows)
 let mut hair = Hair::new(&roots, 0.85);                      // kept, one for each head
@@ -676,7 +681,7 @@ Keep the yaw of the last movement while the figure stands, or it turns to face +
 - For crowds, `rig.draw_instanced(&pose, &place, &mut app.layers.actors)` looks the same as `draw` and takes the same
   arguments, but keeps the model on the graphics card and sends only its joints: 80 figures of 1400 triangles cost
   the game's thread a tenth of a millisecond. Shadows and light are theirs as before. Use `draw` where something needs the
-  solids themselves: a `Coat` does. Not for the static world.
+  solids themselves: a `Coat` does, though its strands need not be (`Coat::grow_instanced`). Not for the static world.
 - A game that bends its own shapes gets the same from `mesh::Model::new(&batch, weights)`, up to four joints a vertex
   and once for each shape, and each frame `batch.instance(&model, joints)`, a matrix for each joint from where it was
   modelled to where it is in the world.

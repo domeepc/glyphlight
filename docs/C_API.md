@@ -195,6 +195,7 @@ ids are 64 bits wide.
 | | `gly_coat_default` | A coat of hair to start from (`GlyCoat`; `kind` 1 is scales) |
 | | `gly_coat_new` | Plants strands or scales on a shape at rest, to keep |
 | | `gly_coat_grow` | Grows them on the shape as it now is, each frame |
+| | `gly_coat_grow_instanced` | The same, built on the graphics card: for crowds and thick coats |
 | | `gly_coat_free` | Frees it |
 | | `gly_scalp` | Roots for a plain head |
 | | `gly_hair_new` | Hair, a mane or a tail |
@@ -323,8 +324,8 @@ Refused input includes:
 - a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
 - an emitter's `most` outside 1 to 5000, a life outside 0.01 to 600 seconds, or no characters
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
-- a coat of more than 200000 strands, scales or rows of scales over its triangles, and `gly_coat_grow` on fewer
-  triangles than it was planted on
+- a coat of more than 200000 strands, scales or rows of scales over its triangles, and `gly_coat_grow` or
+  `gly_coat_grow_instanced` on fewer triangles than it was planted on
 
 A scene with bad numbers is replaced by a plain view of the origin.
 

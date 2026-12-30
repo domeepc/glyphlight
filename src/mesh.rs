@@ -1,5 +1,5 @@
 //! Geometry the renderer understands: shaded solids plus free-standing glyphs.
-use super::{rand::noise, trace};
+use super::{hair::Grown, rand::noise, trace};
 use glam::{Affine3A, Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
@@ -132,6 +132,8 @@ pub struct Batch {
     pub shadowless: Vec<Range<usize>>,
     /// See `instance`. The static world and `Layers::ui` have none.
     pub instances: Vec<Instance>,
+    /// See `Coat::grow_instanced`. The static world and `Layers::ui` have none.
+    pub coats: Vec<Grown>,
 }
 
 /// What the caller rebuilds every frame.
@@ -180,6 +182,7 @@ impl Batch {
         self.fine = false;
         self.shadowless.clear();
         self.instances.clear();
+        self.coats.clear();
     }
 
     /// Draws `model` bent on the graphics card, each of its joints moved by one of `joints` from where it was modelled
@@ -202,6 +205,7 @@ impl Batch {
         self.water.extend_from_slice(&other.water);
         self.soft.extend_from_slice(&other.soft);
         self.instances.extend_from_slice(&other.instances);
+        self.coats.extend_from_slice(&other.coats);
     }
 
     /// A character floating at `pos`, which `glyph.vert` tilts with the waves. `moon` is how far it lies
