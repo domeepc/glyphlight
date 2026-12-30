@@ -166,11 +166,6 @@ pub fn solids(b: &Batch) -> Vec<Tri> {
     triangles(b, stops)
 }
 
-/// `solids` but for what glows, which does not shade the light of what glows.
-pub(super) fn unlit(b: &Batch) -> Vec<Tri> {
-    triangles(b, |m| stops(m) && m != Material::Glow as u8 as f32)
-}
-
 fn stops(material: f32) -> bool {
     let passed = [Material::Ground, Material::Water, Material::Paper, Material::Glass].map(|m| m as u8 as f32);
     !passed.contains(&material)
@@ -182,23 +177,54 @@ pub(super) fn made_of(b: &Batch, material: Material) -> Vec<Tri> {
 }
 
 fn triangles(b: &Batch, of: impl Fn(f32) -> bool) -> Vec<Tri> {
+    let mut out = Vec::new();
+    walk(b, |material, tri| {
+        if of(material) {
+            out.push(tri);
+        }
+    });
+    out
+}
+
+/// `solids` of a batch, those of them that do not glow (what glows does not shade the light of what glows) and what
+/// glows, in one walk over it: each added to its list where one is asked for.
+pub(super) fn sort_out(
+    b: &Batch,
+    mut figures: Option<&mut Vec<Tri>>,
+    mut dark: Option<&mut Vec<Tri>>,
+    mut glows: Option<&mut Vec<Tri>>,
+) {
+    if figures.is_none() && dark.is_none() && glows.is_none() {
+        return;
+    }
+    walk(b, |material, tri| {
+        let (glow, solid) = (material == Material::Glow as u8 as f32, stops(material));
+        if let Some(out) = figures.as_mut().filter(|_| solid) {
+            out.push(tri);
+        }
+        if let Some(out) = dark.as_mut().filter(|_| solid && !glow) {
+            out.push(tri);
+        }
+        if let Some(out) = glows.as_mut().filter(|_| glow) {
+            out.push(tri);
+        }
+    });
+}
+
+/// Every triangle of a batch that can stop or give light, with its material: not fur, pure black or without area.
+fn walk(b: &Batch, mut each: impl FnMut(f32, Tri)) {
     let mut furry = b.shadowless.iter().peekable();
-    b.indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .enumerate()
-        .filter(move |(n, _)| {
-            while furry.next_if(|r| r.end <= n * 3).is_some() {}
-            furry.peek().is_none_or(|r| n * 3 < r.start)
-        })
-        .filter_map(|(_, i)| {
-            let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
-            let (ab, ac) = (p.pos - a.pos, q.pos - a.pos);
-            (of(a.material % crate::mesh::FINE) && a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12)
-                .then_some(Tri { a: a.pos, ab, ac, color: a.color })
-        })
-        .collect()
+    for (n, i) in b.indices.as_chunks::<3>().0.iter().enumerate() {
+        while furry.next_if(|r| r.end <= n * 3).is_some() {}
+        if furry.peek().is_some_and(|r| n * 3 >= r.start) {
+            continue;
+        }
+        let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
+        let (ab, ac) = (p.pos - a.pos, q.pos - a.pos);
+        if a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12 {
+            each(a.material % crate::mesh::FINE, Tri { a: a.pos, ab, ac, color: a.color });
+        }
+    }
 }
 
 /// Needles and leaves: one small triangle for each glyph that moves in the wind at these heights.
@@ -1736,6 +1762,20 @@ mod tests {
 
     fn read(texel: &[u8]) -> f32 {
         u16::from_be_bytes([texel[0], texel[1]]) as f32 / 65535.0
+    }
+
+    #[test]
+    fn one_walk_sorts_out_what_stops_light_and_what_glows() {
+        let mut b = Batch::default();
+        b.block(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
+        b.block(Vec3::X, Vec3::ONE, 0.0, Vec3::ONE, Material::Glow);
+        let first = b.indices.len();
+        b.block(Vec3::Y, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
+        b.shadowless.push(first..b.indices.len());
+        let (mut all, mut dark, mut glows) = (Vec::new(), Vec::new(), Vec::new());
+        sort_out(&b, Some(&mut all), Some(&mut dark), Some(&mut glows));
+        assert_eq!((all.len(), dark.len(), glows.len()), (24, 12, 12));
+        assert_eq!(solids(&b).len(), 24);
     }
 
     #[test]

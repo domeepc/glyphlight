@@ -1602,22 +1602,32 @@ impl Renderer {
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
         work.light.lamps.hold(self.lantern.sheet.most as usize);
-        work.figures = if count(actors) <= FIGURE_TRIANGLES { trace::solids(actors) } else { Vec::new() };
         let shading = frame.glow_shadows && frame.glow > 0.0;
-        let dark = shading && count(actors) <= FIGURE_TRIANGLES;
-        work.unlit_figures = if dark { trace::unlit(actors) } else { Vec::new() };
+        let (fits, glows) = (count(actors) <= FIGURE_TRIANGLES, frame.glow > 0.0);
+        work.figures.clear();
+        work.unlit_figures.clear();
         work.smoke.clear();
-        work.light.movers.clear();
-        if frame.glow > 0.0 {
-            work.light.movers.extend([actors, still, close].into_iter().flat_map(glow::glowing));
+        let mut lit = Vec::new();
+        trace::sort_out(
+            actors,
+            fits.then_some(&mut work.figures),
+            (fits && shading).then_some(&mut work.unlit_figures),
+            glows.then_some(&mut lit),
+        );
+        work.light.movers = glow::emitters(&lit);
+        let room = frame.shadows && work.figures.len() + count(still) <= FIGURE_TRIANGLES;
+        lit.clear();
+        trace::sort_out(
+            still,
+            room.then_some(&mut work.figures),
+            (room && shading).then_some(&mut work.unlit_figures),
+            glows.then_some(&mut lit),
+        );
+        work.light.movers.extend(glow::emitters(&lit));
+        if glows {
+            work.light.movers.extend(glow::glowing(close));
         }
         if frame.shadows {
-            if work.figures.len() + count(still) <= FIGURE_TRIANGLES {
-                work.figures.append(&mut trace::solids(still));
-                if shading {
-                    work.unlit_figures.append(&mut trace::unlit(still));
-                }
-            }
             work.smoke.extend(actors.soft.iter().chain(&still.soft).filter_map(Glyph::smoke));
         }
     }
