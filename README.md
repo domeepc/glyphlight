@@ -27,6 +27,8 @@ from C, C++ and any language that can call C.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
 - **Fur, scales and hair**: locks of strands that hang, swing and blow, and overlapping rows of scales.
 - **Maps of any height**: the game says where its lowest and highest points are, and light, depth and mist follow.
+- **Menus and widgets** drawn in characters: buttons, checkboxes, sliders, lists and text fields, worked by keys, mouse
+  or gamepad.
 - **Cutscenes**: an editor inside the running game to fly the camera, set keys and play them.
 - **A profiler** over the picture: where each frame's time goes, on the graphics card too, and what each effect costs.
 - Water with reflections and rings from every step, text in four faces or your own fonts, a sound mixer, keyboard, mouse
@@ -50,7 +52,8 @@ cargo run --example demo
 
 Walk with WASD or the arrows, drop a ball with Space. P shows the profiler, O measures what each effect
 costs, C opens the camera editor and V plays what you made. `--example fur` shows fur, scales and hair,
-and `--example coop -- host` opens a yard that friends can join.
+`--example menu` a pause menu and settings, and
+`--example coop -- host` opens a yard that friends can join.
 Building needs Rust, a C compiler and libclang.
 
 ## Use it

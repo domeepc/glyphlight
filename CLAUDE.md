@@ -20,8 +20,9 @@ every other language. It came out of The Counting Wood and must serve any game: 
 
 In `src/`; `graphify outline src/FILE` lists what is in one.
 
-- `app` window, loop, input. `renderer` GPU setup, the frame, `Look`. `metal` the same calls on macOS. `mesh` `Batch` and
-  `Layers`, all the renderer accepts. `camera`, `text`, `rand`, `profile` (times of stages), `film` (camera flights).
+- `app` window, loop, input. `ui` menus and widgets, laid out at size 1 and scaled when a panel closes. `renderer` GPU
+  setup, the frame, `Look`. `metal` the same calls on macOS. `mesh` `Batch` and `Layers`, all the renderer accepts.
+  `camera`, `text`, `rand`, `profile` (times of stages), `film` (camera flights).
 - Light: `trace` rays and the maps of lantern and moon, `lamps`, `probes` bounced light, `glow` light of `Glow`, `fog`,
   `shade` soft shadows, `gpu` all of these on the GPU with `shaders/trace.frag`, `tracer` the thread that does it, so
   light is one frame behind.

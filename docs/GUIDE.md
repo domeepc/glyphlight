@@ -93,7 +93,7 @@ A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `puff`, `wate
 | `layers.actors` | Figures and whatever moves. `Scene::player` pins their characters, so that they do not flicker |
 | `layers.still` | Things that lie still but may go, such as an item to pick up |
 | `layers.close` | Large pictures near the eye, such as a face |
-| `layers.ui` | Text and marks on the screen, in window pixels with y up |
+| `layers.ui` | Text and marks on the screen, in window pixels with y up; `ui::Ui` draws its menus here ("Menus") |
 
 `Material` sets which characters a surface is made of and how it takes light. `Glow` ignores the light, blooms and lights what is round it (see `glow_light`). Pure
 black is the contact shadow: put a flat black blob under a thing to ground it. With `look.shadows` such blobs are
@@ -412,6 +412,82 @@ let mark = |x, y, ch, angle| CursorGlyph { offset: vec2(x, y), ch, size: 22.0, a
 app.cursor = Some(Cursor { glyphs: vec![mark(7.0, -9.0, b'|', 0.6), mark(3.0, -3.0, b'^', 0.6)] });
 # }
 ```
+
+## Menus
+
+`ui::Ui` draws menus and widgets in characters. It is immediate mode: keep one `Ui` in the game, and every frame call
+`begin`, then the panels of the page that is open, then `end`. A widget is a call that returns true when it was pressed
+or changed. `examples/menu.rs` is a whole game with a pause menu and a settings page.
+
+```rust,no_run
+use glyphlight::app::App;
+use glyphlight::glam::vec2;
+use glyphlight::miniquad::KeyCode;
+use glyphlight::ui::Ui;
+
+enum Page { Play, Pause, Settings }
+
+fn menus(app: &mut App, ui: &mut Ui, page: &mut Page, volume: &mut f32) {
+    ui.begin(app);
+    match page {
+        Page::Play => {
+            if app.key_pressed(KeyCode::Escape) {
+                *page = Page::Pause;
+            }
+        }
+        Page::Pause => {
+            ui.panel(vec2(0.5, 0.5), 26, |ui| {
+                ui.row(2, |ui| {
+                    if ui.button("Continue") {
+                        *page = Page::Play;
+                    }
+                    if ui.button("Settings") {
+                        *page = Page::Settings;
+                    }
+                });
+            });
+            if ui.back() {
+                *page = Page::Play;
+            }
+        }
+        Page::Settings => {
+            ui.panel(vec2(0.5, 0.5), 30, |ui| {
+                ui.slider("Volume", volume, 0.0..=1.0, 0.1);
+            });
+            if ui.back() {
+                *page = Page::Pause;
+            }
+        }
+    }
+    ui.end(app);
+}
+```
+
+The widgets are `label`, `button`, `checkbox`, `slider`, `list` and `text`. In a panel they stand one below the other;
+`row(n, ..)` puts them side by side in `n` cells of one width, and `column` stacks several in one cell. A panel is as
+many characters wide as you say and as high as what is in it. `place` is 0 to 1 of the window, y up: (0, 0) is the bottom
+left corner, (0.5, 0.5) the middle, and the panel is always wholly inside. `ui.style` sets the height of a character and
+the colours.
+
+| | Keys | Pad | Mouse |
+|---|---|---|---|
+| Move the focus | arrows, Tab, Shift+Tab | stick or D-pad | move over a widget |
+| Press, toggle | Enter, Space | south | click |
+| Slider | Left, Right | left, right | click or drag the track |
+| List | Up, Down, Enter | up, down, south | click, wheel |
+| Text field | type; Left, Right, Home, End, Backspace, Delete | left, right move the caret | click |
+| Back a page (`back`) | Escape | east | |
+
+- A slider and a text field keep Left and Right, so with a pad give them a row of their own: a neighbour beside one is
+  reached only by way of another row, or by Tab or the mouse.
+- A text field takes only what the keyboard types; a pad cannot type. While it has the focus, a mouse that only moves
+  does not take the focus away: only a click does.
+- Two widgets of one label are told apart by their order: a label that changes counts as a new widget.
+- Call `begin` and `end` every frame, also while no menu is open. `wants_keys` and `wants_mouse` say whether the game
+  should leave the keys, the pad and the mouse alone; they are set by `begin`, so they go stale if it is not called.
+- The mouse is tested against what was drawn last frame, and a page takes input from the frame after it appears.
+- Characters that are not printable ASCII show as `?`.
+- For a modal page draw only its panel: what is not drawn cannot be pressed.
 
 ## Camera flights
 
