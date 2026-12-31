@@ -7,11 +7,13 @@ in vec4 color;
 // its corners and lock, weights its at and comb.
 in vec4 joints;
 in vec4 weights;
-in vec2 figure;
+// y also counts its mark in eights, and zw is its nudge: `renderer::Pins`. Plain solids have both in `u_cell`.
+in vec4 figure;
 uniform sampler2D u_bones; // three texels a joint, the rows of its matrix, and `Grown::texels`
 out vec3 v_pos;
 out vec3 v_normal;
 out vec4 v_color;
+flat out float v_mark;
 
 vec4 texel(int i) {
     return texelFetch(u_bones, ivec2(i & 2047, i >> 11), 0);
@@ -58,7 +60,7 @@ void grow(out vec3 at, out vec3 n, out vec4 paint) {
     float wide;
     vec2 form; // `flat` and `round` of `Batch::blade`
     int joint = int(pos.x), last = 2;
-    if (figure.y < 3.5) {
+    if (mod(figure.y, 8.0) < 3.5) {
         float lean = length(comb), clump = shape.w;
         vec2 aside = normal.xy;
         vec3 astray = (along * color.x + across * color.y + up * abs(color.z)) * shape.z;
@@ -110,19 +112,25 @@ void bend(inout vec3 at, inout vec3 n, inout float row) {
     // Cofactors, turned back where a figure is mirrored.
     n = (cross(b, c) * n.x + cross(c, a) * n.y + cross(a, b) * n.z) * (dot(a, cross(b, c)) < 0.0 ? -1.0 : 1.0);
     n = unit(n, vec3(0, 0, 1));
-    if (figure.y > 1.5 && row < 16.0) row += 16.0;
+    if (mod(figure.y, 8.0) > 1.5 && row < 16.0) row += 16.0;
 }
 
 void main() {
     vec3 at = pos, n = normal;
     vec4 paint = color;
-    if (figure.y > 2.5) grow(at, n, paint);
-    else if (figure.y > 0.5) bend(at, n, paint.a);
+    float kind = mod(figure.y, 8.0), mark = floor(figure.y / 8.0);
+    v_mark = (mark > 4.0 ? mark - 8.0 : mark) + u_cell.w;
+    if (kind > 2.5) grow(at, n, paint);
+    else if (kind > 0.5) bend(at, n, paint.a);
     v_pos = at;
     v_normal = n;
     v_color = paint;
     // Upside down below the water for its reflection, still lit where they stand.
     gl_Position = to_clip(iso(u_grid.z > 1.5 ? vec3(at.xy, 2.0 * WATER_LEVEL - at.z) : at));
+    // To where its characters fall on it just as they did before it moved. What is mirrored keeps its height, which
+    // answers to the water's.
+    vec2 nudge = (figure.zw + u_cell.yz) * vec2(1.0, u_grid.z > 1.5 ? 0.0 : 1.0);
+    gl_Position.xy += nudge / u_view.zw * 2.0;
     // Onto the small grid the static world sends only what is `mesh::FINE`.
     if (u_grid.w > 1.5 && paint.a < 16.0) gl_Position = vec4(2, 2, 2, 1);
 }

@@ -29,6 +29,7 @@ uniform vec4 u_shade;  // `Look::shadows` x, height of the lowest layer of air y
 // The lowest height `u_moon` holds, the height it lies at, what fixed steps in depth are scaled by, and the height that
 // mist is measured from.
 uniform vec4 u_span;
+uniform vec4 u_puddles; // `Look::puddles`: how much of the ground can hold one x, how full they are y, whether it is set at all z
 
 // Traced by `engine/trace.rs`.
 uniform sampler2D u_lantern; // RG: how far the first blocker is, BA: the first paper; what `shade.rs` makes, the lamps' lists, then a block for each light, see `block`
@@ -361,15 +362,18 @@ float damp(vec2 p) {
 }
 
 // 0..1: how much of a puddle lies at `p` on ground this wet: broad hollows with ragged edges, broken by what stands out
-// of the water.
+// of the water. `weather::puddle` is its twin.
 float puddles(vec2 p, float wet) {
     float hollow = noise(p * 0.8 + 11.0) * 0.6 + noise(p * 2.3 + 5.0) * 0.25 + noise(p * 6.5) * 0.15;
-    return smoothstep(0.50, 0.72, hollow) * smoothstep(0.4, 1.0, wet);
+    if (u_puddles.z < 0.5) return smoothstep(0.50, 0.72, hollow) * smoothstep(0.4, 1.0, wet);
+    // Each fills from its deepest place outward, to a rim that lies lower the more of them there are.
+    float rim = mix(0.74, 0.34, u_puddles.x), edge = mix(0.84, rim, u_puddles.y);
+    return smoothstep(edge, edge + 0.1, hollow) * smoothstep(0.0, 0.1, min(u_puddles.x, u_puddles.y));
 }
 
 // Whether a step at `p` that is not in open water is in a puddle.
 bool splashes(vec2 p) {
-    return u_open.w > 0.4 && puddles(p, u_open.w) > 0.2;
+    return (u_open.w > 0.4 || u_puddles.z > 0.5) && puddles(p, u_open.w) > 0.2;
 }
 
 // What steps have made of the water at `p`: its slope, to be added to that of `waves()`, and its height, about -1..1.

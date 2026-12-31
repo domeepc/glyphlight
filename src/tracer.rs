@@ -5,9 +5,10 @@ use super::fog;
 use super::glow;
 use super::mesh::Instance;
 use super::profile::{COUNT, Stage};
+use super::rays::{Bvh, Tri};
 use super::renderer::{Heights, Lamp, Weather};
 use super::shade::Puff;
-use super::trace::{self, Bvh, Light, Tri};
+use super::trace::{self, Light};
 use super::weather::Drops;
 use glam::{IVec2, UVec2, Vec2, Vec3};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -173,7 +174,10 @@ impl Work {
         if frame.glow > 0.0 {
             self.light.movers.extend(glow::emitters(&glowing));
         }
-        let figures = Bvh::new(std::mem::take(&mut self.figures));
+        let mut figures = Bvh::new(std::mem::take(&mut self.figures));
+        if !self.light.gpu {
+            figures = figures.ready();
+        }
         lap(Stage::Figures);
         self.light.lamps.fine = frame.shadows;
         self.misted = None;

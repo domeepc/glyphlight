@@ -265,6 +265,22 @@ impl App {
         scene
     }
 
+    /// A plain scene with the player at `player`: the camera on him, a lantern in his hand and a moon. Change what
+    /// differs: `Scene { moonlight: 0.3, ..app.scene(player) }`.
+    pub fn scene(&self, player: Vec3) -> Scene {
+        Scene {
+            camera: Camera { target: player, screen: self.screen, zoom: 1.0, turn: 0.0 },
+            time: self.time,
+            player,
+            lantern: (player + Vec3::Z * 1.5, 9.0),
+            moonlight: 1.0,
+            dread: 0.0,
+            memory: 0.0,
+            cut_away: 0.0,
+            cut: 0,
+        }
+    }
+
     /// Writes this frame to `path` as a PPM picture, once it is drawn.
     pub fn save_frame(&mut self, path: impl Into<PathBuf>) {
         self.save_to = Some(path.into());
@@ -292,6 +308,8 @@ struct Runner {
     frame: Box<dyn FnMut(&mut App) -> Scene>,
     gamepad: Gamepad,
     last: Instant,
+    /// `App::time`, finer.
+    clock: f64,
     /// The system's pointer is hidden.
     hidden: bool,
 }
@@ -335,7 +353,12 @@ impl EventHandler for Runner {
         let passed = (now - self.last).as_secs_f32();
         app.renderer.profile.record(Stage::Frame, passed * 1000.0);
         app.dt = passed.min(0.05);
-        app.time += app.dt;
+        // Kept finer than a game sees it: summed as it is seen, hours of play would round each frame's step.
+        if self.clock as f32 != app.time {
+            self.clock = app.time as f64;
+        }
+        self.clock += app.dt as f64;
+        app.time = self.clock as f32;
         self.last = now;
         app.screen = window::screen_size().into();
         app.pad = self.gamepad.poll();
@@ -455,7 +478,14 @@ pub fn run(config: Config, frame: impl FnMut(&mut App) -> Scene + 'static) -> Re
             save_to: None,
             editor: None,
         };
-        Box::new(Runner { app, frame: Box::new(frame), gamepad: Gamepad::new(), last: Instant::now(), hidden: false })
+        Box::new(Runner {
+            app,
+            frame: Box::new(frame),
+            gamepad: Gamepad::new(),
+            last: Instant::now(),
+            clock: 0.0,
+            hidden: false,
+        })
     });
     Ok(())
 }

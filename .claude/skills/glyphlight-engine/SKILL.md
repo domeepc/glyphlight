@@ -106,6 +106,12 @@ fn main() -> Result<(), &'static str> {
 }
 ```
 
+### Flicker
+
+Save the same walk frame by frame (`app.save_frame` each frame, a fixed clock) and count, over the figure's box moved along
+with it, the pixels that differ from the frame before. Characters of a figure are pinned by `renderer::Pins`: what
+is outside a `Batch::figure` is not. A new thing that writes characters needs a grid pinned to the world or to a figure.
+
 ### Measure cost
 
 `app.renderer.profile` has the time of each stage and `compare()` the cost of each `Look` switch (`src/profile.rs`;
@@ -135,4 +141,4 @@ Rust from driver time. A difference within the spread between runs is noise.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.3.0.
+Last verified 2026-12-31, glyphlight 0.8.0.

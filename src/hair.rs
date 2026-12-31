@@ -235,6 +235,8 @@ pub struct Grown {
     /// `Coat::fur` and how many locks there are, how far the tip of each has drifted, then three to each corner of the
     /// skin: where it is and its material, its normal and its colour.
     pub(crate) texels: Vec<[f32; 4]>,
+    /// `Batch::figure`.
+    pub(crate) stands: Option<Vec3>,
 }
 
 /// The tip of a lock, which lags behind.
@@ -643,7 +645,7 @@ impl Coat {
             }
         }
         if !self.roots.is_empty() {
-            b.coats.push(Grown { kind: self.kind, strands: kept.strands.clone(), texels });
+            b.coats.push(Grown { kind: self.kind, strands: kept.strands.clone(), texels, stands: b.stands });
         }
         true
     }
@@ -783,10 +785,16 @@ pub struct Hair {
     pub spread: f32,
     /// Strands to a lock.
     pub strands: usize,
+    /// How many times a second it swings on, carried along stiffly with the head in between, so that its characters keep
+    /// still. Give it its figure's `Rig::rate`, or it flickers on a body that holds its poses. 0 is at every step.
+    pub rate: f32,
     length: f32,
     locks: Vec<Lock>,
     /// The head as of the last step, once there was one.
     head: Option<(Vec3, Quat)>,
+    /// The head as it last swung, and the time since that the `rate` holds back.
+    swung: Option<(Vec3, Quat)>,
+    held: f32,
     time: f32,
     /// The head it was cut for, and the middles of its buns.
     skull: Option<Skull>,
@@ -812,9 +820,12 @@ impl Hair {
             thick: 0.035,
             spread: 0.05,
             strands: 4,
+            rate: 0.0,
             length,
             locks: roots.iter().map(lock).collect(),
             head: None,
+            swung: None,
+            held: 0.0,
             time: 0.0,
             skull: None,
             buns: Vec::new(),
@@ -881,11 +892,26 @@ impl Hair {
             self.locks.iter_mut().for_each(|lock| lock.rest(at, turn, self.length));
             (at, turn)
         });
+        let new = !self.head.is_some_and(|h| near(&h));
         // With no time to move in, it stays on the head as that was.
-        if dt <= 0.0 && self.head.is_some_and(|h| near(&h)) {
+        if dt <= 0.0 && !new {
             return;
         }
+        let (mut dt, mut from, mut faced) = (dt, from, faced);
+        if self.rate > 0.0 && !new {
+            self.held += dt.min(1.0);
+            let poses = (self.held * self.rate + 1e-3).floor();
+            if poses < 1.0 {
+                self.carry((at, turn));
+                return;
+            }
+            dt = poses / self.rate;
+            self.held = (self.held - dt).max(0.0);
+            (from, faced) = self.swung.unwrap_or((from, faced));
+            self.carry((from, faced));
+        }
         self.head = Some((at, turn));
+        self.swung = self.head;
         let steps = (dt.clamp(0.0, 0.1) / STEP).ceil() as usize;
         let h = dt.clamp(0.0, 0.1) / steps.max(1) as f32;
         for n in 1..=steps {
@@ -900,12 +926,28 @@ impl Hair {
         }
     }
 
+    /// Moves it stiffly along with the head.
+    fn carry(&mut self, to: (Vec3, Quat)) {
+        let Some((from, faced)) = self.head.replace(to) else { return };
+        let turn = to.1 * faced.inverse();
+        for lock in &mut self.locks {
+            lock.at.iter_mut().for_each(|p| *p = to.0 + turn * (*p - from));
+            lock.speed.iter_mut().for_each(|v| *v = turn * *v);
+        }
+    }
+
     /// Models it as of the last `step`, in colours from `root` to `tip`.
     pub fn draw(&self, b: &mut Batch, root: Vec3, tip: Vec3, material: Material) {
-        let Some((middle, turn)) = self.head else { return };
-        if let Some(skull) = self.skull {
-            return self.draw_cut(b, &skull, root, tip, material);
+        let first = b.indices.len();
+        match &self.skull {
+            Some(skull) => self.draw_cut(b, skull, root, tip, material),
+            None => self.draw_loose(b, root, tip, material),
         }
+        b.hair.push(first..b.indices.len());
+    }
+
+    fn draw_loose(&self, b: &mut Batch, root: Vec3, tip: Vec3, material: Material) {
+        let Some((middle, turn)) = self.head else { return };
         let last = (JOINTS - 1) as f32;
         // A curl needs more points than the lock it winds about: some six to a turn.
         let rows = if self.curl > 0.0 { JOINTS.max((self.length * COILS) as usize).min(64) } else { JOINTS };
@@ -1221,6 +1263,25 @@ mod tests {
             hair.locks[0].at[JOINTS - 1]
         };
         assert!(sway(30).distance(sway(120)) < 0.05, "{} {}", sway(30), sway(120));
+    }
+
+    #[test]
+    fn hair_of_a_rate_keeps_its_shape_between_swings_and_still_swings() {
+        let mut hair = Hair::new(&scalp(Vec3::splat(0.2), Vec3::X, 20), 0.8);
+        hair.rate = 12.0;
+        let shape = |hair: &Hair| {
+            let (at, turn) = hair.head.unwrap();
+            hair.locks.iter().map(|l| turn.inverse() * (l.at[JOINTS - 1] - at)).collect::<Vec<_>>()
+        };
+        let (mut old, mut changes) = (Vec::new(), 0);
+        for i in 0..=60 {
+            let t = i as f32 / 60.0;
+            hair.step(1.0 / 60.0, Vec3::X * t, Quat::from_rotation_z(t), Vec3::Y, &[]);
+            let new = shape(&hair);
+            changes += (i > 0 && new.iter().zip(&old).any(|(a, b): (&Vec3, &Vec3)| a.distance(*b) > 1e-4)) as u32;
+            old = new;
+        }
+        assert_eq!(changes, 12);
     }
 
     #[test]

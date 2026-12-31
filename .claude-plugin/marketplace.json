@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "glyphlight",
+  "description": "Skills for making games with the Glyphlight engine.",
+  "owner": { "name": "domeepc", "url": "https://github.com/domeepc" },
+  "plugins": [
+    {
+      "name": "glyphlight",
+      "description": "Teaches an agent to start, fill and light a game made with Glyphlight.",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}

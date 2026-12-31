@@ -8,6 +8,8 @@ use super::gpu::{self, Floats, Gpu};
 use super::hair::{self, Kind, Strand};
 use super::lamps;
 pub use super::lamps::{FARTHEST as LAMP_REACH, MOST as LAMPS};
+#[cfg(any(test, not(target_os = "macos")))]
+use super::mesh::Material;
 use super::mesh::{Batch, FINE, Glyph, Layers, Model, Vertex};
 #[cfg(any(test, not(target_os = "macos")))]
 use super::mesh::{PARTS, SPRIG};
@@ -31,6 +33,8 @@ use super::sheet::Sheet;
 use super::text::{BLOCK, CELL_H, CELL_W, FONTS, PER_FACE};
 use super::trace::{self, Light, Part};
 use super::tracer::{Frame, LATE, Tracer};
+use super::weather;
+pub use super::weather::{Puddles, Underfoot};
 use glam::{IVec2, UVec2, Vec2, Vec3, Vec4, uvec2, vec2, vec3};
 use miniquad::*;
 use std::collections::HashMap;
@@ -59,6 +63,19 @@ const LAMP: Vec3 = Vec3::new(2.3, 1.38, 0.6);
 /// Figures of more triangles than this throw no shadows.
 /// shortcut: their tree is rebuilt every frame, keep it between frames if a still crowd needs shadows.
 const FIGURE_TRIANGLES: usize = 200_000;
+/// How many runs of `b`'s hair may throw a shadow so that what does is no more than `most` triangles, where all of it
+/// would be `all`, and what is then left: heads of hair go without first, the last first.
+fn hair_that_fits(b: &Batch, all: usize, most: usize) -> (usize, usize) {
+    let (mut kept, mut left) = (b.hair.len(), all);
+    while kept > 0 && left > most {
+        kept -= 1;
+        left = left.saturating_sub(b.hair[kept].len() / 3);
+    }
+    (kept, left)
+}
+
+/// A roof no higher than this keeps the rain off, for `Renderer::underfoot`.
+const COVER: f32 = 60.0;
 /// Character sizes in pixels on a 720-pixel-high window.
 const WORLD_CELL: Vec2 = Vec2::new(6.0, 10.0);
 /// Everything whose letters are picked by shape. The smallest at which a letter is still a letter,
@@ -166,6 +183,8 @@ pub struct Look {
     pub sky: Sky,
     /// Rain, snow and wind. None is usual.
     pub weather: Weather,
+    /// How much of the ground holds puddles and how full they are. None leaves both to `Weather::wet`, as is usual.
+    pub puddles: Option<Puddles>,
     /// Bounced light in large spaces: a coarse block of probes out to 30 units and 35 high, so that a closed hall is
     /// dark, and the great light bounces off what it falls on.
     pub deep: bool,
@@ -311,6 +330,15 @@ impl Sky {
     }
 }
 
+impl Look {
+    /// Lets `dt` seconds of `weather` pass over the ground: rain wets it and fills `puddles`, if there are any, snow comes
+    /// to lie, and once neither falls it dries and melts. Full rain wets it in half a minute and fills the puddles in
+    /// three, full snow lies in three; all go in about twice that. Give more seconds than have passed to have it quicker.
+    pub fn settle(&mut self, dt: f32) {
+        weather::settle(&mut self.weather, self.puddles.as_mut(), dt);
+    }
+}
+
 impl Weather {
     fn held(self) -> Self {
         let share = |v: f32| held_amount(v, 1.0, 0.0);
@@ -385,6 +413,7 @@ impl Default for Look {
             shade: Shade::default(),
             sky: Sky::default(),
             weather: Weather::default(),
+            puddles: None,
             deep: false,
             shafts: 0.0,
             glow_light: 1.0,
@@ -500,6 +529,8 @@ pub(super) struct Uniforms {
     /// The lowest height `u_moon` can hold, the height it lies at, what fixed steps in depth are scaled by, and the
     /// height that mist is measured from.
     pub(super) span: [f32; 4],
+    /// See `Puddles::uniform`.
+    pub(super) puddles: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -550,6 +581,33 @@ struct Spare {
     room: usize,
     /// The frame it was last drawn in.
     given: u64,
+}
+
+/// Gives each `Batch::figure` characters that go along with it: it is drawn a little beside its place, less than one
+/// character, so that it always falls on their grid the same way. One that moves then does so by whole characters.
+#[derive(Clone, Copy)]
+struct Pins {
+    camera: Camera,
+    /// What the grid is pinned to, in pixels of the world, and the size of its cells.
+    grid: Vec2,
+    cell: Vec2,
+}
+
+impl Pins {
+    /// How far to nudge what stands at `at`, in pixels, and a mark of -3 to 4 but 0 that tells `letters.frag` how far
+    /// its characters are from the grid's own: over a row and three up its picks of letters repeat every 7.
+    fn of(&self, at: Vec3) -> (Vec2, f32) {
+        let off = self.camera.world_pixels(at) - self.grid;
+        let cells = (off / self.cell).round();
+        let along = (cells.x + 3.0 * cells.y).rem_euclid(7.0);
+        (cells * self.cell - off, if along < 3.0 { along - 3.0 } else { along - 2.0 })
+    }
+
+    /// `figure` in `solid.vert`: of what begins at `first`, is of this `kind` and stands at `at`.
+    fn place(this: Option<&Self>, first: usize, kind: f32, at: Option<Vec3>) -> [f32; 4] {
+        let (nudge, mark) = this.zip(at).map_or((Vec2::ZERO, 0.0), |(pins, at)| pins.of(at));
+        [first as f32, kind + 8.0 * mark.rem_euclid(8.0), nudge.x, nudge.y]
+    }
 }
 
 /// All instances of one model in one layer, or the strands of one coat, for one draw.
@@ -722,10 +780,13 @@ fn programs() -> [Program; 17] {
     let glyph = (include_str!("shaders/glyph.vert"), include_str!("shaders/glyph.frag"));
     let trace = (include_str!("shaders/trace.vert"), include_str!("shaders/trace.frag"));
     let kinds = format!(
-        "const int SOLID = {};\nconst int PAPER = {};\nconst int GLASS = {};\n",
+        "const int SOLID = {};\nconst int PAPER = {};\nconst int GLASS = {};\n\
+         const float CARRIED = {:?}, THIN = {:?};\n",
         trace::SOLID,
         trace::PAPER,
-        trace::GLASS
+        trace::GLASS,
+        trace::CARRIED,
+        trace::THIN
     );
     let maps = format!("#define MAPS\n{kinds}");
     let heights = "#define HEIGHTS".to_string();
@@ -760,9 +821,26 @@ fn programs() -> [Program; 17] {
         "const vec2 TEXELS = vec2({}.0, {}.0);\nconst vec2 WORLD_CELL = vec2({}.0, {}.0);",
         LETTER_TEXELS.x, LETTER_TEXELS.y, WORLD_CELL.x, WORLD_CELL.y
     );
+    let materials: String = [
+        ("STONE", Material::Stone),
+        ("WOOD", Material::Wood),
+        ("WATER", Material::Water),
+        ("GROUND", Material::Ground),
+        ("GLOW", Material::Glow),
+        ("BONE", Material::Bone),
+        ("PAPER", Material::Paper),
+        ("GLASS", Material::Glass),
+        ("CLOTH", Material::Cloth),
+        ("METAL", Material::Metal),
+        ("ICE", Material::Ice),
+    ]
+    .map(|(name, m)| format!("const float {name} = {:?};\n", m as u8 as f32))
+    .concat();
+    let materials = format!("{materials}const float FINE = {FINE:?};");
+    let texels = format!("{materials}\n{texels}");
     [
-        ("solid", solid, LIGHT_BONES, ""),
-        ("cells", cells, &TEXTURES[..3], ""),
+        ("solid", solid, LIGHT_BONES, &materials[..]),
+        ("cells", cells, &TEXTURES[..3], &materials),
         ("letters", letters, TEXTURES, &texels),
         ("bright", bloom, &TEXTURES[..1], "#define BRIGHT"),
         ("blur", bloom, &TEXTURES[..1], "#define BLUR"),
@@ -886,6 +964,7 @@ pub(super) fn try_shader(ctx: &mut Context, name: &str) -> Result<ShaderId, Stri
         ("u_treads", TREADS),
         ("u_shade", 1),
         ("u_span", 1),
+        ("u_puddles", 1),
     ] {
         uniforms.push(UniformDesc::new(name, UniformType::Float4).array(count));
     }
@@ -1146,7 +1225,7 @@ impl Renderer {
                     VertexAttribute::with_buffer("color", VertexFormat::Float4, 0),
                     VertexAttribute::with_buffer("joints", VertexFormat::Float4, joints),
                     VertexAttribute::with_buffer("weights", VertexFormat::Float4, joints),
-                    VertexAttribute::with_buffer("figure", VertexFormat::Float2, 1),
+                    VertexAttribute::with_buffer("figure", VertexFormat::Float4, 1),
                 ],
                 solid_shader,
                 depth,
@@ -1163,7 +1242,7 @@ impl Renderer {
                 VertexAttribute::with_buffer("color", VertexFormat::Float4, 1),
                 VertexAttribute::with_buffer("joints", VertexFormat::Float4, 1),
                 VertexAttribute::with_buffer("weights", VertexFormat::Float4, 1),
-                VertexAttribute::with_buffer("figure", VertexFormat::Float2, 2),
+                VertexAttribute::with_buffer("figure", VertexFormat::Float4, 2),
             ],
             solid_shader,
             depth,
@@ -1174,7 +1253,7 @@ impl Renderer {
             ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&indices)),
         ];
         let unbent =
-            ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0.0f32; 10]));
+            ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&[0.0f32; 12]));
         let cells_shader = shader(&mut ctx, "cells");
         let cells = ctx.new_pipeline(
             &[BufferLayout::default()],
@@ -1400,7 +1479,7 @@ impl Renderer {
 
     /// Puts the joints of all instances and the skin under all coats on the graphics card, and models and roots it has
     /// not yet; lets go of those nobody else holds. The caller deletes the last vertex buffer of each crowd.
-    fn bind_instances(&mut self, layers: [&Batch; 3]) -> [Vec<Crowd>; 3] {
+    fn bind_instances(&mut self, layers: [&Batch; 3], pins: &Pins) -> [Vec<Crowd>; 3] {
         let ctx = &mut self.ctx;
         self.models.retain(|(model, buffers)| {
             let held = model.strong_count() > 0;
@@ -1420,9 +1499,11 @@ impl Renderer {
         // `figure` counts them in a float.
         let most = (gpu::WIDE * gpu::max_texture() as usize).min(1 << 24);
         // Each model once, with `figure` in `solid.vert` for each of its instances.
+        // Only the first of them has figures with characters of their own.
+        let pinned = |b: &Batch| std::ptr::eq(b, layers[0]).then_some(pins);
         let grouped = layers.map(|b| {
             let mut found = HashMap::new();
-            let mut groups: Vec<(&Arc<Model>, Vec<[f32; 2]>)> = Vec::new();
+            let mut groups: Vec<(&Arc<Model>, Vec<[f32; 4]>)> = Vec::new();
             for one in &b.instances {
                 // shortcut: joints past what one image holds, some ten million, are not drawn.
                 if rows.len() + 3 * one.model.joints > most {
@@ -1432,7 +1513,7 @@ impl Renderer {
                     groups.push((&one.model, Vec::new()));
                     groups.len() - 1
                 });
-                groups[group].1.push([rows.len() as f32, 1.0 + one.fine as u8 as f32]);
+                groups[group].1.push(Pins::place(pinned(b), rows.len(), 1.0 + one.fine as u8 as f32, one.stands));
                 rows.extend(one.joints[..one.model.joints].iter().flat_map(|j| {
                     let (m, t) = (j.matrix3.transpose(), j.translation);
                     [(m.x_axis, t.x), (m.y_axis, t.y), (m.z_axis, t.z)].map(|(row, t)| row.extend(t).to_array())
@@ -1447,7 +1528,7 @@ impl Renderer {
                     break;
                 }
                 let kind = if coat.kind == Kind::Hair { 3.0 } else { 4.0 };
-                put.push((coat, [rows.len() as f32, kind]));
+                put.push((coat, Pins::place(pinned(b), rows.len(), kind, coat.stands)));
                 rows.extend_from_slice(&coat.texels);
             }
             put
@@ -1463,7 +1544,7 @@ impl Renderer {
         }
         let images = self.solid_images().to_vec();
         let mut crowds = grouped.map(|groups| {
-            let crowd = |(model, places): (&Arc<Model>, Vec<[f32; 2]>)| {
+            let crowd = |(model, places): (&Arc<Model>, Vec<[f32; 4]>)| {
                 let [vertices, index_buffer] = self.model(model);
                 let source = BufferSource::slice(&places);
                 let places_buffer = self.ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, source);
@@ -1903,11 +1984,12 @@ impl Renderer {
         work.frame = Some(frame);
         work.lamps.clone_from(&self.lamps);
         work.light.lamps.hold(self.lantern.sheet.most as usize);
-        let (fits, glows) = (count(actors) <= FIGURE_TRIANGLES, frame.glow > 0.0);
+        let (hair, own) = hair_that_fits(actors, count(actors), FIGURE_TRIANGLES);
+        let (fits, glows) = (own <= FIGURE_TRIANGLES, frame.glow > 0.0);
         work.figures.clear();
         work.smoke.clear();
         let mut lit = Vec::new();
-        trace::sort_out(actors, fits.then_some(&mut work.figures), glows.then_some(&mut lit));
+        trace::sort_out(actors, hair, fits.then_some(&mut work.figures), glows.then_some(&mut lit));
         work.light.movers = glow::emitters(&lit);
         let before = work.figures.len() + if fits { posed(actors) } else { 0 };
         let room = frame.shadows && before + count(still) <= FIGURE_TRIANGLES;
@@ -1919,7 +2001,7 @@ impl Renderer {
             }
         }
         lit.clear();
-        trace::sort_out(still, room.then_some(&mut work.figures), glows.then_some(&mut lit));
+        trace::sort_out(still, usize::MAX, room.then_some(&mut work.figures), glows.then_some(&mut lit));
         work.light.movers.extend(glow::emitters(&lit));
         if glows {
             work.light.movers.extend(glow::glowing(close));
@@ -1935,6 +2017,14 @@ impl Renderer {
     pub fn meets(&mut self, from: Vec3, to: Vec3) -> Option<Met> {
         let met = self.tracer.work().light.meets(from, to);
         met.map(|(at, normal, water)| Met { at, normal, water })
+    }
+
+    /// What the weather is and has left at `at`, a point on the ground of the static world: for the sound of a step, for
+    /// who gets wet, for ground that is slow to walk. Like `meets` it waits for the light of this frame.
+    pub fn underfoot(&mut self, at: Vec3) -> Underfoot {
+        let weather = self.look.weather.held();
+        let covered = self.meets(at + Vec3::Z * 0.3, at + Vec3::Z * COVER).is_some();
+        weather::underfoot(&weather, self.look.puddles, at.truncate(), covered)
     }
 
     pub fn draw(&mut self, scene: &Scene, layers: &Layers) {
@@ -2091,13 +2181,30 @@ impl Renderer {
             treads,
             shade,
             span: [heights[0], heights[1], nudge, heights[2]],
+            puddles: Puddles::uniform(look.puddles),
             grid: [0.0; 4],
         };
         let splashes = self.rings.drops(scene.time);
         // From here, or the time the card takes to copy all this would be counted as the light's.
         self.profile.gpu(Stage::Grids);
         // Before all else that binds the image of their joints.
-        let crowds = self.bind_instances([actors, still, close]);
+        let him = camera.world_pixels(scene.player);
+        let pins = Pins { camera, grid: him, cell: self.grids.as_ref().unwrap().1[1].cell };
+        let crowds = self.bind_instances([actors, still, close], &pins);
+        // Each figure by itself, and what lies between two.
+        // shortcut: a draw for each, some 5 us; crowds are better drawn as instances, which take one for all.
+        let mut runs = Vec::new();
+        let mut from = 0;
+        let all = actors.indices.len();
+        for (at, run) in &actors.figures {
+            // A game may have taken solids back since.
+            let run = run.start.min(all)..run.end.min(all);
+            let (nudge, mark) = pins.of(*at);
+            runs.extend([(from..run.start, [0.0; 3]), (run.clone(), [nudge.x, nudge.y, mark])]);
+            from = run.end;
+        }
+        runs.push((from..all, [0.0; 3]));
+        runs.retain(|(run, _)| !run.is_empty());
         let actor_solids = self.lend_solids(actors);
         let actor_glyphs = self.bind_glyphs(&actors.glyphs, BufferUsage::Stream);
         let still_solids = self.lend_solids(still);
@@ -2129,7 +2236,6 @@ impl Renderer {
         // Snapping the grid to whole cells pins characters to the world instead of the window. The actor
         // grid is pinned to the player instead, so he is sampled the same way wherever he walks.
         let exact = camera.exact_origin();
-        let him = camera.world_pixels(scene.player);
         let pins = [Vec2::ZERO, him, Vec2::ZERO, Vec2::ZERO, him, Vec2::ZERO];
         // Per grid: its pin, the whole cells from there to its corner, and the sub-cell scroll.
         let snapped: [(Vec2, Vec2, Vec2); 6] = std::array::from_fn(|i| {
@@ -2159,26 +2265,34 @@ impl Renderer {
             ctx.apply_pipeline(&self.solid);
             let texels = if i > 0 { LETTER_TEXELS } else { Vec2::ONE };
             // `kind` 2 marks the world's finely lettered solids.
-            let draw_as =
-                |ctx: &mut Context, layer: f32, bindings: &Bindings, count: (i32, i32), shown: f32, kind: f32| {
+            let begin =
+                |ctx: &mut Context, layer: f32, bindings: &Bindings, shown: f32, kind: f32, [x, y, mark]: [f32; 3]| {
                     ctx.apply_bindings(bindings);
                     ctx.apply_uniforms(UniformsSource::table(&Uniforms {
                         view: [corner.x, corner.y, grid.pixels.x, grid.pixels.y],
                         // Thinned contact shadows are pinned texel by texel.
                         grid: [first.x * texels.x, first.y * texels.y, layer, kind],
                         turn: faded(frame.turn, shown),
+                        cell: [0.0, x, y, mark],
                         ..frame
                     }));
-                    ctx.draw(0, count.0, count.1);
                 };
-            let mut draw =
-                |bindings: &Bindings, count, shown, kind| draw_as(ctx, layer(i), bindings, (count, 1), shown, kind);
+            let mut draw = |bindings: &Bindings, count, shown, kind| {
+                begin(ctx, layer(i), bindings, shown, kind, [0.0; 3]);
+                ctx.draw(0, count, 1);
+            };
             match i {
                 0 => visible.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0)),
-                1 | 4 => draw(&actor_solids, actors.indices.len() as i32, 1.0, 0.0),
+                1 | 4 => {
+                    for (run, pin) in &runs {
+                        begin(ctx, layer(i), &actor_solids, 1.0, 0.0, *pin);
+                        ctx.draw(run.start as i32, run.len() as i32, 1);
+                    }
+                }
                 5 => {
                     mirrored.iter().for_each(|c| draw(&c.solids, c.indices, c.shown, 0.0));
-                    draw_as(ctx, layer(4), &still_solids, (still.indices.len() as i32, 1), 1.0, 0.0);
+                    begin(ctx, layer(4), &still_solids, 1.0, 0.0, [0.0; 3]);
+                    ctx.draw(0, still.indices.len() as i32, 1);
                 }
                 2 => {
                     draw(&still_solids, still.indices.len() as i32, 1.0, 0.0);
@@ -2196,7 +2310,8 @@ impl Renderer {
             };
             for crowd in crowds {
                 ctx.apply_pipeline(&crowd.pipeline);
-                draw_as(ctx, layer, &crowd.bindings, (crowd.indices, crowd.count), 1.0, 0.0);
+                begin(ctx, layer, &crowd.bindings, 1.0, 0.0, [0.0; 3]);
+                ctx.draw(0, crowd.indices, crowd.count);
             }
             ctx.end_render_pass();
         }
@@ -2372,6 +2487,15 @@ impl Renderer {
 mod tests {
     use super::*;
     use glam::vec3;
+
+    #[test]
+    fn heads_of_hair_lose_their_shadows_before_figures_do() {
+        let b = Batch { hair: vec![0..30, 60..120, 120..150], ..Default::default() };
+        // Of 100 triangles 10, 20 and 10 are hair.
+        for (most, kept) in [(100, (3, 100)), (99, (2, 90)), (90, (2, 90)), (89, (1, 70)), (10, (0, 60))] {
+            assert_eq!(hair_that_fits(&b, 100, most), kept, "{most}");
+        }
+    }
 
     /// Each stage as the translator takes it, with its name: the images numbered as they are bound.
     fn for_metal() -> Vec<(String, String)> {
@@ -2847,7 +2971,7 @@ mod tests {
                         body.block(vec3(x, 8.0, 0.9), Vec3::splat(0.3), 0.0, Vec3::ONE, Material::Glow);
                     }
                     work.figures = figure(x);
-                    trace::sort_out(&body, Some(&mut work.figures), None);
+                    trace::sort_out(&body, usize::MAX, Some(&mut work.figures), None);
                     let mut eyes = Batch::default();
                     eyes.block(vec3(x, 8.5, 1.4), Vec3::splat(0.1), 0.0, vec3(1.0, 0.2, 0.9), Material::Glow);
                     work.light.movers = glow::glowing(&eyes);
@@ -3182,7 +3306,9 @@ mod tests {
         // Two buffers for each of three layers, in as many frames as may be on their way.
         assert!(r.spares.len() <= 6 * (IN_FLIGHT as usize + 1), "{} buffers are kept", r.spares.len());
         drop(rig);
-        r.bind_instances([&Batch::default(), &Batch::default(), &Batch::default()]);
+        let camera = Camera { target: Vec3::ZERO, screen, zoom: 1.0, turn: 0.0 };
+        let pins = Pins { camera, grid: Vec2::ZERO, cell: Vec2::ONE };
+        r.bind_instances([&Batch::default(), &Batch::default(), &Batch::default()], &pins);
         assert!(r.models.is_empty() && r.roots.is_empty(), "a model nobody holds stays on the card");
     }
 

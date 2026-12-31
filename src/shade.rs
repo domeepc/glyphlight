@@ -1,7 +1,9 @@
 //! What `Look::shadows` adds to the traced light: a map of the great light of the figures' own, finer than the world's;
 //! what smoke takes of each light; and how shut in each place round the camera is, for the light that comes from all
 //! round. `common.glsl` reads all of it from below the lantern's and the lamps' maps.
-use super::trace::{Bvh, Plane, SHARE, STAGE, bands, gathered, height, lantern_ray_of, reaching, sixteen};
+use super::pool::{bands, gathered};
+use super::rays::{Bvh, SHARE, first};
+use super::trace::{Plane, STAGE, height, lantern_ray_of, reaching, sixteen};
 use glam::{IVec2, IVec3, UVec2, Vec2, Vec3, ivec2, ivec3, uvec2, vec2};
 use std::time::Instant;
 
@@ -58,7 +60,7 @@ fn open_at(trees: &[&Bvh], flat: bool, from: Vec3) -> f32 {
     let mut open = 1.0;
     for dir in (0..RAYS).map(ray) {
         let mut far = if flat && dir.z < 0.0 && from.z > 0.0 { REACH.min(from.z / -dir.z) } else { REACH };
-        trees.iter().for_each(|t| _ = t.hit(from, dir, 0.0, &mut far));
+        first(trees.iter().copied(), from, dir, &mut far);
         open -= far_off(far) / RAYS as f32;
     }
     open

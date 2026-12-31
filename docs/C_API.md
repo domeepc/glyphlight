@@ -136,6 +136,9 @@ ids are 64 bits wide.
 | | `gly_set_slice` | Cuts the finished picture along a line and slides its sides apart; the UI stays whole |
 | | `gly_set_sky` | Where the sun or moon stands, the tints of its straight and all-round light, its face in water, cloud shadows |
 | | `gly_set_weather` | Rain, snow, wet, lying snow and wind |
+| | `gly_set_puddles` | How much of the ground can hold a puddle, and how full they are |
+| | `gly_settle` | Lets time pass over the ground: rain wets it and fills the puddles, snow lies, both go again |
+| | `gly_underfoot` | Whether a place is in a puddle, in snow, wet or under a roof (`GlyUnderfoot`) |
 | | `gly_set_plants` | Plants lean with the wind, gusts run through them, and walkers tread them down |
 | | `gly_set_shadows` | Shadows that answer the light, soft with distance, and darker corners |
 | | `gly_set_walkers` | Where figures besides the player stand, for the same |
@@ -177,6 +180,8 @@ ids are 64 bits wide.
 | | `gly_batch_free` | Frees it |
 | | `gly_batch_clear` | Empties it |
 | | `gly_batch_append` | Adds a copy of another batch |
+| | `gly_batch_put` | The same, turned and moved: a thing made once, put down anywhere or into a hand |
+| | `gly_batch_figure` | Begins a figure whose characters go along with it, so that it does not flicker; NULL ends it |
 | | `gly_batch_mesh` | Triangles |
 | | `gly_batch_tube` | A tube through rings |
 | | `gly_batch_blob` | An ellipsoid |
@@ -188,9 +193,15 @@ ids are 64 bits wide.
 | | `gly_batch_text` | A line of text for the UI layer |
 | | `gly_set_font` | Writes a face in a font of yours, before `gly_run` |
 | | `gly_text_width` | How wide that text is |
+| People | `gly_human_default` | Someone 1.8 tall, bare |
+| | `gly_human_new` | A rig of someone of any height, build and dress, with 14 clips (`GlyWear`) |
+| | `gly_human_measures` | The radii of the head, for hair, and the speeds of the walk and the run |
+| | `gly_pose_hand` | Gives a hand a shape (`GlyGrip`) |
+| | `gly_pose_hold` | Turns back joints that were bent too far |
 | Rigs | `gly_rig_load` | Reads a `.glb` file held in memory |
 | | `gly_rig_new` | An empty rig |
 | | `gly_rig_free` | Frees it |
+| | `gly_rig_set_rate` | How many poses a second: 12 keeps a figure's characters still in between |
 | | `gly_rig_add_bone` | Adds a bone under another |
 | | `gly_rig_add_part` | Hangs the solids of a batch on a bone |
 | | `gly_rig_bone` | The index of a bone by name |
@@ -228,6 +239,7 @@ ids are 64 bits wide.
 | | `gly_hair_free` | Frees it |
 | | `gly_hair_style_default` | A style to start from |
 | | `gly_hair_set_style` | Sets how it looks and hangs |
+| | `gly_hair_set_rate` | How many times a second it swings on: the rate of its figure keeps its characters still |
 | | `gly_hair_step` | Lets it swing for a moment |
 | | `gly_hair_draw` | Models it into a batch |
 | Particles | `gly_emitter_preset` | Fire, smoke, sparks, dust or leaves to start from (`GlyEmitterKind`) |

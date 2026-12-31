@@ -131,7 +131,6 @@ ivec2 wrapped(ivec2 a, ivec2 n) {
 #ifdef MAPS
 // [2] the light: where and how far. [3] the distance 1.0 stands for, how near a solid may be hit, and 1 for the panes'
 // rows.
-const float CARRIED = 0.7, THIN = 0.05;
 
 void main() {
     ivec2 at = ivec2(gl_FragCoord.xy - u_view.xy);

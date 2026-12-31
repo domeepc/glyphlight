@@ -13,6 +13,7 @@ use crate::camera::Camera;
 use crate::film::Flight;
 use crate::gamepad::PadState;
 use crate::hair::{self, Beard, Coat, Cut, Fur, Hair, Kind, Tie, Zone};
+use crate::human::{self, Detail, Garment, Grip, Human, Side, Wear};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::net::{self, Inputs, Net, Track};
 use crate::particles::{self, Emitter, Meets};
@@ -22,13 +23,13 @@ use crate::plants::Plant;
 use crate::profile::STAGES;
 use crate::reload::Watch;
 use crate::renderer::{
-    Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, STROKE, Scene, Shade, Sky, Slice, Weather,
+    Figures, GRAIN, Heights, LAMP_REACH, Lamp, Look, Open, Piece, Puddles, STROKE, Scene, Shade, Sky, Slice, Weather,
 };
 use crate::rig::{Place, Pose, Rig, Transform};
 use crate::save::{self, Saves};
 use crate::text::{self, Face};
 use crate::ui::{Controls, Part, Style, Ui};
-use glam::{Quat, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
+use glam::{Affine3A, Quat, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
 use miniquad::MouseButton;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char, c_void};
@@ -349,6 +350,47 @@ pub struct GlyWeather {
     pub white: f32,
     /// The way the wind blows over the ground, its length the strength, at most 2.
     pub wind: GlyVec2,
+}
+
+/// What lies on the ground somewhere, for `gly_underfoot`. All but `open` are 0 to 1.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyUnderfoot {
+    /// 1 under the open sky, else 0, and then all the rest is 0 too.
+    pub open: u32,
+    /// How much rain and snow is falling here.
+    pub rain: f32,
+    pub snow: f32,
+    /// How wet the ground is.
+    pub wet: f32,
+    /// How deep in a puddle this is: from 0.2 on a step splashes.
+    pub puddle: f32,
+    /// How far snow covers it.
+    pub white: f32,
+}
+
+/// Someone for `gly_human_new`. Start from `gly_human_default`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyHuman {
+    /// 0.8 to 2.4, which sets the proportions too: a grown man is 1.8, a child 1.25, a small one 0.9.
+    pub height: f32,
+    /// How broad, 0.6 to 1.6, 1 usual.
+    pub build: f32,
+    pub skin: GlyVec3,
+    /// 0 for close-ups, with fingers and a face, 1 usual, 2 far off. All have the same bones, so a pose fits each.
+    pub detail: u32,
+}
+
+/// Something a `GlyHuman` wears. What lies over what goes by the kind.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyGarment {
+    /// A `GlyWear`.
+    pub kind: u32,
+    /// A `GlyMaterial`.
+    pub material: u32,
+    pub color: GlyVec3,
 }
 
 /// A light besides the lantern.
@@ -885,7 +927,7 @@ fn pick<T: Copy>(all: &[T], n: u32, why: &'static str) -> Checked<T> {
 
 fn material(m: u32) -> Checked<Material> {
     use Material::*;
-    pick(&[Stone, Wood, Water, Ground, Cloth, Flesh, Glow, Bone, Paper, Glass], m, "no such material")
+    pick(&[Stone, Wood, Water, Ground, Cloth, Flesh, Glow, Bone, Paper, Glass, Metal, Ice], m, "no such material")
 }
 
 fn face(f: u32) -> Checked<Face> {
@@ -1058,20 +1100,20 @@ pub unsafe extern "C" fn gly_save_frame(app: *mut App, path: *const c_char) -> b
 pub unsafe extern "C" fn gly_flight_load(bytes: *const u8, n: usize) -> *mut Flight {
     tried("gly_flight_load", null_mut(), || {
         let text = std::str::from_utf8(unsafe { slice(bytes, n) }?).map_err(|_| "a flight is text")?;
-        Ok(given(&FLIGHTS, Flight::parse(text)?))
+        Ok(given(Flight::parse(text)?))
     })
 }
 
 /// Frees a flight. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_flight_free(flight: *mut Flight) {
-    unsafe { freed("gly_flight_free", &FLIGHTS, flight) }
+    unsafe { freed("gly_flight_free", flight) }
 }
 
 /// Seconds from 0 to the last key; -1 on a bad handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_flight_duration(flight: *const Flight) -> f32 {
-    tried("gly_flight_duration", -1.0, || Ok(unsafe { live(&FLIGHTS, flight.cast_mut()) }?.duration()))
+    tried("gly_flight_duration", -1.0, || Ok(unsafe { live(flight.cast_mut()) }?.duration()))
 }
 
 /// Puts `scene`'s camera where the flight is `time` seconds in: sets `camera_target` and `zoom`, and turns the view
@@ -1080,7 +1122,7 @@ pub unsafe extern "C" fn gly_flight_duration(flight: *const Flight) -> f32 {
 pub unsafe extern "C" fn gly_flight_at(app: *mut App, flight: *const Flight, time: f32, scene: *mut GlyScene) -> bool {
     done("gly_flight_at", || {
         let app = some(app)?;
-        let flight = unsafe { live(&FLIGHTS, flight.cast_mut()) }?;
+        let flight = unsafe { live(flight.cast_mut()) }?;
         let scene = unsafe { get_mut(scene) }?;
         sane(&[time])?;
         let camera = flight.at(time, unsafe { (*app).screen });
@@ -1411,6 +1453,51 @@ pub unsafe extern "C" fn gly_set_weather(app: *mut App, settings: *const GlyWeat
         let app = some(app)?;
         let new = weather(unsafe { get(settings) }?)?;
         unsafe { (*app).renderer.look.weather = new };
+        Ok(())
+    })
+}
+
+/// Sets the puddles on ground under the open sky from now on: `density`, 0 to 1, is how much of it can hold one, and
+/// `filled`, 0 to 1, how full they are, which `gly_settle` then raises and lowers. With `on` false, as at the start,
+/// they go by `GlyWeather::wet` alone. False, and nothing changed, on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_set_puddles(app: *mut App, on: bool, density: f32, filled: f32) -> bool {
+    done("gly_set_puddles", || {
+        let app = some(app)?;
+        let share = |v: f32| within(v, 0.0, 1.0, "puddles must be from 0 to 1");
+        let new = Puddles { density: share(density)?, filled: share(filled)? };
+        unsafe { (*app).renderer.look.puddles = on.then_some(new) };
+        Ok(())
+    })
+}
+
+/// Lets `dt` seconds, 0 to a million, of the weather pass over the ground: rain wets it and fills the puddles of
+/// `gly_set_puddles`, snow comes to lie, and once neither falls it dries and melts. Once a frame; more seconds than have
+/// passed have it quicker. Writes how full the puddles are now to `filled`, which may be NULL. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_settle(app: *mut App, dt: f32, filled: *mut f32) -> bool {
+    done("gly_settle", || {
+        let app = some(app)?;
+        let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
+        let look = unsafe { &mut (*app).renderer.look };
+        look.settle(dt);
+        if let Some(filled) = unsafe { filled.as_mut() } {
+            *filled = look.puddles.map_or(0.0, |p| p.filled);
+        }
+        Ok(())
+    })
+}
+
+/// Writes what the weather has made of the ground at `at`: whether a step there splashes, or treads in snow. False on
+/// bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_underfoot(app: *mut App, at: GlyVec3, out: *mut GlyUnderfoot) -> bool {
+    done("gly_underfoot", || {
+        let (app, at) = (some(app)?, three(at)?);
+        let out = unsafe { get_mut(out) }?;
+        let u = unsafe { (*app).renderer.underfoot(at) };
+        let (rain, snow, wet) = (u.rain, u.snow, u.wet);
+        *out = GlyUnderfoot { open: u.open as u32, rain, snow, wet, puddle: u.puddle, white: u.white };
         Ok(())
     })
 }
@@ -1993,34 +2080,16 @@ pub unsafe extern "C" fn gly_ui_wants_keys(app: *mut App) -> bool {
 
 // --- Batches ---
 
-/// Batches the caller owns, so that a borrowed layer handed to `gly_batch_free` is refused.
-static OWNED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
-
-fn owned() -> std::sync::MutexGuard<'static, BTreeSet<usize>> {
-    OWNED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// A new empty batch, the caller's until `gly_batch_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_batch_new() -> *mut Batch {
-    let batch = Box::into_raw(Box::<Batch>::default());
-    owned().insert(batch as usize);
-    batch
+    given(Batch::default())
 }
 
 /// Frees a batch of `gly_batch_new`. NULL does nothing; a layer is refused.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_batch_free(batch: *mut Batch) {
-    if batch.is_null() {
-        return;
-    }
-    done("gly_batch_free", || {
-        if !owned().remove(&(batch as usize)) {
-            return Err("not a batch of gly_batch_new, or freed already");
-        }
-        drop(unsafe { Box::from_raw(batch) });
-        Ok(())
-    });
+    unsafe { freed("gly_batch_free", batch) }
 }
 
 /// Empties a batch. False on null.
@@ -2051,6 +2120,39 @@ pub unsafe extern "C" fn gly_batch_append(batch: *mut Batch, other: *const Batch
         }
         let other = unsafe { get(other) }?;
         unsafe { get_mut(batch) }?.append(other);
+        Ok(())
+    })
+}
+
+/// `gly_batch_append`, with all but water and coats turned and then moved from where it was modelled: a thing made once, put down anywhere or, with `gly_pose_bone_at`, into a hand. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_put(
+    batch: *mut Batch,
+    other: *const Batch,
+    position: GlyVec3,
+    rotation: GlyQuat,
+) -> bool {
+    done("gly_batch_put", || {
+        if std::ptr::eq(batch, other) {
+            return Err("a batch cannot be added to itself");
+        }
+        let at = transform(GlyTransform { position, rotation, scale: out3(Vec3::ONE) })?;
+        let other = unsafe { get(other) }?;
+        let at = Affine3A::from_rotation_translation(at.turn, at.pos);
+        unsafe { get_mut(batch) }?.put(other, at);
+        Ok(())
+    })
+}
+
+/// Begins a figure standing at `at`: what is added to `batch` from here on has characters of its own that go along with
+/// it, so that they do not flicker as it moves: its body, hair, coat and what it holds. NULL ends it, as does the next
+/// one, or clearing the batch. `gly_pose_draw` does this by itself for the body alone. Only the layer of actors heeds
+/// it. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_batch_figure(batch: *mut Batch, at: *const GlyVec3) -> bool {
+    done("gly_batch_figure", || {
+        let at = unsafe { at.as_ref() }.map(|&at| three(at)).transpose()?;
+        unsafe { get_mut(batch) }?.stand(at);
         Ok(())
     })
 }
@@ -2102,6 +2204,8 @@ fn solid(batch: &mut Batch, make: impl FnOnce(&mut Batch)) -> Checked {
     batch.indices.truncate(indices);
     batch.glyphs.truncate(glyphs);
     batch.shadowless.retain(|r| r.end <= indices);
+    batch.hair.retain(|r| r.end <= indices);
+    batch.figures.retain(|(_, r)| r.end <= indices);
     Err("these numbers make no finite shape")
 }
 
@@ -2431,13 +2535,13 @@ unsafe fn planted(batch: *const Batch, from: usize, def: *const GlyCoat, zones: 
     }
     let mut coat = Coat::zoned(batch, from, fur, kind, zones);
     coat.clump = clump;
-    Ok(given(&COATS, coat))
+    Ok(given(coat))
 }
 
 /// Frees a coat. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_coat_free(coat: *mut Coat) {
-    unsafe { freed("gly_coat_free", &COATS, coat) }
+    unsafe { freed("gly_coat_free", coat) }
 }
 
 /// Grows a coat on its shape as it now is, after `dt` more seconds in a `wind` of at most 50: call it each frame, on
@@ -2477,7 +2581,7 @@ unsafe fn grown(
     wind: GlyVec3,
     grow: fn(&mut Coat, &mut Batch, usize, f32, Vec3) -> bool,
 ) -> Checked {
-    let (coat, batch) = (unsafe { live(&COATS, coat) }?, unsafe { get_mut(batch) }?);
+    let (coat, batch) = (unsafe { live(coat) }?, unsafe { get_mut(batch) }?);
     let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
     let wind = three(wind)?;
     within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
@@ -2523,7 +2627,7 @@ pub unsafe extern "C" fn gly_hair_new(roots: *const GlyRoot, n: usize, length: f
                 root => Ok(root),
             })
             .collect::<Checked<Vec<_>>>()?;
-        Ok(given(&HAIRS, Hair::new(&roots, length)))
+        Ok(given(Hair::new(&roots, length)))
     })
 }
 
@@ -2609,7 +2713,7 @@ pub unsafe extern "C" fn gly_hair_cut(radii: GlyVec3, face: GlyVec3, cut: *const
             up: share(cut.up)?,
             hairline: share(cut.hairline)?,
         };
-        Ok(given(&HAIRS, Hair::cut(radii, face, &cut, locks)))
+        Ok(given(Hair::cut(radii, face, &cut, locks)))
     })
 }
 
@@ -2664,7 +2768,7 @@ pub unsafe extern "C" fn gly_hair_beard(
             messy: share(beard.messy)?,
             curl: share(beard.curl)?,
         };
-        Ok(given(&HAIRS, Hair::beard(radii, face, &beard, locks)))
+        Ok(given(Hair::beard(radii, face, &beard, locks)))
     })
 }
 
@@ -2683,7 +2787,7 @@ fn head_of(radii: GlyVec3, locks: usize) -> Checked<Vec3> {
 /// Frees hair. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_hair_free(hair: *mut Hair) {
-    unsafe { freed("gly_hair_free", &HAIRS, hair) }
+    unsafe { freed("gly_hair_free", hair) }
 }
 
 /// What new hair has: straight and rather limp.
@@ -2703,7 +2807,7 @@ pub extern "C" fn gly_hair_style_default() -> GlyHairStyle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_hair_set_style(hair: *mut Hair, style: *const GlyHairStyle) -> bool {
     done("gly_hair_set_style", || {
-        let (hair, style) = (unsafe { live(&HAIRS, hair) }?, unsafe { get(style) }?);
+        let (hair, style) = (unsafe { live(hair) }?, unsafe { get(style) }?);
         let share = |v| within(v, 0.0, 1.0, "stiffness and curl must be 0 to 1");
         let size = |v| within(v, 0.0, 100.0, "thick and spread must be 0 to 100");
         if !(1..=64).contains(&style.strands) {
@@ -2713,6 +2817,16 @@ pub unsafe extern "C" fn gly_hair_set_style(hair: *mut Hair, style: *const GlyHa
         let (thick, spread) = (size(style.thick)?, size(style.spread)?);
         (hair.stiffness, hair.curl, hair.thick, hair.spread) = (stiffness, curl, thick, spread);
         hair.strands = style.strands as usize;
+        Ok(())
+    })
+}
+
+/// How many times a second, 0 to 240, hair swings on, carried along stiffly with the head in between: give it the rate of
+/// its figure's `gly_rig_set_rate`, or it flickers. 0, as hair begins, is at every step. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_set_rate(hair: *mut Hair, rate: f32) -> bool {
+    done("gly_hair_set_rate", || {
+        unsafe { live(hair) }?.rate = within(rate, 0.0, 240.0, "the rate must be 0 to 240")?;
         Ok(())
     })
 }
@@ -2731,7 +2845,7 @@ pub unsafe extern "C" fn gly_hair_step(
     n: usize,
 ) -> bool {
     done("gly_hair_step", || {
-        let hair = unsafe { live(&HAIRS, hair) }?;
+        let hair = unsafe { live(hair) }?;
         let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
         let (position, rotation, wind) = (three(position)?, turn(rotation)?, three(wind)?);
         within(wind.length(), 0.0, 50.0, "wind must be 50 or less")?;
@@ -2755,7 +2869,7 @@ pub unsafe extern "C" fn gly_hair_draw(
     material_id: u32,
 ) -> bool {
     done("gly_hair_draw", || {
-        let (hair, batch) = (unsafe { live(&HAIRS, hair.cast_mut()) }?, unsafe { get_mut(batch) }?);
+        let (hair, batch) = (unsafe { live(hair.cast_mut()) }?, unsafe { get_mut(batch) }?);
         let (root, tip, material) = (three(root)?, three(tip)?, material(material_id)?);
         solid(batch, |b| hair.draw(b, root, tip, material))
     })
@@ -2887,28 +3001,28 @@ pub unsafe extern "C" fn gly_emitter_new(def: *const GlyEmitterDef, seed: u32) -
     tried("gly_emitter_new", null_mut(), || {
         let mut emitter = Emitter::new(Vec3::ZERO, seed);
         set_emitter(&mut emitter, unsafe { get(def) }?)?;
-        Ok(given(&EMITTERS, emitter))
+        Ok(given(emitter))
     })
 }
 
 /// Frees an emitter. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_emitter_free(emitter: *mut Emitter) {
-    unsafe { freed("gly_emitter_free", &EMITTERS, emitter) }
+    unsafe { freed("gly_emitter_free", emitter) }
 }
 
 /// Changes an emitter, as to move it or let it go out. What is in the air goes on. False, and nothing changed, on bad
 /// input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_emitter_set(emitter: *mut Emitter, def: *const GlyEmitterDef) -> bool {
-    done("gly_emitter_set", || set_emitter(unsafe { live(&EMITTERS, emitter) }?, unsafe { get(def) }?))
+    done("gly_emitter_set", || set_emitter(unsafe { live(emitter) }?, unsafe { get(def) }?))
 }
 
 /// Has `count` particles more, up to 5000, begin with the next step. False on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_emitter_burst(emitter: *mut Emitter, count: u32) -> bool {
     done("gly_emitter_burst", || {
-        let emitter = unsafe { live(&EMITTERS, emitter) }?;
+        let emitter = unsafe { live(emitter) }?;
         if count > particles::MOST as u32 {
             return Err("a burst is 5000 at most");
         }
@@ -2922,7 +3036,7 @@ pub unsafe extern "C" fn gly_emitter_burst(emitter: *mut Emitter, count: u32) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_emitter_step(app: *mut App, emitter: *mut Emitter, dt: f32) -> bool {
     done("gly_emitter_step", || {
-        let emitter = unsafe { live(&EMITTERS, emitter) }?;
+        let emitter = unsafe { live(emitter) }?;
         let dt = within(dt, 0.0, LIMIT, "dt must be 0 to a million")?;
         if app.is_null() {
             emitter.step(dt, Vec2::ZERO, |_, _| None);
@@ -2938,7 +3052,7 @@ pub unsafe extern "C" fn gly_emitter_step(app: *mut App, emitter: *mut Emitter, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_emitter_draw(emitter: *const Emitter, batch: *mut Batch) -> bool {
     done("gly_emitter_draw", || {
-        let emitter = unsafe { live(&EMITTERS, emitter.cast_mut()) }?;
+        let emitter = unsafe { live(emitter.cast_mut()) }?;
         emitter.draw(unsafe { get_mut(batch) }?);
         Ok(())
     })
@@ -2949,7 +3063,7 @@ pub unsafe extern "C" fn gly_emitter_draw(emitter: *const Emitter, batch: *mut B
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_emitter_lamp(emitter: *const Emitter, out: *mut GlyLamp) -> bool {
     tried("gly_emitter_lamp", false, || {
-        let (emitter, out) = (unsafe { live(&EMITTERS, emitter.cast_mut()) }?, unsafe { get_mut(out) }?);
+        let (emitter, out) = (unsafe { live(emitter.cast_mut()) }?, unsafe { get_mut(out) }?);
         let Some(lamp) = emitter.lamp() else { return Ok(false) };
         let color = lamp.color.min(Vec3::splat(16.0));
         *out = GlyLamp { at: out3(lamp.at), radius: lamp.radius, color: out3(color) };
@@ -3649,15 +3763,13 @@ pub unsafe extern "C" fn gly_next_contact(physics: *mut Physics, out: *mut GlyCo
 /// `(x + 1) * size`, likewise y. All cells start not walkable. The caller's until `gly_grid_free`. NULL on bad input.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_grid_new(size: f32) -> *mut Grid {
-    tried("gly_grid_new", null_mut(), || {
-        Ok(given(&GRIDS, Grid::new(within(size, 0.01, 1000.0, "size must be 0.01 to 1000")?)))
-    })
+    tried("gly_grid_new", null_mut(), || Ok(given(Grid::new(within(size, 0.01, 1000.0, "size must be 0.01 to 1000")?))))
 }
 
 /// Frees a grid. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_grid_free(grid: *mut Grid) {
-    unsafe { freed("gly_grid_free", &GRIDS, grid) }
+    unsafe { freed("gly_grid_free", grid) }
 }
 
 /// Writes `height` rows of `width` cells, along x and then up y, from the cell (`x`, `y`): one cell or a loaded chunk,
@@ -3672,7 +3784,7 @@ pub unsafe extern "C" fn gly_grid_set(
     cells: *const GlyCell,
 ) -> bool {
     done("gly_grid_set", || {
-        let grid = unsafe { live(&GRIDS, grid) }?;
+        let grid = unsafe { live(grid) }?;
         let count = width.checked_mul(height).ok_or("array too long")?;
         let cells = unsafe { slice(cells, count) }?;
         if count == 0 {
@@ -3711,7 +3823,7 @@ pub unsafe extern "C" fn gly_grid_find(
     count: *mut usize,
 ) -> u32 {
     tried("gly_grid_find", GlyRoute::Refused as u32, || {
-        let grid = unsafe { live(&GRIDS, grid.cast_mut()) }?;
+        let grid = unsafe { live(grid.cast_mut()) }?;
         let (from, to) = (two(from)?, two(to)?);
         let step = within(step, 0.0, LIMIT, "step must be 0 to a million")?;
         if limit > 1 << 22 {
@@ -3756,7 +3868,7 @@ unsafe fn plain<'a>(p: *const c_char) -> Checked<&'a str> {
 
 fn opened_net(name: &str, net: std::io::Result<Net>) -> *mut GlyNet {
     match net {
-        Ok(net) => given(&NETS, GlyNet { net, told: Vec::new() }),
+        Ok(net) => given(GlyNet { net, told: Vec::new() }),
         Err(why) => {
             eprintln!("glyphlight: {name}: {why}");
             null_mut()
@@ -3806,20 +3918,20 @@ pub unsafe extern "C" fn gly_net_join(
 /// Leaves, or closes the game for all, and frees it. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_free(net: *mut GlyNet) {
-    unsafe { freed("gly_net_free", &NETS, net) }
+    unsafe { freed("gly_net_free", net) }
 }
 
 /// The UDP port this end uses, 0 on a bad handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_port(net: *const GlyNet) -> u16 {
-    tried("gly_net_port", 0, || Ok(unsafe { live(&NETS, net.cast_mut()) }?.net.port()))
+    tried("gly_net_port", 0, || Ok(unsafe { live(net.cast_mut()) }?.net.port()))
 }
 
 /// Takes in what has arrived. Call it once a frame, then `gly_net_next` until it is false.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_update(net: *mut GlyNet) -> bool {
     done("gly_net_update", || {
-        unsafe { live(&NETS, net) }?.net.update();
+        unsafe { live(net) }?.net.update();
         Ok(())
     })
 }
@@ -3828,7 +3940,7 @@ pub unsafe extern "C" fn gly_net_update(net: *mut GlyNet) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_next(net: *mut GlyNet, out: *mut GlyNetEvent) -> bool {
     tried("gly_net_next", false, || {
-        let (net, out) = (unsafe { live(&NETS, net) }?, unsafe { get_mut(out) }?);
+        let (net, out) = (unsafe { live(net) }?, unsafe { get_mut(out) }?);
         let Some(event) = net.net.next() else { return Ok(false) };
         let (kind, peer, why, bytes) = match event {
             net::Event::Joined { peer, hello } => (GlyNetKind::Joined, peer, GlyNetWhy::Closed, hello),
@@ -3856,7 +3968,7 @@ pub unsafe extern "C" fn gly_net_next(net: *mut GlyNet, out: *mut GlyNetEvent) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_send(net: *mut GlyNet, peer: u32, bytes: *const u8, len: usize, how: u32) -> bool {
     tried("gly_net_send", false, || {
-        let (net, bytes) = (unsafe { live(&NETS, net) }?, unsafe { slice(bytes, len) }?);
+        let (net, bytes) = (unsafe { live(net) }?, unsafe { slice(bytes, len) }?);
         let how = match pick(&[GlySend::Once, GlySend::Surely], how, "no such way to send")? {
             GlySend::Once => net::Send::Once,
             GlySend::Surely => net::Send::Surely,
@@ -3872,7 +3984,7 @@ pub unsafe extern "C" fn gly_net_send(net: *mut GlyNet, peer: u32, bytes: *const
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_flush(net: *mut GlyNet) -> bool {
     done("gly_net_flush", || {
-        unsafe { live(&NETS, net) }?.net.flush();
+        unsafe { live(net) }?.net.flush();
         Ok(())
     })
 }
@@ -3880,7 +3992,7 @@ pub unsafe extern "C" fn gly_net_flush(net: *mut GlyNet) -> bool {
 /// Puts a guest out, or leaves the host. Nothing more is told of that peer. False if it is not there.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_remove(net: *mut GlyNet, peer: u32) -> bool {
-    tried("gly_net_remove", false, || Ok(unsafe { live(&NETS, net) }?.net.remove(peer)))
+    tried("gly_net_remove", false, || Ok(unsafe { live(net) }?.net.remove(peer)))
 }
 
 /// To try a game on a bad line: what this end sends arrives about `delay` seconds later, 0 to 10, and the share `loss`
@@ -3888,7 +4000,7 @@ pub unsafe extern "C" fn gly_net_remove(net: *mut GlyNet, peer: u32) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_net_worsen(net: *mut GlyNet, delay: f32, loss: f32) -> bool {
     done("gly_net_worsen", || {
-        let net = unsafe { live(&NETS, net) }?;
+        let net = unsafe { live(net) }?;
         let delay = within(delay, 0.0, 10.0, "delay must be 0 to 10 seconds")?;
         net.net.worsen(delay, within(loss, 0.0, 1.0, "loss must be 0 to 1")?);
         Ok(())
@@ -3903,14 +4015,14 @@ pub extern "C" fn gly_track_new(delay: f32) -> *mut Track {
         let delay = within(delay, 0.0, 10.0, "delay must be 0 to 10 seconds")?;
         let mut track = Track::default();
         track.delay = delay;
-        Ok(given(&TRACKS, track))
+        Ok(given(track))
     })
 }
 
 /// Frees a track. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_track_free(track: *mut Track) {
-    unsafe { freed("gly_track_free", &TRACKS, track) }
+    unsafe { freed("gly_track_free", track) }
 }
 
 /// Tells where it was at `time` seconds on the sender's clock. What is older than the last is left out. False on bad
@@ -3918,7 +4030,7 @@ pub unsafe extern "C" fn gly_track_free(track: *mut Track) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_track_push(track: *mut Track, time: f64, position: GlyVec3, rotation: GlyQuat) -> bool {
     done("gly_track_push", || {
-        let track = unsafe { live(&TRACKS, track) }?;
+        let track = unsafe { live(track) }?;
         if !time.is_finite() {
             return Err("the time is not finite");
         }
@@ -3937,7 +4049,7 @@ pub unsafe extern "C" fn gly_track_step(
     rotation: *mut GlyQuat,
 ) -> bool {
     tried("gly_track_step", false, || {
-        let track = unsafe { live(&TRACKS, track) }?;
+        let track = unsafe { live(track) }?;
         let (position, rotation) = (unsafe { get_mut(position) }?, unsafe { get_mut(rotation) }?);
         let Some((at, turned)) = track.step(within(dt, 0.0, LIMIT, "dt must be 0 to a million")?) else {
             return Ok(false);
@@ -3951,20 +4063,20 @@ pub unsafe extern "C" fn gly_track_step(
 /// `gly_inputs_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_inputs_new() -> *mut GlyInputs {
-    given(&INPUTS, GlyInputs::default())
+    given(GlyInputs::default())
 }
 
 /// Frees it. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_inputs_free(inputs: *mut GlyInputs) {
-    unsafe { freed("gly_inputs_free", &INPUTS, inputs) }
+    unsafe { freed("gly_inputs_free", inputs) }
 }
 
 /// Adds one, copied, at most 1200 bytes, and gives its number, from 1. 0 on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_inputs_push(inputs: *mut GlyInputs, bytes: *const u8, len: usize) -> u32 {
     tried("gly_inputs_push", 0, || {
-        let (inputs, bytes) = (unsafe { live(&INPUTS, inputs) }?, unsafe { slice(bytes, len) }?);
+        let (inputs, bytes) = (unsafe { live(inputs) }?, unsafe { slice(bytes, len) }?);
         if len > net::MOST_ONCE {
             return Err("an input has at most 1200 bytes");
         }
@@ -3976,7 +4088,7 @@ pub unsafe extern "C" fn gly_inputs_push(inputs: *mut GlyInputs, bytes: *const u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_inputs_confirm(inputs: *mut GlyInputs, number: u32) -> bool {
     done("gly_inputs_confirm", || {
-        unsafe { live(&INPUTS, inputs) }?.0.confirm(number);
+        unsafe { live(inputs) }?.0.confirm(number);
         Ok(())
     })
 }
@@ -3992,7 +4104,7 @@ pub unsafe extern "C" fn gly_inputs_get(
     len: *mut usize,
 ) -> bool {
     tried("gly_inputs_get", false, || {
-        let inputs = unsafe { live(&INPUTS, inputs.cast_mut()) }?;
+        let inputs = unsafe { live(inputs.cast_mut()) }?;
         let (number, bytes, len) = unsafe { (get_mut(number)?, get_mut(bytes)?, get_mut(len)?) };
         let Some((n, input)) = inputs.0.iter().nth(index) else { return Ok(false) };
         (*number, *bytes, *len) = (n, input.as_ptr(), input.len());
@@ -4025,7 +4137,7 @@ pub unsafe extern "C" fn gly_saves_new(game: *const c_char, dir: *const c_char) 
             Saves::at(dir, game)
         };
         Ok(match saves {
-            Ok(saves) => given(&SAVES, GlySaves { saves, told: Vec::new() }),
+            Ok(saves) => given(GlySaves { saves, told: Vec::new() }),
             Err(why) => {
                 eprintln!("glyphlight: gly_saves_new: {why}");
                 null_mut()
@@ -4037,7 +4149,7 @@ pub unsafe extern "C" fn gly_saves_new(game: *const c_char, dir: *const c_char) 
 /// Frees it; the saves stay. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_saves_free(saves: *mut GlySaves) {
-    unsafe { freed("gly_saves_free", &SAVES, saves) }
+    unsafe { freed("gly_saves_free", saves) }
 }
 
 /// Saves `len` bytes, at most 64 MiB, in a slot of 1 to 32 of `a-z 0-9 - _`, and keeps what it held as the backup.
@@ -4051,7 +4163,7 @@ pub unsafe extern "C" fn gly_saves_write(
     len: usize,
 ) -> bool {
     tried("gly_saves_write", false, || {
-        let saves = unsafe { live(&SAVES, saves) }?;
+        let saves = unsafe { live(saves) }?;
         let (slot, bytes) = (unsafe { plain(slot) }?, unsafe { slice(bytes, len) }?);
         Ok(match saves.saves.write(slot, version, bytes) {
             Ok(()) => true,
@@ -4067,7 +4179,7 @@ pub unsafe extern "C" fn gly_saves_write(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_saves_read(saves: *mut GlySaves, slot: *const c_char, out: *mut GlySave) -> u32 {
     tried("gly_saves_read", GlySaveRead::Refused as u32, || {
-        let saves = unsafe { live(&SAVES, saves) }?;
+        let saves = unsafe { live(saves) }?;
         let (slot, out) = (unsafe { plain(slot) }?, unsafe { get_mut(out) }?);
         let save = match saves.saves.read(slot) {
             Ok(Some(save)) => save,
@@ -4095,7 +4207,7 @@ pub unsafe extern "C" fn gly_saves_read(saves: *mut GlySaves, slot: *const c_cha
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_saves_list(saves: *mut GlySaves, out: *mut GlySlot, n: usize) -> usize {
     tried("gly_saves_list", 0, || {
-        let saves = unsafe { live(&SAVES, saves) }?;
+        let saves = unsafe { live(saves) }?;
         let slots = match saves.saves.list() {
             Ok(slots) => slots,
             Err(why) => {
@@ -4125,58 +4237,64 @@ const BONES: usize = 4096;
 
 type Handles = Mutex<BTreeSet<usize>>;
 
-/// The live emitters, hair, coats, rigs, poses, flights, nets, tracks, inputs, saves, grids and watches, a set each, so that no handle passes for another kind.
-static EMITTERS: Handles = Mutex::new(BTreeSet::new());
-static HAIRS: Handles = Mutex::new(BTreeSet::new());
-static COATS: Handles = Mutex::new(BTreeSet::new());
-static RIGS: Handles = Mutex::new(BTreeSet::new());
-static POSES: Handles = Mutex::new(BTreeSet::new());
-static FLIGHTS: Handles = Mutex::new(BTreeSet::new());
-static NETS: Handles = Mutex::new(BTreeSet::new());
-static GRIDS: Handles = Mutex::new(BTreeSet::new());
-static TRACKS: Handles = Mutex::new(BTreeSet::new());
-static INPUTS: Handles = Mutex::new(BTreeSet::new());
-static SAVES: Handles = Mutex::new(BTreeSet::new());
-static WATCHES: Handles = Mutex::new(BTreeSet::new());
-
-fn locked(set: &Handles) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
-    set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// A kind of thing the caller owns by a pointer, with the set of those that live: so no handle passes for another kind,
+/// nor for one freed.
+trait Handle: Sized + 'static {
+    fn lives() -> &'static Handles;
 }
 
-fn given<T>(set: &Handles, value: T) -> *mut T {
+macro_rules! handles {
+    ($($kind:ty),*) => {$(
+        impl Handle for $kind {
+            fn lives() -> &'static Handles {
+                static LIVES: Handles = Mutex::new(BTreeSet::new());
+                &LIVES
+            }
+        }
+    )*};
+}
+
+// A layer is a batch too, but none of these.
+handles!(Batch, Emitter, Hair, Coat, Rig, Pose, Flight, GlyNet, Grid, Track, GlyInputs, GlySaves, Watch);
+
+fn locked<T: Handle>() -> std::sync::MutexGuard<'static, BTreeSet<usize>> {
+    T::lives().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn given<T: Handle>(value: T) -> *mut T {
     let p = Box::into_raw(Box::new(value));
-    locked(set).insert(p as usize);
+    locked::<T>().insert(p as usize);
     p
 }
 
-unsafe fn freed<T>(name: &str, set: &Handles, p: *mut T) {
+unsafe fn freed<T: Handle>(name: &str, p: *mut T) {
     if p.is_null() {
         return;
     }
     done(name, || {
-        if !locked(set).remove(&(p as usize)) {
-            return Err("not a handle of this kind, or freed already");
+        if !locked::<T>().remove(&(p as usize)) {
+            return Err("not a handle of this kind that is the caller's, or freed already");
         }
         drop(unsafe { Box::from_raw(p) });
         Ok(())
     });
 }
 
-unsafe fn live<'a, T>(set: &Handles, p: *mut T) -> Checked<&'a mut T> {
-    if !locked(set).contains(&(p as usize)) {
+unsafe fn live<'a, T: Handle>(p: *mut T) -> Checked<&'a mut T> {
+    if !locked::<T>().contains(&(p as usize)) {
         return Err("null, freed or not a handle of this kind");
     }
     unsafe { get_mut(p) }
 }
 
 unsafe fn rigged<'a>(rig: *const Rig) -> Checked<&'a Rig> {
-    unsafe { live(&RIGS, rig.cast_mut()) }.map(|r| &*r)
+    unsafe { live(rig.cast_mut()) }.map(|r| &*r)
 }
 
 /// A pose and its rig, which must have a transform for every bone.
 unsafe fn posed<'a>(pose: *const Pose, rig: *const Rig) -> Checked<(&'a mut Pose, &'a Rig)> {
     let rig = unsafe { rigged(rig) }?;
-    let pose = unsafe { live(&POSES, pose.cast_mut()) }?;
+    let pose = unsafe { live(pose.cast_mut()) }?;
     if pose.bones.len() != rig.bone_count() {
         return Err("the pose is not of this rig as it now is");
     }
@@ -4209,19 +4327,96 @@ fn out_quat(q: Quat) -> GlyQuat {
 /// Reads a binary glTF file (`.glb`) held in `n` bytes, which are copied. NULL on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_rig_load(bytes: *const u8, n: usize) -> *mut Rig {
-    tried("gly_rig_load", null_mut(), || Ok(given(&RIGS, Rig::load(unsafe { slice(bytes, n) }?)?)))
+    tried("gly_rig_load", null_mut(), || Ok(given(Rig::load(unsafe { slice(bytes, n) }?)?)))
 }
 
 /// An empty rig, to build with `gly_rig_add_bone` and `gly_rig_add_part`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_rig_new() -> *mut Rig {
-    given(&RIGS, Rig::default())
+    given(Rig::default())
 }
 
 /// Frees a rig. NULL does nothing. Its poses stay yours to free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_rig_free(rig: *mut Rig) {
-    unsafe { freed("gly_rig_free", &RIGS, rig) }
+    unsafe { freed("gly_rig_free", rig) }
+}
+
+/// How many times a second, 0 to 240, `gly_pose_sample` takes a new pose of this rig, so that a figure keeps its
+/// characters in between: 12 is lively and calm. 0, as a rig begins, is every frame. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_rig_set_rate(rig: *mut Rig, rate: f32) -> bool {
+    done("gly_rig_set_rate", || {
+        unsafe { live(rig) }?.rate = within(rate, 0.0, 240.0, "the rate must be 0 to 240")?;
+        Ok(())
+    })
+}
+
+/// Someone 1.8 tall, bare, of the usual detail.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_human_default() -> GlyHuman {
+    let Human { height, build, skin, detail, .. } = Human::default();
+    GlyHuman { height, build, skin: out3(skin), detail: detail as u32 }
+}
+
+fn human(h: &GlyHuman) -> Checked<Human> {
+    Ok(Human {
+        height: within(h.height, 0.8, 2.4, "a person is 0.8 to 2.4 high")?,
+        build: within(h.build, 0.6, 1.6, "the build must be 0.6 to 1.6")?,
+        skin: three(h.skin)?,
+        wears: Vec::new(),
+        detail: pick(&[Detail::Close, Detail::Usual, Detail::Far], h.detail, "no such detail")?,
+    })
+}
+
+/// A rig of someone in `n` garments, at most 32, with a skeleton down to the fingers and the clips `idle`, `walk`,
+/// `run`, `sneak`, `push`, `carry`, `crouch`, `sit` and `block`, which go round, and `jump`, `pick_up`, `attack`, `hit`
+/// and `die`, which do not. It faces -y, and its rate is 12. Things hang on the bones `grip.L`, `grip.R`, `back`,
+/// `belt.L`, `belt.R` and `head.top`; hair grows round `head.middle`, see `gly_human_measures`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_human_new(who: *const GlyHuman, wears: *const GlyGarment, n: usize) -> *mut Rig {
+    tried("gly_human_new", null_mut(), || {
+        let mut who = human(unsafe { get(who) }?)?;
+        if n > 32 {
+            return Err("more than 32 garments");
+        }
+        for g in unsafe { slice(wears, n) }? {
+            let kind = pick(&WEARS, g.kind, "no such garment")?;
+            who.wears.push(Garment { kind, color: three(g.color)?, material: material(g.material)? });
+        }
+        Ok(given(who.rig()))
+    })
+}
+
+const WEARS: [Wear; 18] = {
+    use Wear::*;
+    [
+        Under, Trousers, Shorts, Shirt, Dress, Skirt, Suspenders, Boots, Gloves, Vest, Armour, Coat, Robe, Belt, Cloak,
+        Hat, Helmet, Hood,
+    ]
+};
+
+/// Writes the radii of someone's head, for `gly_hair_cut`, and the speeds in units a second that their clips `walk` and
+/// `run` are made for: play these faster or slower by how fast they really go. Each may be NULL. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_human_measures(
+    who: *const GlyHuman,
+    head: *mut GlyVec3,
+    walk: *mut f32,
+    run: *mut f32,
+) -> bool {
+    done("gly_human_measures", || {
+        let who = human(unsafe { get(who) }?)?;
+        if let Some(head) = unsafe { head.as_mut() } {
+            *head = out3(who.head());
+        }
+        for (out, speed) in [walk, run].into_iter().zip(who.speeds()) {
+            if let Some(out) = unsafe { out.as_mut() } {
+                *out = speed;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Adds a bone under the bone `parent`, or under none if it is -1, and gives its index; -1 on bad input. Poses made
@@ -4229,7 +4424,7 @@ pub unsafe extern "C" fn gly_rig_free(rig: *mut Rig) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_rig_add_bone(rig: *mut Rig, name: *const c_char, parent: i32, rest: GlyTransform) -> i32 {
     tried("gly_rig_add_bone", -1, || {
-        let rig = unsafe { live(&RIGS, rig) }?;
+        let rig = unsafe { live(rig) }?;
         if name.is_null() {
             return Err("null text");
         }
@@ -4246,7 +4441,7 @@ pub unsafe extern "C" fn gly_rig_add_bone(rig: *mut Rig, name: *const c_char, pa
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_rig_add_part(rig: *mut Rig, bone: u32, batch: *const Batch) -> bool {
     done("gly_rig_add_part", || {
-        let rig = unsafe { live(&RIGS, rig) }?;
+        let rig = unsafe { live(rig) }?;
         let bone = bone_of(rig, bone)?;
         rig.add_part(bone, unsafe { get(batch) }?);
         Ok(())
@@ -4291,12 +4486,12 @@ pub unsafe extern "C" fn gly_rig_duration(rig: *const Rig, clip: u32) -> f32 {
 /// A new pose of a rig, at rest, yours until `gly_pose_free`. NULL on bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_pose_new(rig: *const Rig) -> *mut Pose {
-    tried("gly_pose_new", null_mut(), || Ok(given(&POSES, unsafe { rigged(rig) }?.rest())))
+    tried("gly_pose_new", null_mut(), || Ok(given(unsafe { rigged(rig) }?.rest())))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_pose_free(pose: *mut Pose) {
-    unsafe { freed("gly_pose_free", &POSES, pose) }
+    unsafe { freed("gly_pose_free", pose) }
 }
 
 /// Puts every bone back as the rig was built, and fits the pose to a rig that has grown.
@@ -4304,7 +4499,7 @@ pub unsafe extern "C" fn gly_pose_free(pose: *mut Pose) {
 pub unsafe extern "C" fn gly_pose_rest(pose: *mut Pose, rig: *const Rig) -> bool {
     done("gly_pose_rest", || {
         let rig = unsafe { rigged(rig) }?;
-        *unsafe { live(&POSES, pose) }? = rig.rest();
+        *unsafe { live(pose) }? = rig.rest();
         Ok(())
     })
 }
@@ -4360,6 +4555,31 @@ pub unsafe extern "C" fn gly_pose_set(pose: *mut Pose, rig: *const Rig, bone: u3
         let (pose, rig) = unsafe { posed(pose, rig) }?;
         let bone = bone_of(rig, bone)?;
         pose.bones[bone] = transform(to)?;
+        Ok(())
+    })
+}
+
+/// Gives a hand of a rig of `gly_human_new`, the left one (0) or the right (1), the shape of a `GlyGrip`. False on bad
+/// input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_hand(pose: *mut Pose, rig: *const Rig, side: u32, grip: u32) -> bool {
+    use Grip::*;
+    const GRIPS: [Grip; 12] = [Open, Relaxed, Fist, HalfFist, Hold, Pinch, Point, Victory, Cup, Push, Reach, Claw];
+    done("gly_pose_hand", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        let side = pick(&[Side::Left, Side::Right], side, "a side is 0 or 1")?;
+        human::hand(rig, pose, side, pick(&GRIPS, grip, "no such grip")?);
+        Ok(())
+    })
+}
+
+/// Turns back every joint of someone made by `gly_human_new` that `gly_pose_set` or `gly_pose_reach` has bent further
+/// than it goes. False on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_pose_hold(pose: *mut Pose, rig: *const Rig) -> bool {
+    done("gly_pose_hold", || {
+        let (pose, rig) = unsafe { posed(pose, rig) }?;
+        rig.hold(pose);
         Ok(())
     })
 }
@@ -4444,13 +4664,13 @@ pub unsafe extern "C" fn gly_pose_draw_instanced(
 /// Watches files for changes, so that a game can read them again while it runs. Free it with `gly_watch_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_watch_new() -> *mut Watch {
-    given(&WATCHES, Watch::default())
+    given(Watch::default())
 }
 
 /// Frees it. NULL does nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_watch_free(watch: *mut Watch) {
-    unsafe { freed("gly_watch_free", &WATCHES, watch) }
+    unsafe { freed("gly_watch_free", watch) }
 }
 
 /// Watches the file at `path`, which need not exist yet, and gives its number, from 0. Call it before first reading the
@@ -4458,7 +4678,7 @@ pub unsafe extern "C" fn gly_watch_free(watch: *mut Watch) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_watch_add(watch: *mut Watch, path: *const c_char) -> i32 {
     tried("gly_watch_add", -1, || {
-        let (watch, path) = (unsafe { live(&WATCHES, watch) }?, unsafe { plain(path) }?);
+        let (watch, path) = (unsafe { live(watch) }?, unsafe { plain(path) }?);
         if path.is_empty() {
             return Err("an empty path");
         }
@@ -4471,7 +4691,7 @@ pub unsafe extern "C" fn gly_watch_add(watch: *mut Watch, path: *const c_char) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_watch_next(watch: *mut Watch) -> i32 {
     tried("gly_watch_next", -1, || {
-        let next = unsafe { live(&WATCHES, watch) }?.next_changed();
+        let next = unsafe { live(watch) }?.next_changed();
         Ok(next.and_then(|n| i32::try_from(n).ok()).unwrap_or(-1))
     })
 }
@@ -4706,12 +4926,14 @@ mod tests {
             let head = GlyBall { centre: UP, radius: 1.0 };
             assert!(gly_hair_step(hair, 0.02, UP, level, ONE, &head, 1));
             assert!(
-                !gly_hair_step(hair, -1.0, UP, level, ONE, &head, 1)
+                gly_hair_set_rate(hair, 12.0)
+                    && !gly_hair_set_rate(hair, f32::NAN)
+                    && !gly_hair_step(hair, -1.0, UP, level, ONE, &head, 1)
                     && !gly_hair_step(hair, 0.1, NAN, level, ONE, null(), 0)
             );
             assert!(!gly_hair_step(hair, 0.1, UP, level, GlyVec3 { x: 51.0, ..NONE }, null(), 0));
             assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) > 0);
-            assert!(!gly_hair_draw(hair, b, ONE, ONE, 10) && !gly_hair_draw(null(), b, ONE, ONE, 4));
+            assert!(!gly_hair_draw(hair, b, ONE, ONE, 12) && !gly_hair_draw(null(), b, ONE, ONE, 4));
             // Hair, batches and rigs do not pass for one another.
             let rig = gly_rig_new();
             gly_batch_free(hair.cast());
@@ -4740,7 +4962,7 @@ mod tests {
             assert!(!gly_batch_mesh(b, v.as_ptr(), usize::MAX, null(), 0));
             let flat = [GlyVertex { normal: NONE, ..v[0] }];
             assert!(!gly_batch_mesh(b, flat.as_ptr(), 1, null(), 0));
-            let odd = [GlyVertex { material: 10, ..v[0] }];
+            let odd = [GlyVertex { material: 12, ..v[0] }];
             assert!(!gly_batch_mesh(b, odd.as_ptr(), 1, null(), 0));
             for path in
                 [vec![ring(0.0, 0.0)], vec![ring(0.0, 0.0); 2], vec![ring(0.0, 0.0), ring(0.0, 1.0), ring(0.0, 0.0)]]
@@ -4893,7 +5115,7 @@ mod tests {
             assert!(!gly_cloth_draw_smooth(p, balls[0], batch, ONE, 4));
             assert!(!gly_cloth_draw_smooth(p, balls[0], null_mut(), ONE, 4));
             let cloth = gly_cloth_add(p, &gly_cloth_def_default());
-            assert!(!gly_cloth_draw_smooth(p, cloth, batch, ONE, 10));
+            assert!(!gly_cloth_draw_smooth(p, cloth, batch, ONE, 12));
             assert!(gly_cloth_draw_smooth(p, cloth, batch, ONE, 4) && !(*batch).vertices.is_empty());
             gly_batch_free(batch);
             gly_physics_free(p);
@@ -4981,7 +5203,7 @@ mod tests {
                 assert!(!gly_cloth_move_hold(p, id, col, 0, ONE) && !gly_cloth_point(p, id, col, 0, &mut at));
             }
             assert!(!gly_cloth_hold(p, cloth, 0, 0, 12345) && !gly_cloth_hold(p, cloth, 0, 0, cloth));
-            assert!(!gly_cloth_draw(p, ball, batch, ONE, 4) && !gly_cloth_draw(p, cloth, batch, ONE, 10));
+            assert!(!gly_cloth_draw(p, ball, batch, ONE, 4) && !gly_cloth_draw(p, cloth, batch, ONE, 12));
             assert!(!gly_cloth_draw(p, cloth, batch, NAN, 4) && !gly_cloth_draw(p, cloth, null_mut(), ONE, 4));
             assert!((*batch).vertices.is_empty() && !gly_cloth_point(p, cloth, 0, 0, null_mut()));
             assert!(gly_cloth_hold(p, cloth, 0, 0, ball) && !gly_cloth_move_hold(p, cloth, 0, 0, ONE));
@@ -5221,6 +5443,64 @@ mod tests {
         assert!(!set(0, 3, 2, ground.as_ptr()));
         unsafe { gly_grid_free(grid) };
         unsafe { gly_grid_free(null_mut()) };
+    }
+
+    #[test]
+    fn a_figure_that_is_not_finite_is_taken_back_whole() {
+        let mut b = Batch::default();
+        let mut add = |size: f32| {
+            solid(&mut b, |b| {
+                b.figure(Vec3::X, |b| b.block(Vec3::ZERO, Vec3::splat(size), 0.0, Vec3::ONE, Material::Wood))
+            })
+        };
+        assert!(add(1.0).is_ok() && add(f32::INFINITY).is_err());
+        assert_eq!((b.figures.len(), b.indices.len()), (1, 36));
+    }
+
+    #[test]
+    fn bad_people_are_refused_and_good_ones_hold_things() {
+        unsafe {
+            let good = gly_human_default();
+            let coat = GlyGarment { kind: 11, material: 4, color: ONE };
+            for bad in [
+                GlyHuman { height: 9.0, ..good },
+                GlyHuman { build: f32::NAN, ..good },
+                GlyHuman { skin: NAN, ..good },
+                GlyHuman { detail: 3, ..good },
+            ] {
+                assert!(gly_human_new(&bad, null(), 0).is_null());
+                assert!(!gly_human_measures(&bad, null_mut(), null_mut(), null_mut()));
+            }
+            for bad in [GlyGarment { kind: 18, ..coat }, GlyGarment { material: 12, ..coat }] {
+                assert!(gly_human_new(&good, &bad, 1).is_null());
+            }
+            assert!(gly_human_new(null(), null(), 0).is_null() && gly_human_new(&good, null(), 1).is_null());
+            assert!(gly_human_new(&good, &coat, 33).is_null());
+            let (mut head, mut walk) = (NONE, 0.0);
+            assert!(gly_human_measures(&good, &mut head, &mut walk, null_mut()) && head.z > 0.1 && walk > 0.9);
+
+            let rig = gly_human_new(&good, &coat, 1);
+            assert!(gly_rig_clip(rig, c"die".as_ptr()) >= 0 && gly_rig_bone(rig, c"grip.R".as_ptr()) >= 0);
+            assert!(!gly_rig_set_rate(rig, -1.0) && !gly_rig_set_rate(null_mut(), 1.0) && gly_rig_set_rate(rig, 0.0));
+            let pose = gly_pose_new(rig);
+            assert!(gly_pose_hand(pose, rig, 1, 11) && gly_pose_hold(pose, rig));
+            assert!(
+                !gly_pose_hand(pose, rig, 2, 0) && !gly_pose_hand(pose, rig, 0, 12) && !gly_pose_hold(null_mut(), rig)
+            );
+
+            let (out, thing) = (gly_batch_new(), gly_batch_new());
+            assert!(gly_batch_block(thing, NONE, ONE, 0.0, ONE, 1));
+            let still = GlyQuat { w: 1.0, ..Default::default() };
+            assert!(!gly_batch_figure(out, &NAN) && !gly_batch_figure(null_mut(), &ONE) && gly_batch_figure(out, &ONE));
+            assert!(gly_batch_put(out, thing, UP, still) && (*out).figures.len() == 1);
+            assert!(gly_batch_figure(out, null()) && (&(*out).figures)[0].1 == (0..36));
+            assert!(!gly_batch_put(out, out, UP, still) && !gly_batch_put(out, thing, UP, GlyQuat::default()));
+            assert!(!gly_batch_put(out, thing, NAN, still) && (&(*out).figures)[0].1 == (0..36));
+            gly_batch_free(out);
+            gly_batch_free(thing);
+            gly_pose_free(pose);
+            gly_rig_free(rig);
+        }
     }
 
     #[test]

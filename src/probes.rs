@@ -4,7 +4,9 @@
 //! (`Probes::deep`) serves halls and caves, and does a bounded part of its work each frame.
 use super::glow::{Glow, SETTLE, Tiles};
 use super::lamps::{LampGrid, Lit};
-use super::trace::{Bvh, LANTERN_FAR, bands, map_light, reaching};
+use super::pool::bands;
+use super::rays::{Bvh, first};
+use super::trace::{LANTERN_FAR, map_light, reaching};
 use glam::{IVec2, Vec2, Vec3, Vec4, ivec2, vec2, vec3};
 use std::borrow::Borrow;
 
@@ -169,14 +171,8 @@ fn trace(trees: &[&Bvh], land: Option<&[&Bvh]>, from: Vec3, reach: f32) -> Probe
         let dir = ray(i);
         let ground = if land.is_none() && dir.z < 0.0 { from.z / -dir.z } else { f32::INFINITY };
         let mut far = reach.min(ground);
-        let mut met = None;
-        for t in trees {
-            met = t.hit(from, dir, 0.0, &mut far).or(met);
-        }
-        let mut soil = None;
-        for t in land.into_iter().flatten() {
-            soil = t.hit(from, dir, 0.0, &mut far).or(soil);
-        }
+        let met = first(trees.iter().copied(), from, dir, &mut far);
+        let soil = first(land.into_iter().flatten().copied(), from, dir, &mut far);
         let surface = match (soil, met) {
             (Some(t), _) => {
                 let n = t.normal();
@@ -259,6 +255,7 @@ impl Probes {
 
     /// Traces the columns that are new round `centre`, relights them, and gives the image of them,
     /// `side * across` wide: RGB the square root of the bounce, A the open sky.
+    #[cfg(test)]
     pub fn update<T: Borrow<Bvh> + Sync>(
         &mut self,
         trees: &[T],

@@ -3,8 +3,8 @@ name: glyphlight-game
 description: >
   Makes a game with the Glyphlight engine: opening the window with app::run, the frame loop, keyboard,
   mouse and gamepad input, camera, Scene, static or streamed worlds, layers, text, sound, multiplayer, saving games
-  and frames and the C interface. Start here; it says which other Glyphlight skill to load. Use for "make a game
-  with glyphlight", "move the player", "follow camera", "add a menu", "settings screen", "add sound", "call it from C or Python". Not for
+  and frames and the C interface, and what every kind of game is made of. Start here; it says which other Glyphlight
+  skill to load. Use for "make a game with glyphlight", "a strategy game", "an RPG", "move the player", "follow camera", "add a menu", "settings screen", "add sound", "call it from C or Python". Not for
   lighting and the look (glyphlight-visuals), bodies and cloth (glyphlight-physics) or changing the
   engine itself (glyphlight-engine).
 ---
@@ -12,7 +12,9 @@ description: >
 # Making a game with Glyphlight
 
 Glyphlight draws an isometric world of characters. The game owns its state and gives the engine one function a
-frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bodies and cloth,
+frame. A project without the engine yet: `glyphlight-start` first. What the game is made of, by kind (story, action,
+strategy, puzzle, co-op and more), with recipes: [references/kinds-of-games.md](references/kinds-of-games.md).
+Also load `glyphlight-assets` for people, animals and things, `glyphlight-visuals` for the look, `glyphlight-physics` for bodies and cloth,
 `glyphlight-animation` for skeletons and clips, `glyphlight-particles` for fire, smoke and dust, and
 `glyphlight-engine` only when the engine must change.
 
@@ -33,6 +35,9 @@ frame. Also load `glyphlight-visuals` for the look, `glyphlight-physics` for bod
 4. **Check.** `cargo clippy --all-targets`, then save a frame with `app.save_frame(path)`, convert it with
    `magick a.ppm a.png` and look, once wide and once narrow (such as 560x900). A pass shows the player, the
    ground and the words on screen. Ask the user to play and report how input and sound feel.
+
+`use glyphlight::prelude::*;` brings what nearly every game needs, and `app.scene(player)` a plain `Scene` to change from.
+While working, `cargo run --profile fast`; for players `cargo build --release` (profiles: `glyphlight-start`).
 
 Guide (`docs/GUIDE.md`): "A whole program", "The frame", "A pointer of your own", "Finding a way", "Games for several players", "Saving", "Sound".
 
@@ -108,7 +113,8 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
   one frame function.
 - **`wants_keys` stays true after the menu closed** → `begin` and `end` were not called → call them every frame.
 - **Figures vanish after one frame** → `app.layers` are empty each frame → push everything that moves anew.
-- **Characters on the player flicker as he walks** → `Scene::player` is not his position → set it each frame.
+- **Characters on a figure flicker as it moves** → it was drawn with loose `tube`s and `blob`s → draw it inside
+  `app.layers.actors.figure(at, |b| ..)`; `Rig::draw` does so by itself. For the player set `Scene::player` each frame.
 - **Ball or walker does nothing on the first frame** → physics queries see the last step → call `step` first
   or accept one idle frame.
 - **A cut or teleport shows old light for a frame** → light is one frame behind → change `Scene::cut`.
@@ -131,12 +137,12 @@ program", "Ownership", "Threads", "Failure", "Limits"; `examples/demo.cpp` shows
 
 ## Related skills
 
-- `glyphlight-visuals`, `glyphlight-physics`, `glyphlight-animation`, `glyphlight-particles`,
+- `glyphlight-start`, `glyphlight-assets`, `glyphlight-visuals`, `glyphlight-physics`, `glyphlight-animation`, `glyphlight-particles`,
   `glyphlight-engine`.
 - Optional, if installed: `game-loop`, `input-systems`, `camera-systems`, `audio-design`.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.3.0.
+Last verified 2026-12-31, glyphlight 0.8.0.
 
 - The C binary interface is not promised between versions: use header and library from the same build.

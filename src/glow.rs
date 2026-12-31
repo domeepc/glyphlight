@@ -3,8 +3,10 @@
 //! and a probe takes the light of those it has a straight way to. Nothing here is random, so still light never
 //! flickers. `shaders/trace.frag` has the twin of `Emitter::given`.
 use super::mesh::{Batch, Material};
+use super::pool::gathered;
+use super::rays::{Bvh, SHARE, Tri};
 use super::shade;
-use super::trace::{self, Bvh, Tri};
+use super::trace;
 use glam::{IVec2, Vec2, Vec3, ivec2, vec2};
 use std::collections::BTreeMap;
 
@@ -57,11 +59,11 @@ impl Emitter {
         }
         let d = d2.sqrt();
         if d > SHORT {
-            let mut far = d - SHORT;
-            if trees.iter().any(|t| t.hit(p, to / d, 0.0, &mut far).is_some()) {
+            let far = d - SHORT;
+            if trees.iter().any(|t| t.blocks(p, to / d, 0.0, far, |_| true)) {
                 return Vec3::ZERO;
             }
-            if figures.is_some_and(|t| t.hit_of(p, to / d, BODY, &mut far, |t| !t.glows()).is_some()) {
+            if figures.is_some_and(|t| t.blocks(p, to / d, BODY, far, |t| !t.glows())) {
                 return Vec3::ZERO;
             }
         }
@@ -124,7 +126,7 @@ impl Shadowers {
             *cell = (cell.0.wrapping_add(hash), cell.1.min(lo), cell.2.max(hi));
         };
         const NONE: (u64, Vec2, Vec2) = (0, Vec2::INFINITY, Vec2::NEG_INFINITY);
-        let shares = trace::gathered(tris, trace::SHARE, |tris| {
+        let shares = gathered(tris, SHARE, |tris| {
             let mut now = BTreeMap::<[i32; 2], (u64, Vec2, Vec2)>::new();
             for t in tris.iter().filter(|t| !t.glows()) {
                 let [a, b, c] = t.corners();

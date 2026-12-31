@@ -371,6 +371,8 @@ fn material(name: &str) -> Material {
         ("bone", Bone),
         ("paper", Paper),
         ("glass", Glass),
+        ("metal", Metal),
+        ("ice", Ice),
     ];
     all.into_iter().find(|(n, _)| *n == name).map_or(Cloth, |(_, m)| m)
 }
