@@ -12,7 +12,7 @@ use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::film::Flight;
 use crate::gamepad::PadState;
-use crate::hair::{self, Coat, Fur, Hair, Kind};
+use crate::hair::{self, Coat, Cut, Fur, Hair, Kind, Tie, Zone};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::net::{self, Inputs, Net, Track};
 use crate::particles::{self, Emitter, Meets};
@@ -508,6 +508,58 @@ pub struct GlyHairStyle {
     pub spread: f32,
     /// Strands to a lock, 1 to 64.
     pub strands: u32,
+}
+
+/// How hair is gathered.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum GlyTie {
+    Loose,
+    Tail,
+    Bun,
+    Braid,
+    /// One behind each ear.
+    Braids,
+}
+
+/// A haircut, the same for a head of any size. Start from `gly_cut_default` or `gly_cut_named`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyCut {
+    /// How far it reaches from the crown, over the head and down, in heights of the head, 0 to 20. Of tied hair, how long
+    /// the tail or braid is. 0 is shaved.
+    pub length: f32,
+    /// How far it comes down the forehead: 0 is combed back, 1 to the eyes.
+    pub fringe: f32,
+    /// Where it is parted: -1 at one ear, 0 in the middle, 1 at the other. Anything above 1 is no parting: it falls every
+    /// way from the crown.
+    pub part: f32,
+    /// How far it stands off the head, 0 to 1.
+    pub volume: f32,
+    /// 0 is combed, 1 goes every way.
+    pub messy: f32,
+    /// 0 is straight, 0.3 wavy, 1 ringlets.
+    pub curl: f32,
+    /// A `GlyTie`.
+    pub tie: u32,
+    /// Where it is tied, 0 at the nape to 1 on the crown. Two braids start behind the ears and do not heed it.
+    pub knot: f32,
+    /// 1 if only the upper half is tied, and the rest hangs loose to the same length. Else 0.
+    pub half: u32,
+}
+
+/// Where on an animal the coat is of its own kind, as at the ruff, the belly or the tail.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyZone {
+    /// Its middle, on the shape at rest, and how far it reaches, 0.001 to 1000. It gives way to its neighbours little by
+    /// little.
+    pub centre: GlyVec3,
+    pub reach: f32,
+    /// The way it is combed there. No length stands on end, 1 leans over halfway, more lies flatter.
+    pub lie: GlyVec3,
+    /// How long the hair is there, of the fur's length, 0 to 100.
+    pub length: f32,
 }
 
 /// Something hair keeps out of.
@@ -2225,7 +2277,10 @@ pub unsafe extern "C" fn gly_batch_index_count(batch: *const Batch) -> usize {
 /// A short, tidy coat that hangs down.
 #[unsafe(no_mangle)]
 pub extern "C" fn gly_fur_default() -> GlyFur {
-    let fur = Fur::default();
+    fur_out(Fur::default())
+}
+
+fn fur_out(fur: Fur) -> GlyFur {
     GlyFur {
         length: fur.length,
         thick: fur.thick,
@@ -2280,25 +2335,69 @@ pub extern "C" fn gly_coat_default() -> GlyCoat {
 /// `gly_coat_free`. NULL on bad input, or above 200000 strands, scales or rows of scales over its triangles.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_coat_new(batch: *const Batch, from: usize, def: *const GlyCoat) -> *mut Coat {
-    tried("gly_coat_new", null_mut(), || {
-        let (batch, def) = (unsafe { get(batch) }?, unsafe { get(def) }?);
-        let fur = fur_of(&def.fur)?;
-        let clump = within(def.clump, 0.0, 1.0, "clump must be 0 to 1")?;
-        let kind = match def.kind {
-            0 => Kind::Hair,
-            1 => Kind::Scales,
-            _ => return Err("a coat is hair, 0, or scales, 1"),
-        };
-        if from > batch.indices.len() || !from.is_multiple_of(3) {
-            return Err("no triangle begins at that index");
+    tried("gly_coat_new", null_mut(), || unsafe { planted(batch, from, def, &[]) })
+}
+
+/// `gly_coat_new`, but combed and as long as each of `n` `zones` says, at most 256, one flowing into the next, so that one
+/// coat covers a whole animal. Scales take no zones.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_coat_new_zoned(
+    batch: *const Batch,
+    from: usize,
+    def: *const GlyCoat,
+    zones: *const GlyZone,
+    n: usize,
+) -> *mut Coat {
+    tried("gly_coat_new_zoned", null_mut(), || {
+        if n > 256 {
+            return Err("a coat has at most 256 zones");
         }
-        if hair::exceeds(batch, from, &fur, kind, MOST_TUFTS) {
-            return Err("more than 200000 strands, scales or rows of scales");
-        }
-        let mut coat = Coat::new(batch, from, fur, kind);
-        coat.clump = clump;
-        Ok(given(&COATS, coat))
+        let zones = unsafe { slice(zones, n) }?
+            .iter()
+            .map(|z| {
+                Ok(Zone {
+                    at: three(z.centre)?,
+                    reach: within(z.reach, 0.001, 1000.0, "a zone's reach must be 0.001 to 1000")?,
+                    lie: three(z.lie)?,
+                    length: within(z.length, 0.0, 100.0, "a zone's length must be 0 to 100")?,
+                })
+            })
+            .collect::<Checked<Vec<_>>>()?;
+        unsafe { planted(batch, from, def, &zones) }
     })
+}
+
+/// Writes the pelt `name` to `out`, for an animal `height` high at the back: "short", "medium", "long", "shaggy", "tufted",
+/// "soft" or "coarse". False, and nothing written, on any other name or bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_coat_named(name: *const c_char, height: f32, out: *mut GlyCoat) -> bool {
+    done("gly_coat_named", || {
+        let (name, out) = (unsafe { words(name) }?, unsafe { get_mut(out) }?);
+        let height = within(height, 0.01, 100.0, "an animal must be 0.01 to 100 high")?;
+        let pelt = hair::PELTS.iter().find(|p| p.0 == name).ok_or("no pelt of that name")?;
+        *out = GlyCoat { fur: fur_out(pelt.1.sized(height)), clump: pelt.2, kind: 0 };
+        Ok(())
+    })
+}
+
+unsafe fn planted(batch: *const Batch, from: usize, def: *const GlyCoat, zones: &[Zone]) -> Checked<*mut Coat> {
+    let (batch, def) = (unsafe { get(batch) }?, unsafe { get(def) }?);
+    let fur = fur_of(&def.fur)?;
+    let clump = within(def.clump, 0.0, 1.0, "clump must be 0 to 1")?;
+    let kind = match def.kind {
+        0 => Kind::Hair,
+        1 => Kind::Scales,
+        _ => return Err("a coat is hair, 0, or scales, 1"),
+    };
+    if from > batch.indices.len() || !from.is_multiple_of(3) {
+        return Err("no triangle begins at that index");
+    }
+    if hair::exceeds(batch, from, &fur, kind, MOST_TUFTS) {
+        return Err("more than 200000 strands, scales or rows of scales");
+    }
+    let mut coat = Coat::zoned(batch, from, fur, kind, zones);
+    coat.clump = clump;
+    Ok(given(&COATS, coat))
 }
 
 /// Frees a coat. NULL does nothing.
@@ -2391,6 +2490,83 @@ pub unsafe extern "C" fn gly_hair_new(roots: *const GlyRoot, n: usize, length: f
             })
             .collect::<Checked<Vec<_>>>()?;
         Ok(given(&HAIRS, Hair::new(&roots, length)))
+    })
+}
+
+fn cut_out(cut: &Cut) -> GlyCut {
+    GlyCut {
+        length: cut.length,
+        fringe: cut.fringe,
+        part: cut.part.unwrap_or(2.0),
+        volume: cut.volume,
+        messy: cut.messy,
+        curl: cut.curl,
+        tie: match cut.tie {
+            Tie::Loose => GlyTie::Loose,
+            Tie::Tail => GlyTie::Tail,
+            Tie::Bun => GlyTie::Bun,
+            Tie::Braid => GlyTie::Braid,
+            Tie::Braids => GlyTie::Braids,
+        } as u32,
+        knot: cut.knot,
+        half: cut.half as u32,
+    }
+}
+
+/// A plain cut of middling length with a fringe.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_cut_default() -> GlyCut {
+    cut_out(&Cut::default())
+}
+
+/// Writes the cut `name` to `out`: "short", "messy", "parted", "topknot", "samurai", "bun", "shaved", "long", "bob", "tied",
+/// "low bun", "braid", "double braid", "half up", "updo", "straight", "wavy", "curly", "thick" or "slicked". False, and
+/// nothing written, on any other name or bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_cut_named(name: *const c_char, out: *mut GlyCut) -> bool {
+    done("gly_cut_named", || {
+        let (name, out) = (unsafe { words(name) }?, unsafe { get_mut(out) }?);
+        *out = cut_out(&Cut::named(&name).ok_or("no cut of that name")?);
+        Ok(())
+    })
+}
+
+/// Hair cut and combed for a head shaped like an ellipsoid of `radii`, 0.01 to 100, whose face looks along `face`, in about
+/// `locks` locks, 1 to 2000: 90 will do. It lies along the head, keeps out of it by itself, and only what hangs from it
+/// swings. Its curl is the cut's, and `gly_hair_set_style` takes sizes, not shares of the head. The caller's until
+/// `gly_hair_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_cut(radii: GlyVec3, face: GlyVec3, cut: *const GlyCut, locks: usize) -> *mut Hair {
+    tried("gly_hair_cut", null_mut(), || {
+        let (radii, face, cut) = (three(radii)?, three(face)?, unsafe { get(cut) }?);
+        if radii.min_element() < 0.01 || radii.max_element() > 100.0 {
+            return Err("a head must be 0.01 to 100 a way");
+        }
+        if !(1..=2000).contains(&locks) {
+            return Err("cut hair has 1 to 2000 locks");
+        }
+        let share = |v| within(v, 0.0, 1.0, "fringe, volume, messy, curl and knot must be 0 to 1");
+        sane(&[cut.part])?;
+        let tie = match cut.tie {
+            0 => Tie::Loose,
+            1 => Tie::Tail,
+            2 => Tie::Bun,
+            3 => Tie::Braid,
+            4 => Tie::Braids,
+            _ => return Err("no such GlyTie"),
+        };
+        let cut = Cut {
+            length: within(cut.length, 0.0, 20.0, "a cut must be 0 to 20 heads long")?,
+            fringe: share(cut.fringe)?,
+            part: (cut.part <= 1.0).then_some(cut.part.max(-1.0)),
+            volume: share(cut.volume)?,
+            messy: share(cut.messy)?,
+            curl: share(cut.curl)?,
+            tie,
+            knot: share(cut.knot)?,
+            half: cut.half != 0,
+        };
+        Ok(given(&HAIRS, Hair::cut(radii, face, &cut, locks)))
     })
 }
 
@@ -4300,6 +4476,58 @@ mod tests {
                 assert!(gly_batch_blob(b, UP, ONE, 0.0, ONE, 4));
             }
             gly_coat_free(null_mut());
+            gly_batch_free(b);
+        }
+    }
+
+    #[test]
+    fn bad_cuts_and_zones_are_refused_and_good_ones_grow() {
+        unsafe {
+            let b = gly_batch_new();
+            let good = gly_cut_default();
+            let head = GlyVec3 { x: 0.16, y: 0.16, z: 0.2 };
+            for bad in [
+                GlyCut { length: -1.0, ..good },
+                GlyCut { length: 21.0, ..good },
+                GlyCut { fringe: 1.5, ..good },
+                GlyCut { part: f32::NAN, ..good },
+                GlyCut { tie: 5, ..good },
+                GlyCut { knot: f32::INFINITY, ..good },
+            ] {
+                assert!(gly_hair_cut(head, UP, &bad, 90).is_null());
+            }
+            assert!(gly_hair_cut(NONE, UP, &good, 90).is_null() && gly_hair_cut(head, NAN, &good, 90).is_null());
+            assert!(gly_hair_cut(head, UP, null(), 90).is_null() && gly_hair_cut(head, UP, &good, 0).is_null());
+            let mut cut = good;
+            assert!(!gly_cut_named(c"mullet".as_ptr(), &mut cut) && !gly_cut_named(null(), &mut cut));
+            assert!(!gly_cut_named(c"bob".as_ptr(), null_mut()));
+            let level = GlyQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+            for name in [c"half up", c"double braid", c"bun", c"parted", c"curly"] {
+                assert!(gly_cut_named(name.as_ptr(), &mut cut));
+                // The least and the most locks, and a face that looks nowhere level.
+                for locks in [1, 2000] {
+                    let hair = gly_hair_cut(head, UP, &cut, locks);
+                    let before = gly_batch_index_count(b);
+                    assert!(gly_hair_step(hair, 0.02, UP, level, ONE, null(), 0));
+                    assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) > before);
+                    gly_hair_free(hair);
+                }
+            }
+            gly_batch_clear(b);
+
+            assert!(gly_batch_blob(b, UP, ONE, 0.0, ONE, 4));
+            let mut coat = gly_coat_default();
+            assert!(!gly_coat_named(c"bald".as_ptr(), 1.0, &mut coat));
+            assert!(!gly_coat_named(c"long".as_ptr(), 0.0, &mut coat));
+            assert!(gly_coat_named(c"long".as_ptr(), 1.0, &mut coat) && coat.fur.length > 0.1);
+            let zone = GlyZone { centre: UP, reach: 0.5, lie: ONE, length: 2.0 };
+            let zoned = |z: GlyZone| gly_coat_new_zoned(b, 0, &coat, &z, 1);
+            assert!(zoned(GlyZone { reach: 0.0, ..zone }).is_null() && zoned(GlyZone { lie: NAN, ..zone }).is_null());
+            assert!(gly_coat_new_zoned(b, 0, &coat, null(), 1).is_null());
+            assert!(gly_coat_new_zoned(b, 0, &coat, &zone, 257).is_null());
+            let grown = zoned(zone);
+            assert!(gly_coat_grow(grown, b, 0, 0.02, NONE));
+            gly_coat_free(grown);
             gly_batch_free(b);
         }
     }

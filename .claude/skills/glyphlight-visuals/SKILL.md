@@ -102,6 +102,7 @@ hides it. It adds 1 to 4 ms to the tracer: check a small machine.
 dt, wind)` each frame on the shape modelled anew; `grow_instanced` is the same picture built on the graphics card, far
 cheaper, but not for the static world. One coat per limb, each with its own `lie`, short on head and legs.
 Scales about 0.22 long and 0.15 wide read at zoom 2.4; at most 10000 strands an animal (guide: "Fur and hair").
+One coat for a whole animal: `Coat::zoned` with a `Zone` each for ruff, back, belly, legs and tail, from a `PELTS` entry.
 
 ## What glass and shafts do, and cost
 
