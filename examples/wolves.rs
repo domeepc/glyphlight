@@ -144,13 +144,9 @@ fn frame(app: &mut App, wolves: &mut [Wolf], shot: Option<&str>) -> Scene {
     Scene {
         camera,
         time,
-        player: target,
         lantern: (target - (AWAY * 5.0 + RIGHT * 2.0).extend(-3.0), 16.0),
         moonlight: 1.6,
-        dread: 0.0,
-        memory: 0.0,
-        cut_away: 0.0,
-        cut: 0,
+        ..app.scene(target)
     }
 }
 

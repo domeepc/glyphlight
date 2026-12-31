@@ -1,13 +1,14 @@
 [package]
 name = "glyphlight"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 description = "Draws an isometric world out of characters, lit by ray traced light"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/domeepc/glyphlight"
 keywords = ["game", "engine", "ascii", "isometric", "raytracing"]
 categories = ["game-engines", "rendering::engine"]
-exclude = [".*", "CLAUDE.md"]
+# The skills go along, for games to copy.
+exclude = [".github", ".gitignore", ".gitattributes", ".graphifyrc", ".claude-plugin", ".claude/*", "!.claude/skills", "CLAUDE.md"]
 
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
@@ -32,3 +33,15 @@ objc = { package = "objc-rs", version = "0.2" }
 # The light is traced on the CPU, far too slow unoptimised.
 [profile.dev]
 opt-level = 2
+
+# As fast as it gets: a minute to build. A game that uses this copies these three, as only its own are heeded.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Nearly as fast, and built again in seconds: `cargo run --profile fast`.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

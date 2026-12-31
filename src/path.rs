@@ -8,6 +8,7 @@
 use glam::{IVec2, Vec2, Vec3, ivec2};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// The ground of one cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,7 +38,26 @@ const BITS: i32 = 5;
 const SIDE: i32 = 1 << BITS;
 
 /// Squares of 32 by 32, made on demand. Never walked, as a hash map's order differs from run to run.
-struct Pages<T>(HashMap<IVec2, Box<[T]>>);
+struct Pages<T>(HashMap<IVec2, Box<[T]>, BuildHasherDefault<Quick>>);
+
+/// The usual hash is made to withstand whoever picks the keys; this one is read for every cell looked at.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_i32(b.into()));
+    }
+
+    fn write_i32(&mut self, n: i32) {
+        self.0 = (self.0.rotate_left(5) ^ n as u32 as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        // The map picks its place by the lowest bits, which a product mixes least.
+        self.0 ^ self.0 >> 32
+    }
+}
 
 fn split(at: IVec2) -> (IVec2, usize) {
     let inside = at & (SIDE - 1);
@@ -72,7 +92,7 @@ pub struct Grid {
 impl Grid {
     /// `size` is the side of a cell in world units, above 0. All cells start not walkable.
     pub fn new(size: f32) -> Self {
-        Self { size, cells: Pages(HashMap::new()) }
+        Self { size, cells: Pages(HashMap::default()) }
     }
 
     /// Writes rows of `width` cells along x, then up y, from the cell `corner`: one cell or a loaded chunk. A last row
@@ -133,7 +153,7 @@ impl Grid {
             let d = (goal - at).abs();
             2 * (DIAGONAL * d.min_element() as u64 + STRAIGHT * (d.max_element() - d.min_element()) as u64)
         };
-        let mut nodes: Pages<Node> = Pages(HashMap::new());
+        let mut nodes: Pages<Node> = Pages(HashMap::default());
         nodes.at(start).spent = 1;
         // Least total first, then the nearer to the goal; y and x settle what is left.
         let mut open = BinaryHeap::from([Reverse((1 + guess(start), guess(start), start.y, start.x))]);

@@ -79,13 +79,9 @@ impl Show {
                 turn: 0.0,
             },
             time,
-            player: at(0.0, 0.0, 0.0),
             lantern: (at(-0.7, -1.6, 1.5), 7.0),
             moonlight: 1.4,
-            dread: 0.0,
-            memory: 0.0,
-            cut_away: 0.0,
-            cut: 0,
+            ..app.scene(at(0.0, 0.0, 0.0))
         }
     }
 }

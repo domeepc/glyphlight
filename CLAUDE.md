@@ -7,6 +7,7 @@ every other language. It came out of The Counting Wood and must serve any game: 
 
 - `tools/check.sh` after every change: fmt, clippy, tests, the C header, then the graph. It prints only what fails.
 - `cargo test -q NAME` runs the tests whose name holds NAME.
+- `cargo run --profile fast` builds in seconds what `--release` takes a minute for.
 - `cargo run -q --example demo -- --shot <file.ppm> [WxH]` saves one frame and exits. Any visual change must be looked at
   this way (`magick a.ppm a.png`), once wide and once at `560x900`.
 - After a shader edit, or a change to a constant injected into one: `cargo test -q translate_shaders -- --ignored`
@@ -22,16 +23,18 @@ In `src/`; `graphify outline src/FILE` lists what is in one.
 
 - `app` window, loop, input. `ui` menus and widgets, laid out at size 1 and scaled when a panel closes. `renderer` GPU
   setup, the frame, `Look`. `metal` the same calls on macOS. `mesh` `Batch` and `Layers`, all the renderer accepts.
-  `camera`, `text`, `rand`, `profile` (times of stages), `film` (camera flights), `save` (saves).
-- Light: `trace` rays and the maps of lantern and moon, `lamps`, `probes` bounced light, `glow` light of `Glow`, `fog`,
+  `lib` holds the `prelude`. `camera`, `text`, `rand`, `profile` (times of stages), `film` (camera flights), `save` (saves).
+- Light: `rays` triangles and their tree, `pool` work shared over the cores, `trace` the maps of lantern and moon, `lamps`, `probes` bounced light, `glow` light of `Glow`, `fog`,
   `shade` soft shadows, `gpu` all of these on the GPU with `shaders/trace.frag`, `tracer` the thread that does it, so
   light is one frame behind.
 - World: `weather`, `ripples`, `plants`, `particles`, `path` (A* on a grid), `hair` (fur, coats, hair), `hairdo` (haircuts, beards), `physics` (Rapier).
-- Figures: `rig`, `glb` (trusts nothing in a file). Other: `net` (friends over UDP; trusts nothing that arrives),
+- Figures: `rig`, `glb` (trusts nothing in a file), `human` (people, clothes, clips). `examples/gallery` shows them with
+  animals, monsters and things. Other: `net` (friends over UDP; trusts nothing that arrives),
   `reload` (watched files), `audio`, `gamepad`, `ffi` the whole C interface.
 - `shaders/`: `common.glsl` is in all of them, `cells.frag` and `letters.frag` pick the characters.
 - Generated, never read or edited: `shaders/translated.metal`, `include/glyphlight.h`.
-- `docs/GUIDE.md` for users, `docs/C_API.md` for C, `.claude/skills/` for agents: keep them true when the API changes.
+- `docs/GUIDE.md` for users, `docs/C_API.md` for C, `.claude/skills/` for agents (games get them with the crate or as the
+  plugin of `.claude-plugin/`; their code is tested): keep them true when the API changes.
 
 ## Rules
 

@@ -2,11 +2,9 @@
 in vec3 v_pos;
 in vec3 v_normal;
 in vec4 v_color;
+flat in float v_mark;
 out vec4 frag;
 
-const float STONE = 0.0, WOOD = 1.0, WATER = 2.0, GROUND = 3.0, GLOW = 6.0, BONE = 7.0, PAPER = 8.0, GLASS = 9.0;
-// `mesh::FINE`, added to the row of what is written with small letters.
-const float FINE = 16.0;
 // How much more of light that has come through a pane is seen in the dust.
 const float STAINED = 6.0;
 
@@ -35,6 +33,9 @@ vec3 water(vec2 local) {
 // shine back the lantern and the sky.
 vec3 weathered(vec3 p, vec3 n, vec3 albedo, float material) {
     float white = u_snow.x, wet = u_open.w;
+    // Puddles stay when the ground round them has dried.
+    float held = material == GROUND && u_puddles.z > 0.5 ? puddles(p.xy, 1.0) : 0.0;
+    wet = max(wet, held);
     if (white <= 0.0 && wet <= 0.0) return lit(p, n, albedo);
     float open = open_sky(p, n), up = smoothstep(0.35, 0.8, n.z);
     // Patches that grow until they meet.
@@ -54,6 +55,8 @@ vec3 weathered(vec3 p, vec3 n, vec3 albedo, float material) {
     vec3 rough = vec3(noise(p.xy * 6.0), noise(p.xy * 6.0 + 40.0), 0.5) - 0.5;
     vec3 face = normalize(n + rough * 0.5 * (1.0 - puddle) - vec3(ring.xy, 0.0));
     float shine = 0.03 + 0.09 * puddle * noise(p.xy * 2.0 + u_mood.x * vec2(0.3, 0.2)) * (0.4 + 1.2 * noise(p.xy * 9.0));
+    // Those of `Look::puddles` are as open water: the sky lies in them.
+    if (u_puddles.z > 0.5) shine += 0.8 * puddle * (0.6 + 0.8 * noise(p.xy * vec2(1.7, 1.1) + u_mood.x * 0.2));
     vec3 sheen = vec3(0.55, 0.75, 1.1) * shine * u_mood.y * u_sky.rgb * u_open.rgb * wet * up;
     // Held down, or a bright noon makes white blots of them.
     float bright = max(sheen.r, max(sheen.g, sheen.b));
@@ -70,6 +73,20 @@ vec3 weathered(vec3 p, vec3 n, vec3 albedo, float material) {
         c += LAMP * u_lamp.rgb * glint * lamp_seen(-to / d, d) * wet * up * stained(-to / d, d, 0, LANTERN_FAR);
     }
     return c;
+}
+
+// What `Material::Metal` and `Ice` mirror: the lamps, the lantern and a little of the sky.
+vec3 polished(vec3 p, vec3 n, vec3 albedo, float material) {
+    vec3 view = normalize(vec3(turned(vec2(-0.612, -0.612)), 0.5));
+    bool ice = material == ICE;
+    float sharp = ice ? 50.0 : 14.0;
+    vec3 sum = glints(p, n, view, sharp);
+    vec3 to = u_light.xyz - p;
+    float d = length(to), reach = max(1.0 - d / max(u_light.w, 0.001), 0.0);
+    if (reach > 0.0) sum += LAMP * u_lamp.rgb * pow(max(dot(reflect(-view, n), to / d), 0.0), sharp) * reach * lamp_seen(-to / d, d) * stained(-to / d, d, 0, LANTERN_FAR);
+    float slant = 1.0 - max(dot(n, view), 0.0);
+    vec3 sky = vec3(0.13, 0.25, 0.41) * u_mood.y * u_sky.rgb * u_open.rgb * open_sky(p, n) * slant * slant;
+    return ice ? sum * 0.6 + sky * 0.8 : (sum * 1.4 + sky * 0.6) * (0.25 + albedo);
 }
 
 // The light in the air between the viewer and `p`: shafts of the great light where it comes through, and a glow
@@ -171,6 +188,7 @@ void main() {
         // Cold light catches the edge that faces the moon, up and to the left, lantern or no lantern.
         float rim = smoothstep(0.55, 0.25, dot(n, view)) * smoothstep(0.2, 0.5, dot(seen, vec3(-0.6, 0.6, 0.5)));
         c += vec3(0.08, 0.13, 0.22) * rim * u_sky.rgb * (1.0 + 1.6 * deep);
+        if (material >= METAL) c += polished(v_pos, n, v_color.rgb, material);
         // Never pure black, which marks a contact shadow.
         c += 0.006;
     } else {
@@ -187,6 +205,10 @@ void main() {
             c /= 1.0 + max(c.r, max(c.g, c.b)) * 0.9;
         } else {
             c = weathered(v_pos, n, v_color.rgb * grain, material);
+            if (material >= METAL) c += polished(v_pos, n, v_color.rgb, material);
+            // Written as water is, which is `Ice`'s row; what is marked as water itself mirrors at the water's level.
+            if (material == GROUND && u_puddles.z > 0.5 && open_sky(v_pos, n) > 0.5
+                && puddles(v_pos.xy, 1.0) > 0.4 && u_snow.x < 0.5) material = ICE;
         }
     }
     if (!actor || placed) c = mist(c, v_pos);
@@ -203,5 +225,7 @@ void main() {
         frag = vec4(c, actor ? mix(1.0, 0.6, smoothstep(0.3, 2.4, high)) : mix(0.8, 0.3, smoothstep(0.3, 5.0, high)));
         return;
     }
-    frag = vec4(c, (material + 1.0) / 16.0);
+    // The mark of a figure goes in the bits that the row leaves free; `letters.frag` takes it out.
+    // Whole steps of 255, so that no card rounds `Bone`'s half of one down, which would read as a mark.
+    frag = vec4(c, (floor((material + 1.0) * 15.9375 + 0.5) + v_mark) / 255.0);
 }

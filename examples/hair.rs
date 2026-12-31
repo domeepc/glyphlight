@@ -71,13 +71,9 @@ fn frame(app: &mut App, heads: &mut [Vec<Hair>], page: &mut usize, shot: Option<
     Scene {
         camera,
         time,
-        player: target,
         lantern: (target - AWAY.extend(0.0) * 5.0 - RIGHT.extend(0.0) * 3.0 + Vec3::Z, 16.0),
         moonlight: 1.6,
-        dread: 0.0,
-        memory: 0.0,
-        cut_away: 0.0,
-        cut: 0,
+        ..app.scene(target)
     }
 }
 

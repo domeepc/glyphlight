@@ -5,10 +5,12 @@ use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
 use glyphlight::glam::{Quat, Vec3, vec3};
 use glyphlight::hair::{Coat, Cut, Fur, Hair, Kind};
+use glyphlight::human::{Detail, Garment, Human, Wear};
 use glyphlight::mesh::{Batch, Material::*, Vertex};
 use glyphlight::miniquad::KeyCode;
 use glyphlight::rand::noise;
 use glyphlight::renderer::Scene;
+use glyphlight::rig::{Place, Rig};
 
 const MIDDLE: Vec3 = Vec3::new(30.0, 30.0, 0.0);
 const SKIN: Vec3 = Vec3::new(0.90, 0.69, 0.54);
@@ -21,21 +23,50 @@ fn at(right: f32, away: f32, up: f32) -> Vec3 {
     MIDDLE + (RIGHT * right + AWAY * away).extend(up)
 }
 
-/// Someone standing at `foot`, whose head is turned by `turn`: their head, and what their hair has to keep out of.
-fn person(b: &mut Batch, foot: Vec3, turn: Quat, coat: Vec3) -> [(Vec3, f32); 3] {
-    let up = |z: f32| foot + Vec3::Z * z;
-    b.tube(&[(up(0.05), 0.30), (up(0.8), 0.22), (up(1.2), 0.27), (up(1.42), 0.12)], coat, Cloth);
-    b.tube(&[(up(1.35), 0.07), (up(1.55), 0.07)], SKIN, Flesh);
-    let head = up(1.68);
-    b.blob(head, vec3(0.16, 0.16, 0.2), 0.0, SKIN, Flesh);
-    let face = turn * -AWAY.extend(0.0);
-    let side = face.cross(Vec3::Z);
-    for s in [-1.0, 1.0] {
-        b.blob(head + face * 0.15 + side * s * 0.06, Vec3::splat(0.018), 0.0, vec3(0.05, 0.04, 0.04), Cloth);
-        b.tube(&[(up(1.33) + side * s * 0.2, 0.1), (up(0.75) + side * s * 0.36, 0.06)], coat * 0.9, Cloth);
+/// Someone in a robe, and their hair.
+struct Person {
+    rig: Rig,
+    hair: Hair,
+}
+
+impl Person {
+    fn new(height: f32, robe: Vec3, cut: &str) -> Self {
+        let wears = vec![Garment::new(Wear::Robe, robe), Garment::new(Wear::Belt, robe * 0.5)];
+        let human = Human { height, skin: SKIN, wears, detail: Detail::Close, ..Default::default() };
+        let mut hair = Hair::cut(human.head(), Vec3::NEG_Y, &Cut::named(cut).unwrap(), 90);
+        let rig = human.rig();
+        hair.rate = rig.rate;
+        Self { rig, hair }
     }
-    b.blob(foot.with_z(0.02), vec3(0.45, 0.45, 0.012), 0.0, Vec3::ZERO, Glow);
-    [(head, 0.17), (up(1.25), 0.24), (up(0.95), 0.27)]
+
+    /// Stands at `foot` and looks about, `turn` radians from the viewer.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        b: &mut Batch,
+        foot: Vec3,
+        turn: f32,
+        (dt, time): (f32, f32),
+        wind: Vec3,
+        root: Vec3,
+        tip: Vec3,
+    ) {
+        let Self { rig, hair } = self;
+        let bone = |name: &str| rig.bone(name).unwrap();
+        let mut pose = rig.sample(rig.clip("idle").unwrap(), time, true);
+        for name in ["neck", "head"] {
+            pose.bones[bone(name)].turn = Quat::from_rotation_z(turn * 0.5);
+        }
+        let place = Place { pos: foot, yaw: (-AWAY).to_angle() + std::f32::consts::FRAC_PI_2, scale: 1.0 };
+        b.figure(foot, |b| {
+            rig.draw(&pose, &place, b);
+            let at = |name: &str| rig.bone_at(&pose, &place, bone(name));
+            let head = at("head.middle");
+            let body = [("neck", 0.08), ("chest", 0.17), ("spine.2", 0.16)].map(|(n, r)| (at(n).translation.into(), r));
+            hair.step(dt, head.translation.into(), Quat::from_affine3a(&head), wind, &body);
+            hair.draw(b, root, tip, Cloth);
+        });
+    }
 }
 
 /// Puts a coat on all that was added from `from` on, planted the first time round. The animals are built of the same
@@ -70,8 +101,8 @@ fn skin(b: &mut Batch, p: Vec3, q: Vec3, r: Vec3, color: Vec3) {
 
 struct Show {
     ground: Batch,
-    long: Hair,
-    curls: Hair,
+    long: Person,
+    curls: Person,
     mane: Hair,
     tail: Hair,
     coats: Vec<Coat>,
@@ -83,7 +114,6 @@ impl Show {
         ground.sheet(MIDDLE.truncate() - 12.0, 24.0, 24, Ground, |p| {
             (0.0, vec3(0.20, 0.19, 0.13) * (0.7 + 0.6 * noise(p)))
         });
-        let cut = |name: &str| Hair::cut(vec3(0.16, 0.16, 0.2), -AWAY.extend(0.0), &Cut::named(name).unwrap(), 90);
         // A mane stands in rows along the neck, a tail grows from one place.
         let nape = |i: usize| {
             (
@@ -95,7 +125,14 @@ impl Show {
         mane.stiffness = 0.4;
         let mut tail = Hair::new(&[(Vec3::ZERO, RIGHT.extend(0.3)); 6], 0.8);
         (tail.spread, tail.strands, tail.thick) = (0.08, 9, 0.06);
-        Self { ground, long: cut("long"), curls: cut("curly"), mane, tail, coats: Vec::new() }
+        Self {
+            ground,
+            long: Person::new(1.7, vec3(0.20, 0.30, 0.42), "long"),
+            curls: Person::new(1.82, vec3(0.40, 0.14, 0.12), "curly"),
+            mane,
+            tail,
+            coats: Vec::new(),
+        }
     }
 
     fn beast(&mut self, b: &mut Batch, next: &mut usize, dt: f32, time: f32, wind: Vec3) {
@@ -273,14 +310,12 @@ impl Show {
         }
         let wind = RIGHT.extend(0.0) * (1.0 + 4.0 * noise(glyphlight::glam::vec2(time * 0.5, 3.0)));
         let b = &mut app.layers.actors;
-        for (hair, right, coat, root, tip) in [
-            (&mut self.long, -1.5, vec3(0.20, 0.30, 0.42), vec3(0.42, 0.16, 0.05), vec3(0.95, 0.48, 0.16)),
-            (&mut self.curls, -0.4, vec3(0.40, 0.14, 0.12), vec3(0.07, 0.05, 0.05), vec3(0.30, 0.21, 0.16)),
+        for (person, right, root, tip) in [
+            (&mut self.long, -1.5, vec3(0.42, 0.16, 0.05), vec3(0.95, 0.48, 0.16)),
+            (&mut self.curls, -0.4, vec3(0.07, 0.05, 0.05), vec3(0.30, 0.21, 0.16)),
         ] {
-            let turn = Quat::from_rotation_z((time * 1.3 + right).sin() * 0.7);
-            let body = person(b, at(right, 0.0, 0.0), turn, coat);
-            hair.step(dt, body[0].0, turn, wind, &body[1..]);
-            hair.draw(b, root, tip, Cloth);
+            let turn = (time * 1.3 + right).sin() * 0.7;
+            person.draw(b, at(right, 0.0, 0.0), turn, (dt, time), wind, root, tip);
         }
         let mut next = 0;
         self.beast(b, &mut next, dt, time, wind);
@@ -294,13 +329,9 @@ impl Show {
                 turn: 0.0,
             },
             time,
-            player: at(0.0, 0.0, 0.0),
             lantern: (at(-0.7, -1.6, 1.5), 7.0),
             moonlight: 1.4,
-            dread: 0.0,
-            memory: 0.0,
-            cut_away: 0.0,
-            cut: 0,
+            ..app.scene(at(0.0, 0.0, 0.0))
         }
     }
 }

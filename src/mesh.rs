@@ -10,7 +10,7 @@ pub const WATER_LEVEL: f32 = -0.2;
 
 /// Picks the row of characters a surface is drawn with. Rows live in `renderer::RAMPS`.
 #[repr(u32)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Material {
     Stone,
     Wood,
@@ -26,6 +26,10 @@ pub enum Material {
     Paper,
     /// Seen through, and lets every light through in its own colour, darker where that is dark.
     Glass,
+    /// Mirrors the lantern and the lamps in its own colour: blades, armour, buckles.
+    Metal,
+    /// Hard and slippery to look at: it mirrors them white, and the sky a little.
+    Ice,
 }
 
 /// Added to `Vertex::material` of what a batch marks `fine`.
@@ -114,6 +118,8 @@ pub struct Instance {
     pub(crate) joints: Vec<Affine3A>,
     /// `Batch::fine`.
     pub(crate) fine: bool,
+    /// `Batch::figure`.
+    pub(crate) stands: Option<Vec3>,
 }
 
 #[derive(Default)]
@@ -130,10 +136,17 @@ pub struct Batch {
     pub fine: bool,
     /// Runs of `indices` that throw no shadow, in order: fur, which lies on something that throws one already.
     pub shadowless: Vec<Range<usize>>,
+    /// Runs of `indices` that are hair, in order: a head of it throws more shadow than its body, so when the figures are
+    /// too many for all to throw one, these are left out before anything else.
+    pub hair: Vec<Range<usize>>,
     /// See `instance`. The static world and `Layers::ui` have none.
     pub instances: Vec<Instance>,
     /// See `Coat::grow_instanced`. The static world and `Layers::ui` have none.
     pub coats: Vec<Grown>,
+    /// See `figure`: where each stands, and its run of `indices`, in order.
+    pub(crate) figures: Vec<(Vec3, Range<usize>)>,
+    /// Where the one that is being added stands.
+    pub(crate) stands: Option<Vec3>,
 }
 
 /// What the caller rebuilds every frame.
@@ -181,8 +194,34 @@ impl Batch {
         self.soft.clear();
         self.fine = false;
         self.shadowless.clear();
+        self.hair.clear();
         self.instances.clear();
         self.coats.clear();
+        self.figures.clear();
+        self.stands = None;
+    }
+
+    /// All that `make` adds is one figure standing at `at`, which has characters of its own that go along with it, so
+    /// that they do not flicker as it moves: its body, hair, coat and what it holds. `Rig::draw` does this by itself for
+    /// the body alone. One within another is part of it. Only `Layers::actors` heeds it.
+    pub fn figure<R>(&mut self, at: Vec3, make: impl FnOnce(&mut Self) -> R) -> R {
+        if self.stands.is_some() {
+            return make(self);
+        }
+        self.stand(Some(at));
+        let made = make(self);
+        self.stand(None);
+        made
+    }
+
+    /// Begins a figure, or with `None` ends it.
+    pub(crate) fn stand(&mut self, at: Option<Vec3>) {
+        let here = self.indices.len();
+        if let (Some(_), Some((_, run))) = (self.stands, self.figures.last_mut()) {
+            run.end = here;
+        }
+        self.stands = at.filter(|at| at.is_finite());
+        self.figures.extend(self.stands.map(|at| (at, here..here)));
     }
 
     /// Draws `model` bent on the graphics card, each of its joints moved by one of `joints` from where it was modelled
@@ -191,21 +230,55 @@ impl Batch {
     pub fn instance(&mut self, model: &Arc<Model>, joints: Vec<Affine3A>) {
         assert!(joints.len() >= model.joints, "fewer joints than the model follows");
         if !model.indices.is_empty() {
-            self.instances.push(Instance { model: model.clone(), joints, fine: self.fine });
+            self.instances.push(Instance { model: model.clone(), joints, fine: self.fine, stands: self.stands });
         }
     }
 
     /// Adds what was built before, for things too many to model again every frame.
     pub fn append(&mut self, other: &Batch) {
         let (base, first) = (self.vertices.len() as u32, self.indices.len());
-        self.shadowless.extend(other.shadowless.iter().map(|r| r.start + first..r.end + first));
+        let after = |r: &Range<usize>| r.start + first..r.end + first;
+        self.shadowless.extend(other.shadowless.iter().map(after));
+        self.hair.extend(other.hair.iter().map(after));
         self.vertices.extend_from_slice(&other.vertices);
         self.indices.extend(other.indices.iter().map(|i| base + i));
         self.glyphs.extend_from_slice(&other.glyphs);
         self.water.extend_from_slice(&other.water);
         self.soft.extend_from_slice(&other.soft);
+        let (instances, coats) = (self.instances.len(), self.coats.len());
         self.instances.extend_from_slice(&other.instances);
         self.coats.extend_from_slice(&other.coats);
+        if self.stands.is_some() {
+            self.instances[instances..].iter_mut().for_each(|one| one.stands = self.stands);
+            self.coats[coats..].iter_mut().for_each(|one| one.stands = self.stands);
+        } else {
+            self.figures.extend(other.figures.iter().map(|(at, r)| (*at, after(r))));
+        }
+    }
+
+    /// `append`, with all but water and coats moved by `at` from where it was modelled: a thing made once, put down
+    /// anywhere or into a hand (`Rig::bone_at`). Many of one kind are cheaper as `instance`s.
+    pub fn put(&mut self, other: &Batch, at: Affine3A) {
+        let (vertices, glyphs, soft) = (self.vertices.len(), self.glyphs.len(), self.soft.len());
+        let (figures, instances) = (self.figures.len(), self.instances.len());
+        self.append(other);
+        let normals = at.matrix3.inverse().transpose();
+        for v in &mut self.vertices[vertices..] {
+            v.pos = at.transform_point3(v.pos);
+            v.normal = (normals * v.normal).normalize_or(Vec3::Z);
+        }
+        for g in self.glyphs[glyphs..].iter_mut().chain(&mut self.soft[soft..]) {
+            g.pos = at.transform_point3(g.pos);
+        }
+        for (stands, _) in &mut self.figures[figures..] {
+            *stands = at.transform_point3(*stands);
+        }
+        for one in &mut self.instances[instances..] {
+            one.joints.iter_mut().for_each(|joint| *joint = at * *joint);
+            if self.stands.is_none() {
+                one.stands = one.stands.map(|stands| at.transform_point3(stands));
+            }
+        }
     }
 
     /// A character floating at `pos`, which `glyph.vert` tilts with the waves. `moon` is how far it lies
@@ -359,6 +432,25 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_figure_holds_all_that_is_added_while_it_stands_and_keeps_it_where_it_is_put() {
+        let mut one = Batch::default();
+        let cube = |b: &mut Batch| b.block(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
+        one.figure(Vec3::X, |b| {
+            cube(b);
+            // Within another it is part of that.
+            b.figure(Vec3::Y, cube);
+        });
+        cube(&mut one);
+        assert_eq!(one.figures, [(Vec3::X, 0..72)]);
+        let mut both = Batch::default();
+        cube(&mut both);
+        both.put(&one, Affine3A::from_rotation_translation(Quat::from_rotation_z(PI / 2.0), Vec3::Z * 5.0));
+        assert_eq!(both.figures.len(), 1);
+        assert!(both.figures[0].0.distance(vec3(0.0, 1.0, 5.0)) < 1e-5 && both.figures[0].1 == (36..108));
+        assert!(both.vertices[24..].iter().all(|v| v.pos.z >= 3.99 && (v.normal.length() - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
     fn a_model_takes_only_what_fits_together() {
         let mut b = Batch::default();
         b.block(Vec3::ZERO, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
@@ -372,6 +464,7 @@ mod tests {
     }
 
     use super::*;
+    use glam::Quat;
 
     #[test]
     fn every_shape_is_finite_and_indexes_its_own_vertices() {

@@ -115,5 +115,5 @@ makes is spread along the way it has moved since the last step, as a trail.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.3.0. At most 5000 particles an emitter. From C: `gly_emitter_*`, see
+Last verified 2026-12-31, glyphlight 0.8.0. At most 5000 particles an emitter. From C: `gly_emitter_*`, see
 `docs/C_API.md`, "Functions".

@@ -5,7 +5,8 @@
 //! local to each bone's parent, z is up, and at `Place::yaw` 0 a figure made in Blender faces -y as it did there.
 use super::glb;
 use super::mesh::{Batch, FINE, Model, Vertex, blended};
-use glam::{Affine3A, Mat3, Quat, Vec3, Vec3A};
+use glam::{Affine3A, EulerRot, Mat3, Quat, Vec3, Vec3A};
+use std::f32::consts::{PI, TAU};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -151,8 +152,21 @@ pub struct Rig {
     /// For each skin its joints: the bone, and the way from the mesh's space into the bone's at rest.
     pub(crate) skins: Vec<Vec<(usize, Affine3A)>>,
     pub clips: Vec<Clip>,
+    /// How many times a second `sample` takes a new pose, so that a figure keeps its characters in between: 12 is lively
+    /// and calm. 0, as a rig begins, is every frame.
+    pub rate: f32,
+    /// How far bones may turn, for `hold`.
+    pub limits: Vec<Limit>,
     /// See `whole`; made when first drawn so.
     model: OnceLock<Whole>,
+}
+
+/// How far a bone may turn from its rest, in radians about each axis of its parent: turned about x first, then y, then z.
+#[derive(Clone, Copy, Debug)]
+pub struct Limit {
+    pub bone: usize,
+    pub low: Vec3,
+    pub high: Vec3,
 }
 
 /// All parts of a rig as one model, and for each of its joints the bone it goes with and `Rig::skins`' way there.
@@ -219,6 +233,12 @@ impl Rig {
         let Some(clip) = self.clips.get(clip) else { return pose };
         let (first, last) = clip.span();
         let long = last - first;
+        // Not the last of a clip that ends, which would never be reached.
+        let time = if self.rate > 0.0 && (looped || time < long) {
+            (time * self.rate + 1e-3).floor() / self.rate
+        } else {
+            time
+        };
         let time = first + if looped && long > 0.0 { time.rem_euclid(long) } else { time.clamp(0.0, long) };
         for track in &clip.tracks {
             let Some(bone) = pose.bones.get_mut(track.bone) else { continue };
@@ -267,6 +287,38 @@ impl Rig {
             }
         }
         pose
+    }
+
+    /// Turns back every bone of `pose` that has gone past its `limits`: after a pose was changed by hand, or by `reach`.
+    pub fn hold(&self, pose: &mut Pose) {
+        for limit in &self.limits {
+            let (Some(own), Some(bone)) = (pose.bones.get_mut(limit.bone), self.bones.get(limit.bone)) else {
+                continue;
+            };
+            let turn = own.turn * bone.rest.turn.inverse();
+            let (z, y, x) = turn.to_euler(EulerRot::ZYX);
+            let past = |angle: f32| angle - PI.copysign(angle);
+            // Near a right angle about y only this sum of the other two counts, however it is shared out.
+            let side = 1f32.copysign(y);
+            let sum = (x - side * z + PI).rem_euclid(TAU) - PI;
+            let about_x = sum.max(limit.low.x).min(limit.high.x);
+            // One turn reads in several ways, of which any may be the one the limits mean.
+            let ways = [
+                Vec3::new(x, y, z),
+                Vec3::new(past(x), PI.copysign(y) - y, past(z)),
+                Vec3::new(about_x, y, side * (about_x - sum)),
+            ];
+            let held = ways
+                .map(|v| v.max(limit.low).min(limit.high))
+                .into_iter()
+                .filter(|v| v.is_finite())
+                .map(|v| Quat::from_euler(EulerRot::ZYX, v.z, v.y, v.x))
+                .max_by(|a, b| a.dot(turn).abs().total_cmp(&b.dot(turn).abs()));
+            // Left as it is within them, or rounding would move it.
+            if let Some(held) = held.filter(|held| held.dot(turn).abs() < 1.0 - 1e-6) {
+                own.turn = (held * bone.rest.turn).normalize();
+            }
+        }
     }
 
     fn worlds(&self, pose: &Pose, place: &Place) -> Vec<Affine3A> {
@@ -346,7 +398,8 @@ impl Rig {
     pub fn draw_instanced(&self, pose: &Pose, place: &Place, out: &mut Batch) {
         let (model, joints) = self.model.get_or_init(|| self.whole());
         let worlds = self.worlds(pose, place);
-        out.instance(model, joints.iter().map(|&(bone, bind)| worlds[bone] * bind).collect());
+        let joints = joints.iter().map(|&(bone, bind)| worlds[bone] * bind).collect();
+        out.figure(place.pos, |out| out.instance(model, joints));
     }
 
     fn whole(&self) -> Whole {
@@ -385,6 +438,10 @@ impl Rig {
 
     /// Models the rig as posed into `out`, standing at `place`. The pose must be one of this rig.
     pub fn draw(&self, pose: &Pose, place: &Place, out: &mut Batch) {
+        out.figure(place.pos, |out| self.model_into(pose, place, out));
+    }
+
+    fn model_into(&self, pose: &Pose, place: &Place, out: &mut Batch) {
         let worlds = self.worlds(pose, place);
         let fine = if out.fine { FINE } else { 0.0 };
         for part in &self.parts {
@@ -463,6 +520,47 @@ mod tests {
 
     fn track(keys: Keys, times: &[f32], ease: Ease) -> Clip {
         Clip { name: "c".into(), tracks: vec![Track { bone: 0, times: times.to_vec(), keys, ease }] }
+    }
+
+    #[test]
+    fn a_rate_holds_each_pose_for_its_time() {
+        let mut rig = leg();
+        rig.clips.push(track(Keys::Pos(vec![Vec3::ZERO, Vec3::X]), &[0.0, 1.0], Ease::Linear));
+        rig.rate = 4.0;
+        let at = |time| rig.sample(0, time, true).bones[0].pos.x;
+        assert_eq!([0.0, 0.2, 0.25, 0.49, 0.5, 1.3].map(at), [0.0, 0.0, 0.25, 0.25, 0.5, 0.25]);
+        // One that ends comes to its end, wherever that lies.
+        rig.rate = 3.0;
+        rig.clips.push(track(Keys::Pos(vec![Vec3::ZERO, Vec3::X]), &[0.0, 0.9], Ease::Linear));
+        assert_eq!(rig.sample(1, 0.9, false).bones[0].pos.x, 1.0);
+        assert!([f32::NAN, f32::MAX, -1e30].iter().all(|&t| rig.sample(1, t, true).bones[0].pos.is_finite()));
+    }
+
+    #[test]
+    fn a_joint_is_held_to_its_limits_also_past_a_right_angle() {
+        let mut rig = leg();
+        let wide = vec3(1.0, 2.1, 0.5);
+        rig.limits.push(Limit { bone: 1, low: -wide, high: wide });
+        let held = |x: f32, y: f32, z: f32| {
+            let mut pose = rig.rest();
+            let turn = Quat::from_euler(EulerRot::ZYX, z, y, x);
+            pose.bones[1].turn = turn;
+            rig.hold(&mut pose);
+            (turn, pose.bones[1].turn)
+        };
+        // All within them stays, near the right angle and beyond it too.
+        for y in [-2.0, -1.6, -FRAC_PI_2, -1.5, 0.0, 1.5, FRAC_PI_2, 1.5709, 1.6, 2.0] {
+            for (x, z) in [(0.0, 0.0), (0.9, -0.4), (-0.9, -0.4), (0.9, 0.4)] {
+                let (turn, now) = held(x, y, z);
+                assert!(turn.angle_between(now) < 5e-3, "{x} {y} {z}: {}", turn.angle_between(now));
+            }
+        }
+        // What is past them comes back to them.
+        for (x, y, z, to) in [(1.4, 0.0, 0.0, vec3(1.0, 0.0, 0.0)), (0.0, 2.6, 0.0, vec3(0.0, 2.1, 0.0))] {
+            let to = Quat::from_euler(EulerRot::ZYX, to.z, to.y, to.x);
+            assert!(held(x, y, z).1.angle_between(to) < 5e-3);
+        }
+        assert!(held(f32::NAN, 0.0, 0.0).1.is_nan());
     }
 
     #[test]
@@ -584,7 +682,7 @@ mod tests {
         rig.draw_instanced(&pose, &place, &mut bent);
         assert!(bent.vertices.is_empty() && Arc::ptr_eq(&bent.instances[0].model, &bent.instances[1].model));
         let (mut casts, mut glows) = (Vec::new(), Vec::new());
-        trace::sort_out(&solid, Some(&mut casts), Some(&mut glows));
+        trace::sort_out(&solid, usize::MAX, Some(&mut casts), Some(&mut glows));
         let got = trace::bend(&[(bent.instances[0].clone(), true)]).remove(0);
         assert!(casts.len() > 1000 && glows.len() == 12);
         for (got, expected) in got.iter().zip([casts, glows]) {

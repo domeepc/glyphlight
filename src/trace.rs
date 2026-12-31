@@ -6,14 +6,14 @@
 use super::glow::{self, Emitter, Glow, Shadowers};
 use super::lamps::{LampGrid, Lamps};
 use super::mesh::{Batch, Instance, Material, WATER_LEVEL, blended};
+use super::pool::{bands, cores, gathered};
 use super::probes::{self, Probes};
+use super::rays::{Bvh, Tri, first};
 use super::renderer::{Heights, Lamp};
 use super::shade::{Puff, Shade};
-use glam::{IVec2, UVec2, Vec2, Vec3, Vec3A, ivec2, uvec2, vec2, vec3};
+use glam::{IVec2, UVec2, Vec2, Vec3, ivec2, uvec2, vec2, vec3};
 use std::f32::consts::TAU;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// Toward the moon, where the great light stands unless `renderer::Sky` says otherwise.
@@ -82,11 +82,11 @@ pub const SLANT: Vec2 = vec2(MIRRORED.x / MIRRORED.z, MIRRORED.y / MIRRORED.z);
 const DAMP: f32 = 3.5;
 /// Texels to the side of a square traced in one go, against the trees that can reach it.
 const TILE: usize = 32;
-const LEAF: usize = 4;
-/// Triangles of the figures handed to a thread at a time.
-pub(super) const SHARE: usize = 4096;
 /// Figures this near the lantern cast nothing: whoever carries it must not stand in its light.
-const CARRIED: f32 = 0.7;
+pub(super) const CARRIED: f32 = 0.7;
+/// And a pane this near.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(super) const THIN: f32 = 0.05;
 /// A great light that has moved this far in radians has the map traced again, a little each frame; one that has
 /// leapt has it traced all at once.
 const MOVED: f32 = 0.006;
@@ -106,62 +106,6 @@ const DRAWN: usize = 64;
 const TILES: i32 = 32;
 const WINDOW: usize = TILES as usize * TILE;
 
-#[derive(Clone, Copy)]
-pub struct Tri {
-    a: Vec3,
-    ab: Vec3,
-    ac: Vec3,
-    color: Vec3,
-}
-
-#[derive(Clone, Copy)]
-struct Bounds {
-    lo: Vec3A,
-    hi: Vec3A,
-}
-
-impl Bounds {
-    const NONE: Self = Self { lo: Vec3A::INFINITY, hi: Vec3A::NEG_INFINITY };
-
-    fn join(self, o: Self) -> Self {
-        Self { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi) }
-    }
-}
-
-/// A tree of boxes laid out as a heap: node `i` has children `2i+1` and `2i+2`, and the last row
-/// are leaves of `LEAF` triangles each.
-pub struct Bvh {
-    tris: Vec<Tri>,
-    nodes: Vec<Bounds>,
-    first_leaf: usize,
-}
-
-/// Orders triangles so that every half of every half lies together, as the tree's shape wants them.
-fn halve(tris: &mut [Tri], room: usize) {
-    if tris.len() <= LEAF {
-        return;
-    }
-    let half = room / 2;
-    if tris.len() <= half {
-        return halve(tris, half);
-    }
-    let mid = |t: &Tri| t.a + (t.ab + t.ac) / 3.0;
-    let (lo, hi) =
-        tris.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), t| (lo.min(mid(t)), hi.max(mid(t))));
-    let wide = hi - lo;
-    let axis = if wide.x >= wide.y.max(wide.z) {
-        0
-    } else if wide.y >= wide.z {
-        1
-    } else {
-        2
-    };
-    tris.select_nth_unstable_by(half, |a, b| mid(a)[axis].total_cmp(&mid(b)[axis]));
-    let (l, r) = tris.split_at_mut(half);
-    halve(l, half);
-    halve(r, half);
-}
-
 /// What of a batch stops light. Ground and water only receive it; pure black is a painted shadow, and
 /// fur leaves the shadow to what it grows on.
 pub fn solids(b: &Batch) -> Vec<Tri> {
@@ -180,7 +124,7 @@ pub(super) fn made_of(b: &Batch, material: Material) -> Vec<Tri> {
 
 fn triangles(b: &Batch, of: impl Fn(f32) -> bool) -> Vec<Tri> {
     let mut out = Vec::new();
-    walk(b, |material, tri| {
+    walk(b, usize::MAX, |material, tri| {
         if of(material) {
             out.push(tri);
         }
@@ -189,12 +133,12 @@ fn triangles(b: &Batch, of: impl Fn(f32) -> bool) -> Vec<Tri> {
 }
 
 /// `solids` of a batch, with those that glow marked (`Tri::glows`), and what glows, in one walk over it: each added to
-/// its list where one is asked for.
-pub(super) fn sort_out(b: &Batch, mut figures: Option<&mut Vec<Tri>>, mut glows: Option<&mut Vec<Tri>>) {
+/// its list where one is asked for. Of its runs of hair only the first `hair` are walked.
+pub(super) fn sort_out(b: &Batch, hair: usize, mut figures: Option<&mut Vec<Tri>>, mut glows: Option<&mut Vec<Tri>>) {
     if figures.is_none() && glows.is_none() {
         return;
     }
-    walk(b, |material, tri| {
+    walk(b, hair, |material, tri| {
         let glow = material == Material::Glow as u8 as f32;
         if let Some(out) = figures.as_mut().filter(|_| stops(material)) {
             let color = if glow { Vec3::NEG_ONE } else { tri.color.max(Vec3::ZERO) };
@@ -206,12 +150,15 @@ pub(super) fn sort_out(b: &Batch, mut figures: Option<&mut Vec<Tri>>, mut glows:
     });
 }
 
-/// The triangles of a batch that are not fur, which is leapt over, as it may be most of them.
-fn shadowing(b: &Batch) -> impl Iterator<Item = &[u32; 3]> {
+/// The triangles of a batch that are not fur, nor hair past its first `hair` runs. Those are leapt over, as they may be
+/// most of them.
+fn shadowing(b: &Batch, hair: usize) -> impl Iterator<Item = &[u32; 3]> {
     let all = b.indices.len();
     let mut from = 0;
-    let bare = b.shadowless.iter().map(move |r| (r.start.min(all), r.end.min(all))).chain([(all, all)]);
-    bare.flat_map(move |(start, end)| {
+    let left_out = b.shadowless.iter().chain(b.hair.get(hair..).unwrap_or_default());
+    let mut bare: Vec<_> = left_out.map(|r| (r.start.min(all), r.end.min(all))).chain([(all, all)]).collect();
+    bare.sort_unstable();
+    bare.into_iter().flat_map(move |(start, end)| {
         let run = &b.indices[from.min(start)..start];
         from = from.max(end);
         run.as_chunks::<3>().0
@@ -225,7 +172,7 @@ pub(super) fn casting(b: &Batch) -> Vec<([u32; 3], bool)> {
         let material = a.material % crate::mesh::FINE;
         (stops(material) && a.color != Vec3::ZERO).then_some((*i, material == Material::Glow as u8 as f32))
     };
-    shadowing(b).filter_map(of).collect()
+    shadowing(b, usize::MAX).filter_map(of).collect()
 }
 
 /// `sort_out` for instances: of each, bent as it now is, the triangles that stop light, if it is to throw shadows, and
@@ -261,8 +208,8 @@ pub(super) fn bend(instances: &[(Instance, bool)]) -> Vec<[Vec<Tri>; 2]> {
 }
 
 /// Every triangle of a batch that can stop or give light, with its material: not fur, pure black or without area.
-fn walk(b: &Batch, mut each: impl FnMut(f32, Tri)) {
-    for i in shadowing(b) {
+fn walk(b: &Batch, hair: usize, mut each: impl FnMut(f32, Tri)) {
+    for i in shadowing(b, hair) {
         let [a, p, q] = [0, 1, 2].map(|k| &b.vertices[i[k] as usize]);
         let (ab, ac) = (p.pos - a.pos, q.pos - a.pos);
         if a.color != Vec3::ZERO && ab.cross(ac).length_squared() > 1e-12 {
@@ -292,250 +239,6 @@ fn leaves(b: &Batch, ground: Option<&Bvh>, high: std::ops::Range<f32>) -> Vec<Tr
             Tri { a: g.pos - (ab + ac) / 3.0, ab, ac, color: g.color }
         })
         .collect()
-}
-
-impl Tri {
-    pub(super) fn color(&self) -> Vec3 {
-        self.color
-    }
-
-    /// Whether it is a figure's that glows, as `sort_out` marks them: it does not shade the light of what glows.
-    pub(super) fn glows(&self) -> bool {
-        self.color.x < 0.0
-    }
-
-    pub(super) fn corners(&self) -> [Vec3; 3] {
-        [self.a, self.a + self.ab, self.a + self.ac]
-    }
-
-    pub(super) fn normal(&self) -> Vec3 {
-        self.ab.cross(self.ac).normalize()
-    }
-}
-
-impl Bvh {
-    /// Takes the triangles as they come: quick, and good enough where neighbours are built in turn.
-    pub fn new(tris: Vec<Tri>) -> Self {
-        let leaves = tris.len().div_ceil(LEAF).max(1).next_power_of_two();
-        let first_leaf = leaves - 1;
-        let mut nodes = vec![Bounds::NONE; 2 * leaves - 1];
-        for (n, run) in nodes[first_leaf..].iter_mut().zip(tris.chunks(LEAF)) {
-            for t in run {
-                let (p, q) = (t.a + t.ab, t.a + t.ac);
-                *n = n.join(Bounds { lo: t.a.min(p).min(q).into(), hi: t.a.max(p).max(q).into() });
-            }
-        }
-        for i in (0..first_leaf).rev() {
-            nodes[i] = nodes[2 * i + 1].join(nodes[2 * i + 2]);
-        }
-        Self { tris, nodes, first_leaf }
-    }
-
-    /// Sorts them first, for what is built once and traced for good.
-    fn sorted(mut tris: Vec<Tri>) -> Self {
-        let room = LEAF * tris.len().div_ceil(LEAF).max(1).next_power_of_two();
-        halve(&mut tris, room);
-        Self::new(tris)
-    }
-
-    pub(super) fn lo(&self) -> Vec3 {
-        self.nodes[0].lo.into()
-    }
-
-    pub(super) fn hi(&self) -> Vec3 {
-        self.nodes[0].hi.into()
-    }
-
-    pub(super) fn first_leaf(&self) -> usize {
-        self.first_leaf
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.tris.is_empty()
-    }
-
-    pub(super) fn tris(&self) -> &[Tri] {
-        &self.tris
-    }
-
-    /// The tree as `shaders/trace.frag` reads it, added to `out`: two texels a node, its box, then three a triangle,
-    /// its colour in their w. Gives where the nodes begin, the first leaf, and where the triangles begin.
-    pub(super) fn texels(&self, out: &mut Vec<[f32; 4]>) -> [usize; 3] {
-        let nodes = out.len();
-        out.resize(nodes + self.texel_count(), [0.0; 4]);
-        self.pack(&mut out[nodes..]);
-        [nodes, self.first_leaf, nodes + 2 * self.nodes.len()]
-    }
-
-    /// Texels that `texels` adds.
-    pub(super) fn texel_count(&self) -> usize {
-        2 * self.nodes.len() + 3 * self.tris.len()
-    }
-
-    /// Writes `texels` over `out`, of `texel_count`, on all cores.
-    pub(super) fn pack(&self, out: &mut [[f32; 4]]) {
-        let bound = |v: Vec3A| v.clamp(Vec3A::splat(-1e30), Vec3A::splat(1e30)).extend(0.0).to_array();
-        let (nodes, tris) = out.split_at_mut(2 * self.nodes.len());
-        bands(nodes, 2 * SHARE, |i, texels| {
-            for (two, n) in texels.as_chunks_mut::<2>().0.iter_mut().zip(&self.nodes[i * SHARE..]) {
-                *two = [bound(n.lo), bound(n.hi)];
-            }
-        });
-        bands(tris, 3 * SHARE, |i, texels| {
-            for (three, t) in texels.as_chunks_mut::<3>().0.iter_mut().zip(&self.tris[i * SHARE..]) {
-                *three = [(t.a, t.color.x), (t.ab, t.color.y), (t.ac, t.color.z)].map(|(v, c)| v.extend(c).to_array());
-            }
-        });
-    }
-
-    /// Its triangles' memory, emptied, for the next tree.
-    pub(super) fn emptied(mut self) -> Vec<Tri> {
-        self.tris.clear();
-        self.tris
-    }
-
-    /// A tree over boxes. Each stands in it as a triangle from `lo` to `hi`, its place in `boxes` as its colour's x.
-    pub(super) fn over(boxes: impl Iterator<Item = (Vec3, Vec3)>) -> Self {
-        let stand = |(i, (lo, hi)): (usize, (Vec3, Vec3))| Tri {
-            a: lo,
-            ab: hi - lo,
-            ac: Vec3::ZERO,
-            color: vec3(i as f32, 0.0, 0.0),
-        };
-        Self::sorted(boxes.enumerate().map(stand).collect())
-    }
-
-    /// Pulls `far` in to the first triangle met between `near` and `far`, and gives that triangle.
-    pub(super) fn hit(&self, from: Vec3, dir: Vec3, near: f32, far: &mut f32) -> Option<&Tri> {
-        self.hit_of(from, dir, near, far, |_| true)
-    }
-
-    /// `hit`, only of those triangles that `counts` says.
-    pub(super) fn hit_of(
-        &self,
-        from: Vec3,
-        dir: Vec3,
-        near: f32,
-        far: &mut f32,
-        counts: impl Fn(&Tri) -> bool,
-    ) -> Option<&Tri> {
-        let inv = Vec3A::from(dir).recip();
-        let origin = Vec3A::from(from);
-        // By `inv`, as -0.0 is not below zero: a light due east or overhead has such a part.
-        let back = inv.cmplt(Vec3A::ZERO);
-        // Where the ray enters a box, or infinity if it misses it.
-        let enter = |n: &Bounds, far: f32| {
-            let t0 = ((Vec3A::select(back, n.hi, n.lo) - origin) * inv).max_element().max(near);
-            let t1 = ((Vec3A::select(back, n.lo, n.hi) - origin) * inv).min_element().min(far);
-            if t0 <= t1 { t0 } else { f32::INFINITY }
-        };
-        let mut found = None;
-        if enter(&self.nodes[0], *far) == f32::INFINITY {
-            return found;
-        }
-        let mut stack = [(0usize, 0f32); 32];
-        let (mut top, mut at) = (0, 0);
-        loop {
-            if at >= self.first_leaf {
-                let first = (at - self.first_leaf) * LEAF;
-                let run = first.min(self.tris.len())..(first + LEAF).min(self.tris.len());
-                for t in &self.tris[run] {
-                    let p = dir.cross(t.ac);
-                    let inv = 1.0 / t.ab.dot(p);
-                    let s = from - t.a;
-                    let u = s.dot(p) * inv;
-                    let q = s.cross(t.ab);
-                    let v = dir.dot(q) * inv;
-                    let d = t.ac.dot(q) * inv;
-                    if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > near && d < *far && counts(t) {
-                        (*far, found) = (d, Some(t));
-                    }
-                }
-            } else {
-                let (l, r) = (2 * at + 1, 2 * at + 2);
-                let (tl, tr) = (enter(&self.nodes[l], *far), enter(&self.nodes[r], *far));
-                let (n, tn, f, tf) = if tl <= tr { (l, tl, r, tr) } else { (r, tr, l, tl) };
-                if tf < f32::INFINITY {
-                    stack[top] = (f, tf);
-                    top += 1;
-                }
-                if tn < f32::INFINITY {
-                    at = n;
-                    continue;
-                }
-            }
-            loop {
-                if top == 0 {
-                    return found;
-                }
-                top -= 1;
-                if stack[top].1 < *far {
-                    at = stack[top].0;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Work lent to a thread of the pool, and where it says it has finished.
-type Job = (&'static (dyn Fn() + Sync), Sender<()>);
-
-/// A thread for each core but the caller's, kept for good: starting threads every frame made the
-/// NVIDIA driver on Windows stall for a tenth of a second at a time.
-static WORKERS: LazyLock<Vec<Sender<Job>>> = LazyLock::new(|| {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let worker = |_| {
-        let (tx, rx) = channel::<Job>();
-        std::thread::spawn(move || {
-            for (job, done) in rx {
-                job();
-                let _ = done.send(());
-            }
-        });
-        tx
-    };
-    (1..cores).map(worker).collect()
-});
-
-/// Fills `out`, `run` items at a time, over all cores. `work` must not call this itself: it would
-/// wait for the very thread it runs on.
-pub(super) fn bands<T: Send>(out: &mut [T], run: usize, work: impl Fn(usize, &mut [T]) + Sync) {
-    if out.len() <= run {
-        // Not worth waking anyone for.
-        if !out.is_empty() {
-            work(0, out);
-        }
-        return;
-    }
-    let next = Mutex::new(out.chunks_mut(run).enumerate());
-    let job = || {
-        loop {
-            let Some((i, run)) = next.lock().unwrap().next() else { break };
-            work(i, run)
-        }
-    };
-    let job: &(dyn Fn() + Sync) = &job;
-    // SAFETY: only the lifetime changes. No worker touches `job` after it has answered or dropped
-    // its `done`, and this function neither returns nor unwinds before every one of them has.
-    let lent = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(job) };
-    let (done, finished) = channel();
-    let sent = WORKERS.iter().filter(|w| w.send((lent, done.clone())).is_ok()).count();
-    drop(done);
-    let own = catch_unwind(AssertUnwindSafe(job));
-    // A worker that panics drops its `done` unanswered, so this ends, one short.
-    let answered = finished.iter().count();
-    if let Err(panic) = own {
-        resume_unwind(panic);
-    }
-    assert_eq!(answered, sent, "a tracing thread panicked");
-}
-
-/// What `work` makes of each `run` of `items`, in their order, over all cores, by `bands`.
-pub(super) fn gathered<T: Sync, R: Send>(items: &[T], run: usize, work: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
-    let mut out: Vec<Option<R>> = items.chunks(run).map(|_| None).collect();
-    bands(&mut out, 1, |i, out| out[0] = Some(work(&items[i * run..items.len().min((i + 1) * run)])));
-    out.into_iter().flatten().collect()
 }
 
 /// 0..1 as 16 bits, high byte first: 8 would move shadow edges in visible steps.
@@ -640,8 +343,7 @@ impl Part {
             Vec::new()
         } else {
             let shining = Material::Glow as u8 as f32;
-            let passed = [Material::Ground, Material::Water, Material::Paper, Material::Glass].map(|m| m as u8 as f32);
-            triangles(b, |m| m != shining && !passed.contains(&m))
+            triangles(b, |m| m != shining && stops(m))
         };
         let dark = Bvh::sorted(dark);
         Self { solids, crowns, bushes, paper, glass, glows, dark, ground, water, shore, lo, hi }
@@ -948,7 +650,7 @@ impl Light {
             .iter()
             .flatten()
             .flat_map(|p| [&p.solids, &p.paper, &p.glass])
-            .filter(|t| !t.tris.is_empty())
+            .filter(|t| !t.is_empty())
             .chain(self.grounds())
             .collect()
     }
@@ -1066,7 +768,7 @@ impl Light {
         behind.sort_by(|a, b| far(a).total_cmp(&far(b)));
         let begun = Instant::now();
         let mut traced = 0;
-        let step = if at_once { behind.len().max(1) } else { WORKERS.len() + 1 };
+        let step = if at_once { behind.len().max(1) } else { cores() };
         let most = if self.gpu { DRAWN } else { usize::MAX };
         for slots in behind.chunks(step) {
             if !at_once && (begun.elapsed() >= SLICE || traced >= most) {
@@ -1167,9 +869,9 @@ impl Light {
                 texel[3] = wetness(banks.iter().copied(), g);
                 let Some((top, near)) = &mirrored else { continue };
                 if let Some(w) = wet.iter().find(|w| g.cmpge(w.0.truncate()).all() && g.cmple(w.1.truncate()).all()) {
-                    let mut far = top / MIRRORED.z;
+                    let far = top / MIRRORED.z;
                     let from = g.extend(w.0.z);
-                    let tree = near.iter().any(|t| t.hit(from, MIRRORED.normalize(), 0.0, &mut far).is_some());
+                    let tree = near.iter().any(|t| t.blocks(from, MIRRORED.normalize(), 0.0, far, |_| true));
                     texel[2] = if tree { 255 } else { 0 };
                 }
             }
@@ -1221,7 +923,7 @@ impl Light {
         let (all, panes) = (self.all_trees(), self.panes());
         let begun = Instant::now();
         let mut traced = 0;
-        for slots in behind.chunks(WORKERS.len() + 1) {
+        for slots in behind.chunks(cores()) {
             if begun.elapsed() >= SLICE {
                 break;
             }
@@ -1295,7 +997,7 @@ impl Light {
         let (width, half) = (self.size.x as usize * 4, self.size.y as usize);
         let rows = map.len() / width;
         // A strip for each thread, again and again until the time is spent.
-        let step = STRIP * (WORKERS.len() + 1);
+        let step = STRIP * (cores());
         let begun = Instant::now();
         while row < rows && (at_once || begun.elapsed() < SLICE) {
             // The panes' rows are begun afresh.
@@ -1324,9 +1026,7 @@ impl Light {
         let water = water.filter(|w| (self.range.is_none() || from.z > w.0.z) && self.damp(ground) > 0.9);
         let floor = to(water.map_or(floor, |w| w.0.z));
         let mut far = floor;
-        for t in self.solid_trees() {
-            t.hit(from, dir, 0.0, &mut far);
-        }
+        first(self.solid_trees(), from, dir, &mut far);
         (far, water.is_some() && far == floor)
     }
 
@@ -1596,7 +1296,7 @@ impl Light {
 
     /// `footprint` in world texels, which is what a window needs.
     pub(super) fn shadowed(&self, figures: &Bvh, about: Vec2, reach: f32) -> Option<(IVec2, UVec2)> {
-        if figures.tris.is_empty() {
+        if figures.is_empty() {
             return None;
         }
         let (lo, hi) = (figures.lo(), figures.hi());
@@ -1847,14 +1547,13 @@ fn met_at<'a>(trees: &[&'a Bvh], g: Vec2, top: f32, plane: Plane) -> (f32, Optio
     let to_moon = plane.toward.normalize();
     let from = g.extend(plane.base) + to_moon / to_moon.z * (top - plane.base);
     let mut far = (top - plane.low) / to_moon.z;
-    let met = trees.iter().fold(None, |met, t| t.hit(from, -to_moon, 0.0, &mut far).or(met));
+    let met = first(trees.iter().copied(), from, -to_moon, &mut far);
     (top - far * to_moon.z, met)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rand::Rng;
 
     fn block(centre: Vec3, half: f32) -> Batch {
         let mut b = Batch::default();
@@ -1875,56 +1574,13 @@ mod tests {
         b.block(Vec3::Y, Vec3::ONE, 0.0, Vec3::ONE, Material::Wood);
         b.shadowless.push(first..b.indices.len());
         let (mut all, mut glows) = (Vec::new(), Vec::new());
-        sort_out(&b, Some(&mut all), Some(&mut glows));
+        sort_out(&b, usize::MAX, Some(&mut all), Some(&mut glows));
         assert_eq!((all.len(), all.iter().filter(|t| t.glows()).count(), glows.len()), (24, 12, 12));
         // What glows still stops other light.
         let tree = Bvh::new(all);
-        let hit = |counts: fn(&Tri) -> bool| tree.hit_of(vec3(1.7, 0.0, 5.0), Vec3::NEG_Z, 0.0, &mut 9.0, counts);
-        assert!(hit(|_| true).is_some() && hit(|t| !t.glows()).is_none());
+        let hit = |counts: fn(&Tri) -> bool| tree.blocks(vec3(1.7, 0.0, 5.0), Vec3::NEG_Z, 0.0, 9.0, counts);
+        assert!(hit(|_| true) && !hit(|t| !t.glows()));
         assert_eq!(solids(&b).len(), 24);
-    }
-
-    #[test]
-    fn what_threads_gather_comes_in_order_with_nothing_left_out() {
-        let items: Vec<u32> = (0..1003).collect();
-        assert_eq!(gathered(&items, 10, |run| run.to_vec()).concat(), items);
-        assert!(gathered(&[0u32; 0], 10, |run| run.len()).is_empty());
-    }
-
-    #[test]
-    fn bands_fill_every_row_once_each_time() {
-        let mut rows = vec![0; 1000];
-        for call in 1..=50 {
-            bands(&mut rows, 7, |i, run| {
-                for (k, row) in run.iter_mut().enumerate() {
-                    *row += i * 7 + k;
-                }
-            });
-            assert!(rows.iter().enumerate().all(|(n, &r)| r == n * call));
-        }
-    }
-
-    #[test]
-    fn the_tree_finds_what_trying_every_triangle_finds() {
-        let mut rng = Rng::new(3);
-        let mut point = |spread: f32| vec3(rng.unit(), rng.unit(), rng.unit()) * spread - spread * 0.5;
-        let tris: Vec<Tri> =
-            (0..300).map(|_| Tri { a: point(20.0), ab: point(3.0), ac: point(3.0), color: Vec3::ONE }).collect();
-        let every = Bvh { nodes: vec![], first_leaf: 0, tris: tris.clone() };
-        let tree = Bvh::sorted(tris);
-        let mut met = 0;
-        for _ in 0..500 {
-            let (from, dir) = (point(30.0), point(2.0).normalize());
-            let mut slow = 40.0;
-            for t in &every.tris {
-                Bvh::new(vec![*t]).hit(from, dir, 0.0, &mut slow);
-            }
-            let mut far = 40.0;
-            met += tree.hit(from, dir, 0.0, &mut far).is_some() as usize;
-            assert_eq!(far, slow);
-        }
-        assert!(met > 20);
-        assert!(Bvh::new(Vec::new()).hit(Vec3::ZERO, vec3(-1.0, 0.0, 1.0), 0.0, &mut 9.0).is_none());
     }
 
     #[test]

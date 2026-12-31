@@ -1,5 +1,6 @@
 //! The lantern's light on the mist, summed along the view so that the shader only looks it up.
-use super::trace::{Light, SLANT, bands, lantern_seen};
+use super::pool::bands;
+use super::trace::{Light, SLANT, lantern_seen};
 use glam::{IVec2, Vec2, Vec3, ivec2};
 
 /// Columns along each side, and ground units between them: room for a lantern of radius 8.9, so that
@@ -81,7 +82,7 @@ pub fn fill(light: &Light, (from, radius): (Vec3, f32), fog: &mut Fog, time: f32
 mod tests {
     use super::*;
     use crate::mesh::{Batch, Material};
-    use crate::trace::Bvh;
+    use crate::rays::Bvh;
     use glam::{vec2, vec3};
 
     const LAMP: (Vec3, f32) = (vec3(0.0, 0.0, 0.75), 8.9);

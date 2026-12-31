@@ -54,13 +54,16 @@ impl Mixer {
     }
 
     pub fn set_loop(&mut self, slot: usize, gain: f32, pan: f32) {
-        if let Some((_, to)) = self.loops.get_mut(slot) {
+        // One that is no number would never leave the gain it glides from.
+        if let Some((_, to)) = self.loops.get_mut(slot).filter(|_| gain.is_finite() && pan.is_finite()) {
             *to = sides(gain, pan);
         }
     }
 
     pub fn set_master(&mut self, gain: f32) {
-        self.master_to = gain;
+        if gain.is_finite() {
+            self.master_to = gain;
+        }
     }
 
     /// Writes interleaved stereo over the whole of `out`.
@@ -174,6 +177,14 @@ mod tests {
         assert!(out.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[1] >= w[0]));
         let last = &out[out.len() - 2..];
         assert!((last[0] - 0.5f32.tanh()).abs() < 1e-3 && last[1].abs() < 1e-3);
+
+        // What is no number changes nothing.
+        mixer.set_loop(0, f32::NAN, 0.0);
+        mixer.set_loop(0, 1.0, f32::INFINITY);
+        mixer.set_master(f32::NAN);
+        let mut after = vec![f32::NAN; 16];
+        mixer.fill(&mut after);
+        assert!((after[14] - 0.5f32.tanh()).abs() < 1e-3 && after[15].abs() < 1e-3);
 
         // A one-shot ends and leaves silence behind it.
         let mut mixer = Mixer::new(vec![]);

@@ -90,6 +90,35 @@ UI, close-ups or other loose glyphs.
 With `look.plants`, wind 0.3 is air and 1 hard; turn it slowly. Mix heights: grass, reeds and trees answer one gust at
 different times. `ripple` by weight and speed: 0.25 wading, 0.5 a walk, 1 a landing. Rings need light to be seen.
 
+### Rain, snow and puddles
+
+```rust
+use glyphlight::app::App;
+use glyphlight::glam::Vec3;
+use glyphlight::renderer::Puddles;
+
+fn start(app: &mut App) {
+    // How much of the ground can hold a puddle, and how full they are.
+    app.renderer.look.puddles = Some(Puddles { density: 0.5, filled: 0.0 });
+}
+
+fn weather(app: &mut App, raining: f32, snowing: f32, feet: Vec3) {
+    let look = &mut app.renderer.look;
+    (look.weather.rain, look.weather.snow) = (raining, snowing);
+    // Wets and fills, or covers in snow, and afterwards dries and melts. `dt * 20.0` has it twenty times as fast.
+    look.settle(app.dt);
+    let under = app.renderer.underfoot(feet);
+    if under.puddle > 0.2 {
+        app.renderer.ripple(feet, 0.4); // and a splash; for under.white > 0.5 a crunch
+    }
+}
+```
+
+`density` is how many there are, `filled` how far each has grown from its deepest place; set `filled` yourself for a place
+that is always flooded. `underfoot` says too whether it is under a roof, how hard it rains there and how wet it is.
+Lightning: `moonlight` times 6 for 0.08 s, off for 0.1 s, times 3 for 0.15 s, the thunder 1 to 4 s later, and offer to
+leave flashes out.
+
 ### Shadows that ground things
 
 `look.shadows` makes shadows softer with distance, lets `layers.still` and smoke throw them and darkens corners and the ground
@@ -127,6 +156,11 @@ A world with hills below 0, or taller than 61, sets `look.heights = Some(Heights
 before loading it: the ground is then its `Material::Ground` triangles, and the light follows the camera's height
 (guide: "A map of any height"). Water stays at `mesh::WATER_LEVEL`.
 
+## Metal and ice
+
+`Material::Metal` mirrors the lantern and the lamps in its own colour, `Ice` in white with a little of the sky, both on
+figures too. They need a light to mirror: a blade in the dark is dark.
+
 ## Gotchas
 
 - **A glowing thing washes out its surroundings** → a `Lamp` sits in it, so it lights twice, or it is large → lower
@@ -149,7 +183,8 @@ before loading it: the ground is then its `Material::Ground` triangles, and the 
 - **Words lost on a busy picture** → print a dark copy 2 pixels offset first; keep `Glow` for few things,
   since only it and bright water bloom.
 - **Grass ignores wind or figures** → `look.plants` is off, or `renderer.walkers` is not set.
-- **A step makes no ring** → `wet` is below about 0.6, or the foot is too high over the water.
+- **Puddles are always the same** → `look.puddles` is `None`, so they go by `wet` alone → set it and call `settle`.
+- **A step makes no ring** → there is no puddle there (`underfoot(at).puddle`), or the foot is too high over the water.
 - **A bush throws no shadow, or far corners stay light** → limits of `look.shadows` (guide, "Shadows").
 - **A hole where black was meant** → pure black is the contact shadow → use a near-black such as 0.01.
 
@@ -160,9 +195,9 @@ before loading it: the ground is then its `Material::Ground` triangles, and the 
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.3.0.
+Last verified 2026-12-31, glyphlight 0.8.0.
 
 - From C: `gly_set_sky`, `gly_set_weather`, `gly_set_deep`, `gly_set_shafts`, `gly_set_glow_light`,
   `gly_set_glow_shadows`, `gly_set_lamps`,
-  `gly_set_plants`, `gly_set_shadows`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
+  `gly_set_plants`, `gly_set_shadows`, `gly_set_puddles`, `gly_settle`, `gly_underfoot`, `gly_set_walkers`, `gly_ripple`, `gly_batch_plant`, `GLY_MATERIAL_GLASS`; see
   `docs/C_API.md`, "Functions".

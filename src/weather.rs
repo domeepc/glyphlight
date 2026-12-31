@@ -3,6 +3,7 @@
 use super::camera::{AWAY, RIGHT, TALL};
 use super::mesh::Glyph;
 use super::rand::Rng;
+use super::renderer::Weather;
 use super::trace::Light;
 use super::tracer::Frame;
 use glam::{Vec2, Vec3, vec2, vec3};
@@ -14,6 +15,105 @@ const FULL: f32 = 30.0;
 /// Seconds a drop is seen where it has landed.
 const SPLASH: f32 = 0.18;
 const MELT: f32 = 0.6;
+
+/// The puddles on `Material::Ground` under the open sky, see `Look::puddles`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Puddles {
+    /// How much of the ground can hold one, 0 to 1: at 0.5 about a third of it.
+    pub density: f32,
+    /// How full they are, 0 to 1. They grow from their deepest place outward. `Look::settle` raises and lowers it.
+    pub filled: f32,
+}
+
+impl Default for Puddles {
+    fn default() -> Self {
+        Self { density: 0.5, filled: 0.0 }
+    }
+}
+
+impl Puddles {
+    /// For `puddles()` in `common.glsl`.
+    pub(super) fn uniform(this: Option<Self>) -> [f32; 4] {
+        let share = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        this.map_or([0.0; 4], |p| [share(p.density), share(p.filled), 1.0, 0.0])
+    }
+}
+
+/// See `Renderer::underfoot`. All but `open` are 0 to 1.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Underfoot {
+    /// Whether it lies under the open sky. If not, all else is 0.
+    pub open: bool,
+    /// How much rain and snow is falling here.
+    pub rain: f32,
+    pub snow: f32,
+    /// How wet the ground is.
+    pub wet: f32,
+    /// How deep in a puddle this is, if it is ground: from 0.2 on a step splashes.
+    pub puddle: f32,
+    /// How far snow covers it.
+    pub white: f32,
+}
+
+pub(super) fn underfoot(weather: &Weather, puddles: Option<Puddles>, at: Vec2, covered: bool) -> Underfoot {
+    if covered {
+        return Underfoot { open: false, rain: 0.0, snow: 0.0, wet: 0.0, puddle: 0.0, white: 0.0 };
+    }
+    let Weather { rain, snow, wet, .. } = *weather;
+    // `weathered` in `solid.frag`.
+    let patchy = seen_noise(at * 1.3) * 0.7 + seen_noise(at * 4.1 + 3.0) * 0.3;
+    let white = smooth(0.0, 0.2, weather.white * 1.2 - patchy);
+    Underfoot { open: true, rain, snow, wet, puddle: puddle(at, wet, puddles) * (1.0 - white), white }
+}
+
+pub(super) fn settle(weather: &mut Weather, puddles: Option<&mut Puddles>, dt: f32) {
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    // Toward full while it falls, as fast as it falls, and back after.
+    let pass = |now: f32, falls: f32, full: f32, gone: f32| {
+        let change = if falls > 0.0 { falls / full } else { -1.0 / gone };
+        (now + change * dt).clamp(0.0, 1.0)
+    };
+    let (rain, snow) = (weather.rain, weather.snow);
+    // Rain eats snow, and what melts is water.
+    let melts = weather.white > 0.0 && snow <= rain;
+    weather.white = pass(weather.white, if melts { 0.0 } else { snow }, 180.0, if rain > 0.0 { 90.0 } else { 360.0 });
+    let water = if melts { rain.max(0.3) } else { rain };
+    weather.wet = pass(weather.wet, water, 30.0, 60.0);
+    if let Some(puddles) = puddles {
+        puddles.filled = pass(puddles.filled, water, 180.0, 360.0);
+    }
+}
+
+fn smooth(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// `puddles()` in `common.glsl`.
+fn puddle(p: Vec2, wet: f32, puddles: Option<Puddles>) -> f32 {
+    let hollow = seen_noise(p * 0.8 + 11.0) * 0.6 + seen_noise(p * 2.3 + 5.0) * 0.25 + seen_noise(p * 6.5) * 0.15;
+    let [density, filled, set, _] = Puddles::uniform(puddles);
+    if set < 0.5 {
+        return smooth(0.50, 0.72, hollow) * smooth(0.4, 1.0, wet);
+    }
+    let rim = 0.74 + (0.34 - 0.74) * density;
+    let edge = 0.84 + (rim - 0.84) * filled;
+    smooth(edge, edge + 0.1, hollow) * smooth(0.0, 0.1, density.min(filled))
+}
+
+/// `noise()` in `common.glsl`, which is not that of `rand`.
+fn seen_noise(p: Vec2) -> f32 {
+    let hash = |p: Vec2| {
+        let p = (p * vec2(0.1031, 0.1030)).fract_gl();
+        let p = p + p.dot(vec2(p.y, p.x) + 33.33);
+        ((p.x + p.y) * p.x * 7.13).rem_euclid(1.0)
+    };
+    let (i, f) = (p.floor(), p.fract_gl());
+    let f = f * f * (3.0 - 2.0 * f);
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let low = mix(hash(i), hash(i + Vec2::X), f.x);
+    mix(low, mix(hash(i + Vec2::Y), hash(i + Vec2::ONE), f.x), f.y)
+}
 
 #[derive(Clone, Copy)]
 struct Drop {
@@ -195,7 +295,33 @@ impl Drops {
 mod tests {
     use super::*;
     use crate::mesh::{Batch, Material};
-    use crate::renderer::Weather;
+
+    #[test]
+    fn rain_fills_puddles_that_grow_with_it_and_snow_turns_to_water() {
+        let share = |density: f32, filled: f32| {
+            let of = Some(Puddles { density, filled });
+            let deep = |i: i32| puddle(vec2((i % 100) as f32, (i / 100) as f32) * 0.37, 0.0, of) > 0.2;
+            (0..10_000).filter(|&i| deep(i)).count() as f32 / 10_000.0
+        };
+        assert_eq!((share(0.5, 0.0), share(0.0, 1.0)), (0.0, 0.0));
+        assert!(share(0.5, 0.4) > 0.0 && share(0.5, 0.4) < share(0.5, 1.0) && share(0.5, 1.0) < share(1.0, 1.0));
+        assert!((0.2..0.5).contains(&share(0.5, 1.0)), "{}", share(0.5, 1.0));
+
+        let (mut weather, mut puddles) = (Weather { rain: 1.0, ..Default::default() }, Puddles::default());
+        let mut pass = |weather: &mut Weather, seconds: f32| {
+            (0..100).for_each(|_| settle(weather, Some(&mut puddles), seconds / 100.0));
+            puddles.filled
+        };
+        assert!((pass(&mut weather, 90.0) - 0.5).abs() < 0.01 && weather.wet == 1.0);
+        weather.rain = 0.0;
+        assert!(pass(&mut weather, 400.0) == 0.0 && weather.wet == 0.0);
+        weather.snow = 1.0;
+        assert!(pass(&mut weather, 200.0) == 0.0 && weather.white == 1.0);
+        weather.snow = 0.0;
+        assert!(pass(&mut weather, 100.0) > 0.0 && weather.white < 1.0);
+        let under = |covered| underfoot(&Weather { rain: 0.5, ..Default::default() }, None, Vec2::ONE, covered);
+        assert!(under(false).rain == 0.5 && !under(true).open && under(true).rain == 0.0);
+    }
 
     #[test]
     fn rain_stays_out_from_under_a_roof_follows_the_camera_and_stops() {

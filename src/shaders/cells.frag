@@ -5,8 +5,6 @@ uniform sampler2D tex1; // solid colour
 uniform sampler2D tex2; // solid depth
 
 const float LEVELS = 16.0;
-// Rows of `mesh::Material`.
-const float WATER = 2.0, GLOW = 6.0, BONE = 7.0, GLASS = 9.0;
 
 void main() {
     vec2 at = (gl_FragCoord.xy + u_cell.zw) / u_cell.xy;
@@ -24,6 +22,7 @@ void main() {
     // a taller one would move every letter by a hair. So glass is written with Paper's.
     float material = floor(c.a * 16.0 + 0.5) - 1.0;
     float row = TEXT_ROWS + material - float(material >= BONE) - float(material == GLASS);
+    if (material >= METAL) row = TEXT_ROWS + (material == METAL ? CLOTH : WATER);
 
     vec2 in_cell = fract(at);
     vec2 glyph = vec2(in_cell.x, 1.0 - in_cell.y);

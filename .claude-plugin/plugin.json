@@ -1,0 +1,9 @@
+{
+  "name": "glyphlight",
+  "version": "0.8.0",
+  "description": "Skills for making games with the Glyphlight engine: starting one, assets, animation, look, particles and physics.",
+  "author": { "name": "domeepc", "url": "https://github.com/domeepc" },
+  "repository": "https://github.com/domeepc/glyphlight",
+  "license": "MIT OR Apache-2.0",
+  "skills": "./.claude/skills/"
+}

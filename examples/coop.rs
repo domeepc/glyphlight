@@ -418,14 +418,10 @@ fn seen(app: &App, me: Vec2, lantern: Vec3) -> Scene {
             zoom: 1.35 * (screen.x / screen.y / 1.6).clamp(0.5, 1.0),
             turn: 0.0,
         },
-        time: app.time,
-        player: me.extend(0.0),
         lantern: (lantern, 9.0),
         moonlight: 1.1,
-        dread: 0.0,
-        memory: 0.0,
         cut_away: 1.0,
-        cut: 0,
+        ..app.scene(me.extend(0.0))
     }
 }
 

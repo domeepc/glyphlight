@@ -1,7 +1,8 @@
 //! Lamps besides the lantern: the few that matter most to the view, each with a distance map of its own like the
 //! lantern's. A still lamp's scenery is traced once; figures near it are laid over that each frame.
+use super::rays::Bvh;
 use super::renderer::Lamp;
-use super::trace::{Bvh, FINER, MAP, PANES, cast};
+use super::trace::{CARRIED, FINER, MAP, PANES, cast};
 use glam::{IVec2, Vec2, Vec3, Vec3Swizzles, ivec2, vec2};
 
 /// Lamps that are obeyed at once unless `Look::lamps` says otherwise.
@@ -18,8 +19,6 @@ const SAME: f32 = 1.5;
 const KEPT: f32 = 2.0;
 /// Seconds a lamp takes to come or go when more are near than are obeyed.
 const FADE: f32 = 0.35;
-/// Figures this near a lamp cast nothing: whoever carries it must not stand in its light.
-const CARRIED: f32 = 0.7;
 /// Tiles along a side of a `LampGrid` at most, the starts that takes in the table, and tiles a lamp is listed in at most.
 const TILES: usize = 32;
 pub const STARTS: usize = TILES * TILES + 1;

@@ -8,17 +8,21 @@ use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
 use glyphlight::film::Flight;
 use glyphlight::glam::{Quat, Vec2, Vec3, vec3};
+use glyphlight::human::{Detail, Garment, Human, Wear};
 use glyphlight::mesh::{Batch, Material};
 use glyphlight::miniquad::KeyCode;
 use glyphlight::physics::{Body, BodyId, BodyKind, Cloth, Physics, STEP, Shape};
 use glyphlight::rand::{Rng, noise};
 use glyphlight::renderer::Scene;
+use glyphlight::rig::{Place, Rig};
 use glyphlight::text::{self, Face};
 
 const FLIGHT: &str = "flight.txt";
 const MIDDLE: Vec2 = Vec2::new(64.0, 64.0);
 /// Frames before `--shot` saves: four seconds.
 const SHOT_FRAME: u64 = 240;
+/// Units a second.
+const WALK: f32 = 2.6;
 /// How far right of the middle the banner's posts stand.
 const BANNER_POSTS: [f32; 2] = [1.35, 3.0];
 
@@ -125,7 +129,12 @@ struct Demo {
     ground: Batch,
     walker: BodyId,
     facing: Vec2,
+    /// Seconds into the walk, counted by the way covered.
     stride: f32,
+    walking: bool,
+    figure: Rig,
+    /// Units a second that the walk is made for.
+    pace: f32,
     things: Vec<Thing>,
     banner: BodyId,
     /// Seconds gone by, for the gusts.
@@ -151,12 +160,25 @@ impl Demo {
             ..Default::default()
         });
         let banner = hang_banner(&mut physics);
+        let wears = [
+            (Wear::Trousers, vec3(0.22, 0.24, 0.36)),
+            (Wear::Shirt, vec3(0.5, 0.42, 0.3)),
+            (Wear::Coat, vec3(0.6, 0.12, 0.08)),
+            (Wear::Belt, vec3(0.24, 0.15, 0.08)),
+            (Wear::Boots, vec3(0.24, 0.15, 0.08)),
+            (Wear::Hat, vec3(0.62, 0.46, 0.14)),
+        ];
+        let wears = wears.map(|(kind, color)| Garment::new(kind, color)).into();
+        let human = Human { wears, detail: Detail::Close, ..Default::default() };
         let mut demo = Self {
             physics,
             ground,
             walker,
             facing: RIGHT,
             stride: 0.0,
+            walking: false,
+            figure: human.rig(),
+            pace: human.speeds()[0],
             things: Vec::new(),
             banner,
             clock: 0.0,
@@ -195,15 +217,16 @@ impl Demo {
         let walk = (RIGHT * steer.x + AWAY * steer.y).normalize_or_zero();
         if walk != Vec2::ZERO {
             self.facing = walk;
-            self.stride += dt * 9.0;
+            self.stride += dt * WALK / self.pace;
         }
+        self.walking = walk != Vec2::ZERO;
         // Gusts from behind the wall: cloth hardly flutters in a steady wind.
         self.clock += dt;
         let gust = 2.0 + 1.6 * (self.clock * 2.3).sin();
         self.physics.wind = (RIGHT * (self.clock * 1.3).sin() * 1.5 - AWAY * gust).extend(0.0);
         // Not yet on the first frames: the world is only seen by queries once it has stepped.
         self.physics.step(dt);
-        self.physics.move_character(self.walker, (walk * 2.6).extend(-4.0) * dt, dt);
+        self.physics.move_character(self.walker, (walk * WALK).extend(-4.0) * dt, dt);
     }
 
     fn pose(&self, id: BodyId) -> Option<(Vec3, Quat)> {
@@ -251,26 +274,12 @@ impl Demo {
             }
         }
         shadow(self.walker_at(), 0.42);
-        // The walker: legs, a red coat, arms and a head.
-        let foot = self.walker_at() - Vec3::Z * 0.9;
-        let ahead = self.facing.extend(0.0);
-        let side = self.facing.perp().extend(0.0);
-        let coat = vec3(0.85, 0.16, 0.10);
-        let skin = vec3(0.85, 0.62, 0.45);
-        for way in [-1.0, 1.0] {
-            let swing = ahead * (self.stride.sin() * way * 0.35);
-            let hip = foot + side * way * 0.14 + Vec3::Z * 0.8;
-            b.tube(&[(hip, 0.13), (foot + side * way * 0.17 + swing, 0.09)], vec3(0.22, 0.24, 0.36), Material::Cloth);
-            let shoulder = foot + side * way * 0.3 + Vec3::Z * 1.38;
-            b.tube(
-                &[(shoulder, 0.1), (shoulder + side * way * 0.14 - swing * 0.6 - Vec3::Z * 0.55, 0.07)],
-                coat,
-                Material::Cloth,
-            );
-        }
-        b.tube(&[(foot + Vec3::Z * 0.75, 0.24), (foot + Vec3::Z * 1.42, 0.3)], coat, Material::Cloth);
-        b.blob(foot + Vec3::Z * 1.7, vec3(0.2, 0.2, 0.23), 0.0, skin, Material::Flesh);
-        b.blob(foot + Vec3::Z * 1.86 - ahead * 0.04, vec3(0.23, 0.23, 0.15), 0.0, vec3(0.9, 0.7, 0.2), Material::Cloth);
+        // The walker, and in his hand the lantern.
+        let clip = self.figure.clip(if self.walking { "walk" } else { "idle" }).unwrap();
+        let pose = self.figure.sample(clip, if self.walking { self.stride } else { self.clock }, true);
+        let yaw = self.facing.to_angle() + std::f32::consts::FRAC_PI_2;
+        let place = Place { pos: self.walker_at() - Vec3::Z * 0.9, yaw, scale: 1.0 };
+        self.figure.draw(&pose, &place, b);
         b.blob(self.lantern(), Vec3::splat(0.11), 0.0, vec3(1.0, 0.72, 0.3), Material::Glow);
     }
 
@@ -354,13 +363,10 @@ impl Demo {
         Scene {
             camera,
             time,
-            player: self.walker_at() - Vec3::Z * 0.9,
             lantern: (self.lantern(), 9.0),
             moonlight: 1.1,
-            dread: 0.0,
-            memory: 0.0,
             cut_away: 1.0,
-            cut: 0,
+            ..app.scene(self.walker_at() - Vec3::Z * 0.9)
         }
     }
 }

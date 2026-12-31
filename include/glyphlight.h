@@ -31,6 +31,10 @@ enum GlyMaterial
   GLY_MATERIAL_PAPER,
   // Seen through, and lets every light through in its own colour, darker where that is dark.
   GLY_MATERIAL_GLASS,
+  // Mirrors the lantern and the lamps in its own colour: blades, armour, buckles.
+  GLY_MATERIAL_METAL,
+  // Hard and slippery to look at: it mirrors them white, and the sky a little.
+  GLY_MATERIAL_ICE,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -522,6 +526,74 @@ typedef uint32_t GlyTie;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// From the skin outward: each lies over all that come before it.
+enum GlyWear
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  // Trunks.
+  GLY_WEAR_UNDER,
+  GLY_WEAR_TROUSERS,
+  GLY_WEAR_SHORTS,
+  GLY_WEAR_SHIRT,
+  GLY_WEAR_DRESS,
+  GLY_WEAR_SKIRT,
+  // Straps over the shoulders.
+  GLY_WEAR_SUSPENDERS,
+  GLY_WEAR_BOOTS,
+  GLY_WEAR_GLOVES,
+  GLY_WEAR_VEST,
+  GLY_WEAR_ARMOUR,
+  // To the knee, with sleeves.
+  GLY_WEAR_COAT,
+  // To the ankle, with sleeves.
+  GLY_WEAR_ROBE,
+  GLY_WEAR_BELT,
+  // Down the back only. One that blows in the wind is a cloth of `physics`.
+  GLY_WEAR_CLOAK,
+  // With a brim.
+  GLY_WEAR_HAT,
+  GLY_WEAR_HELMET,
+  GLY_WEAR_HOOD,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyWear GlyWear;
+#else
+typedef uint32_t GlyWear;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+// How a hand is held, see `hand`.
+enum GlyGrip
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  GLY_GRIP_OPEN,
+  GLY_GRIP_RELAXED,
+  GLY_GRIP_FIST,
+  GLY_GRIP_HALF_FIST,
+  // Round a handle.
+  GLY_GRIP_HOLD,
+  GLY_GRIP_PINCH,
+  GLY_GRIP_POINT,
+  GLY_GRIP_VICTORY,
+  GLY_GRIP_CUP,
+  // Flat, bent back at the wrist.
+  GLY_GRIP_PUSH,
+  GLY_GRIP_REACH,
+  GLY_GRIP_CLAW,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyGrip GlyGrip;
+#else
+typedef uint32_t GlyGrip;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // What the caller's function is given each frame.
 typedef struct GlyApp GlyApp;
 
@@ -706,6 +778,21 @@ typedef struct GlyWeather {
   struct GlyVec2 wind;
 } GlyWeather;
 
+// What lies on the ground somewhere, for `gly_underfoot`. All but `open` are 0 to 1.
+typedef struct GlyUnderfoot {
+  // 1 under the open sky, else 0, and then all the rest is 0 too.
+  uint32_t open;
+  // How much rain and snow is falling here.
+  float rain;
+  float snow;
+  // How wet the ground is.
+  float wet;
+  // How deep in a puddle this is: from 0.2 on a step splashes.
+  float puddle;
+  // How far snow covers it.
+  float white;
+} GlyUnderfoot;
+
 // A light besides the lantern.
 typedef struct GlyLamp {
   struct GlyVec3 at;
@@ -763,6 +850,14 @@ typedef struct GlyUiStyle {
   // Text of the focused one, and the caret. Starts at (1.0, 0.9, 0.6).
   struct GlyVec3 lit;
 } GlyUiStyle;
+
+// A rotation. All zeros is not one; no rotation is w = 1.
+typedef struct GlyQuat {
+  float x;
+  float y;
+  float z;
+  float w;
+} GlyQuat;
 
 // One corner of a mesh. `material` is a `GlyMaterial`.
 typedef struct GlyVertex {
@@ -895,14 +990,6 @@ typedef struct GlyHairStyle {
   // Strands to a lock, 1 to 64.
   uint32_t strands;
 } GlyHairStyle;
-
-// A rotation. All zeros is not one; no rotation is w = 1.
-typedef struct GlyQuat {
-  float x;
-  float y;
-  float z;
-  float w;
-} GlyQuat;
 
 // Something hair keeps out of.
 typedef struct GlyBall {
@@ -1069,6 +1156,26 @@ typedef struct GlySlot {
   int64_t time;
 } GlySlot;
 
+// Someone for `gly_human_new`. Start from `gly_human_default`.
+typedef struct GlyHuman {
+  // 0.8 to 2.4, which sets the proportions too: a grown man is 1.8, a child 1.25, a small one 0.9.
+  float height;
+  // How broad, 0.6 to 1.6, 1 usual.
+  float build;
+  struct GlyVec3 skin;
+  // 0 for close-ups, with fingers and a face, 1 usual, 2 far off. All have the same bones, so a pose fits each.
+  uint32_t detail;
+} GlyHuman;
+
+// Something a `GlyHuman` wears. What lies over what goes by the kind.
+typedef struct GlyGarment {
+  // A `GlyWear`.
+  uint32_t kind;
+  // A `GlyMaterial`.
+  uint32_t material;
+  struct GlyVec3 color;
+} GlyGarment;
+
 // Where a bone is in its parent: scaled, then turned, then moved.
 typedef struct GlyTransform {
   struct GlyVec3 position;
@@ -1222,6 +1329,27 @@ bool gly_set_sky(struct GlyApp *app,
 
 // Sets the weather from now on. False, and nothing changed, on bad input.
 bool gly_set_weather(struct GlyApp *app, const struct GlyWeather *settings);
+
+// Sets the puddles on ground under the open sky from now on: `density`, 0 to 1, is how much of it can hold one, and
+// `filled`, 0 to 1, how full they are, which `gly_settle` then raises and lowers. With `on` false, as at the start,
+// they go by `GlyWeather::wet` alone. False, and nothing changed, on bad input.
+bool gly_set_puddles(struct GlyApp *app,
+                     bool on,
+                     float density,
+                     float filled);
+
+// Lets `dt` seconds, 0 to a million, of the weather pass over the ground: rain wets it and fills the puddles of
+// `gly_set_puddles`, snow comes to lie, and once neither falls it dries and melts. Once a frame; more seconds than have
+// passed have it quicker. Writes how full the puddles are now to `filled`, which may be NULL. False on bad input.
+bool gly_settle(struct GlyApp *app,
+                float dt,
+                float *filled);
+
+// Writes what the weather has made of the ground at `at`: whether a step there splashes, or treads in snow. False on
+// bad input.
+bool gly_underfoot(struct GlyApp *app,
+                   struct GlyVec3 at,
+                   struct GlyUnderfoot *out);
 
 // Turns on bounced light in large spaces from now on: a closed hall or cave is dark away from its lamps and
 // openings, and the great light bounces off what it falls on. Off at the start. False, and nothing changed, on bad
@@ -1432,6 +1560,19 @@ bool gly_batch_set_fine(struct GlyBatch *batch,
 // Adds a copy of all of `other` to `batch`. False on null, or if both are one batch.
 bool gly_batch_append(struct GlyBatch *batch, const struct GlyBatch *other);
 
+// `gly_batch_append`, with all but water and coats turned and then moved from where it was modelled: a thing made once, put down anywhere or, with `gly_pose_bone_at`, into a hand. False on bad input.
+bool gly_batch_put(struct GlyBatch *batch,
+                   const struct GlyBatch *other,
+                   struct GlyVec3 position,
+                   struct GlyQuat rotation);
+
+// Begins a figure standing at `at`: what is added to `batch` from here on has characters of its own that go along with
+// it, so that they do not flicker as it moves: its body, hair, coat and what it holds. NULL ends it, as does the next
+// one, or clearing the batch. `gly_pose_draw` does this by itself for the body alone. Only the layer of actors heeds
+// it. False on bad input.
+bool gly_batch_figure(struct GlyBatch *batch,
+                      const struct GlyVec3 *at);
+
 // Adds triangles. `indices` count into `vertices`, three to a triangle. All is copied. False, and nothing added, on
 // bad input.
 bool gly_batch_mesh(struct GlyBatch *batch,
@@ -1636,6 +1777,11 @@ struct GlyHairStyle gly_hair_style_default(void);
 
 // Changes how hair looks and hangs. False, and nothing changed, on bad input.
 bool gly_hair_set_style(struct GlyHair *hair, const struct GlyHairStyle *style);
+
+// How many times a second, 0 to 240, hair swings on, carried along stiffly with the head in between: give it the rate of
+// its figure's `gly_rig_set_rate`, or it flickers. 0, as hair begins, is at every step. False on bad input.
+bool gly_hair_set_rate(struct GlyHair *hair,
+                       float rate);
 
 // Lets `dt` seconds pass, with the head now at `position` and turned by `rotation`. The hair stays out of the `n` `balls`:
 // give it the head itself and the shoulders. A jump farther than its own length puts it down there at rest. The wind is
@@ -2073,6 +2219,29 @@ struct GlyRig *gly_rig_new(void);
 // Frees a rig. NULL does nothing. Its poses stay yours to free.
 void gly_rig_free(struct GlyRig *rig);
 
+// How many times a second, 0 to 240, `gly_pose_sample` takes a new pose of this rig, so that a figure keeps its
+// characters in between: 12 is lively and calm. 0, as a rig begins, is every frame. False on bad input.
+bool gly_rig_set_rate(struct GlyRig *rig,
+                      float rate);
+
+// Someone 1.8 tall, bare, of the usual detail.
+struct GlyHuman gly_human_default(void);
+
+// A rig of someone in `n` garments, at most 32, with a skeleton down to the fingers and the clips `idle`, `walk`,
+// `run`, `sneak`, `push`, `carry`, `crouch`, `sit` and `block`, which go round, and `jump`, `pick_up`, `attack`, `hit`
+// and `die`, which do not. It faces -y, and its rate is 12. Things hang on the bones `grip.L`, `grip.R`, `back`,
+// `belt.L`, `belt.R` and `head.top`; hair grows round `head.middle`, see `gly_human_measures`. NULL on bad input.
+struct GlyRig *gly_human_new(const struct GlyHuman *who,
+                             const struct GlyGarment *wears,
+                             size_t n);
+
+// Writes the radii of someone's head, for `gly_hair_cut`, and the speeds in units a second that their clips `walk` and
+// `run` are made for: play these faster or slower by how fast they really go. Each may be NULL. False on bad input.
+bool gly_human_measures(const struct GlyHuman *who,
+                        struct GlyVec3 *head,
+                        float *walk,
+                        float *run);
+
 // Adds a bone under the bone `parent`, or under none if it is -1, and gives its index; -1 on bad input. Poses made
 // before no longer fit the rig.
 int32_t gly_rig_add_bone(struct GlyRig *rig,
@@ -2128,6 +2297,18 @@ bool gly_pose_set(struct GlyPose *pose,
                   const struct GlyRig *rig,
                   uint32_t bone,
                   struct GlyTransform to);
+
+// Gives a hand of a rig of `gly_human_new`, the left one (0) or the right (1), the shape of a `GlyGrip`. False on bad
+// input.
+bool gly_pose_hand(struct GlyPose *pose,
+                   const struct GlyRig *rig,
+                   uint32_t side,
+                   uint32_t grip);
+
+// Turns back every joint of someone made by `gly_human_new` that `gly_pose_set` or `gly_pose_reach` has bent further
+// than it goes. False on bad input.
+bool gly_pose_hold(struct GlyPose *pose,
+                   const struct GlyRig *rig);
 
 // Two bone IK: turns the parent and grandparent of the bone `end` so that it comes to `target`, the middle joint bent
 // towards `pole`, both points in the world. False on bad input, or if the bone has no such two above it.

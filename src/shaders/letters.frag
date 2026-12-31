@@ -8,9 +8,6 @@ uniform sampler2D tex2; // letters by shape, see `renderer::shapes`
 uniform sampler2D tex3; // solid depth
 uniform sampler2D tex4; // the world's colour, one texel to a character
 
-// Row of `mesh::Material`.
-const float WATER = 2.0;
-
 // Mean of the 2x2 texels round a point given in texels from the corner of the grid.
 vec4 tap(vec2 at) {
     return texture(tex1, at / vec2(textureSize(tex1, 0)));
@@ -24,6 +21,17 @@ float peak(vec3 c) {
 bool solid_at(ivec2 p) {
     vec4 c = texelFetch(tex1, p, 0);
     return c.a > 0.0 && peak(c.rgb) > 0.0;
+}
+
+// The mark `solid.frag` left in a cell's alpha, or 0.
+float marked(ivec2 first) {
+    for (int i = 0; i < int(TEXELS.x * TEXELS.y); i++) {
+        ivec2 p = first + ivec2(i % int(TEXELS.x), i / int(TEXELS.x));
+        if (!solid_at(p)) continue;
+        float a = floor(texelFetch(tex1, p, 0).a * 255.0 + 0.5), row = floor(a / 15.9375 + 0.5);
+        return a - floor(row * 15.9375 + 0.5);
+    }
+    return 0.0;
 }
 
 // The nearest depth of the figure in a cell (of its shadow, if nothing else is there), and in `cover`
@@ -169,7 +177,15 @@ void main() {
         key[i / 3] += level << (2 * (i % 3));
     }
     // One of the letters that fit, the same one every frame.
-    float letter = floor(texelFetch(tex2, key, 0)[int(hash(cell + u_grid.xy) * 4.0) & 3] * 255.0 + 0.5);
+    int pick = int(hash(cell + u_grid.xy) * 4.0) & 3;
+    float mark = mirror ? 0.0 : marked(ivec2(from * TEXELS));
+    if (mark != 0.0) {
+        // On a figure with characters of its own (`renderer::Pins`) the same one wherever it goes.
+        vec2 id = cell + u_grid.xy;
+        int at = int(mod(id.x + 3.0 * id.y - (mark < 0.0 ? mark + 3.0 : mark + 2.0), 7.0));
+        pick = int[7](0, 2, 1, 3, 0, 3, 1)[at];
+    }
+    float letter = floor(texelFetch(tex2, key, 0)[pick] * 255.0 + 0.5);
 
     vec2 in_cell = fract(at);
     vec2 slot = vec2(mod(letter, 16.0), floor(letter / 16.0));

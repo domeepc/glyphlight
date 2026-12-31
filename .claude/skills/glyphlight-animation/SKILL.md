@@ -11,6 +11,8 @@ description: >
 
 # Animating figures in Glyphlight
 
+No Blender needed for people: `human::Human` gives a dressed rig with 14 clips (skill `glyphlight-assets`).
+
 A `Rig` is a skeleton with solids and clips, a `Pose` one local `Transform` for each bone, a `Place` where the
 figure stands. Each frame: sample, blend, correct by IK, draw into `app.layers.actors`.
 
@@ -29,6 +31,20 @@ figure stands. Each frame: sample, blend, correct by IK, draw into `app.layers.a
 
 To try a new export without a restart, watch the file with `reload::Watch` and load it with `reload::replace`
 (guide: "Reloading files while the game runs"; `examples/reload.rs`).
+
+## No flicker
+
+A figure's characters are picked and laid relative to where it stands, so they travel with it. That holds for what is drawn
+as one figure, and between poses only while the pose stays the same:
+
+- **`rig.rate = 12.0`** takes 12 poses a second in `sample` (a `Human` has it set). The figure still moves smoothly over
+  the ground; its limbs step, as in drawn animation, and its characters stand still in between. 8 is stiff, 24 busy, 0 every
+  frame.
+- **One `figure` for all of someone**: `actors.figure(place.pos, |b| { rig.draw(..); hair.draw(..); b.put(sword, ..) })`.
+  What is drawn outside flickers against the body. Give it the feet, not the middle, and the same point every frame.
+- **Only `layers.actors`** does this. `close` and `still` are for what does not walk.
+- A `reach` or a turned bone after `sample` moves every frame again: change its target at the same rate, or only when the
+  change is worth seeing.
 
 ## Patterns
 
@@ -114,7 +130,7 @@ For crowds call `rig.draw_instanced` in place of `rig.draw`: the same picture, b
 the solids of `rig.draw`. A game with its own skinning keeps a `mesh::Model` and calls `Batch::instance`.
 
 An animal's fur or scales is a `hair::Coat`: `Coat::new` once on what the rig draws at rest, `coat.grow_instanced` on
-what `rig.draw` adds each frame, one coat per limb. `Batch::fur` is for moss and pelts. `hair::Hair` is stepped each frame at the head: `Hair::cut` with a `Cut` for people, `Hair::beard` beside it for a beard, `Hair::new` for manes and tails (guide:
+what `rig.draw` adds each frame, one coat per limb. `Batch::fur` is for moss and pelts. `hair::Hair` is stepped each frame at the head, with `hair.rate = rig.rate` so that it does not flicker: `Hair::cut` with a `Cut` for people, `Hair::beard` beside it for a beard, `Hair::new` for manes and tails (guide:
 "Fur and hair"; `--example fur`).
 
 ## Gotchas
@@ -125,14 +141,16 @@ what `rig.draw` adds each frame, one coat per limb. `Batch::fur` is for moss and
 - **Joints pinch or differ from Blender** → Preserve Volume, or over 4 influences → turn off, limit to 4.
 - **Knee bends backwards** → the pole is behind the figure → give a point ahead of it.
 - **A hitch each loop** → the last key is not the first pose → key it again; a load error says what to export.
+- **A figure shimmers as it walks** → no `rate`, or parts drawn outside `figure` → see "No flicker".
+- **A joint bends the wrong way after `reach`** → `rig.hold(&mut pose)`, for a `Human` or a rig with `limits` of its own.
 - **All figures lose their shadows** → more than 200,000 triangles in `actors` → fewer or simpler figures.
 - **A cape goes through the body** → cloth does not collide with the rig → hold it further out.
 
 ## Related skills
 
-`glyphlight-game`, `glyphlight-physics`, `glyphlight-visuals`, `glyphlight-engine`; if installed, `game-feel`.
+`glyphlight-assets`, `glyphlight-game`, `glyphlight-physics`, `glyphlight-visuals`, `glyphlight-engine`; if installed, `game-feel`.
 
 ## Version notes
 
-Last verified 2026-12-28, glyphlight 0.3.0. No state machine, root motion, retargeting, animation events,
+Last verified 2026-12-31, glyphlight 0.8.0. No state machine, root motion, retargeting, animation events,
 morph targets or textures.

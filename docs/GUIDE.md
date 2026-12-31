@@ -1,19 +1,13 @@
 # Guide
 
-How to make a game with Glyphlight in Rust. The ideas are the same from C; the names there are in [C_API.md](C_API.md).
+How to make a game with Glyphlight in Rust. To put it into a project, with the build settings worth copying, see
+[Use it](../README.md#use-it) in the README. The ideas are the same from C; the names there are in [C_API.md](C_API.md).
 `cargo doc --open` has every function.
 
 ## A whole program
 
 ```rust,no_run
-use glyphlight::app::{self, Config};
-use glyphlight::camera::Camera;
-use glyphlight::glam::{Quat, Vec2, Vec3, vec2, vec3};
-use glyphlight::mesh::{Batch, Material};
-use glyphlight::miniquad::KeyCode;
-use glyphlight::physics::{Body, Physics, Shape};
-use glyphlight::renderer::Scene;
-use glyphlight::text::{self, Face};
+use glyphlight::prelude::*;
 
 fn main() -> Result<(), &'static str> {
     let middle = vec3(64.0, 64.0, 0.0);
@@ -27,7 +21,6 @@ fn main() -> Result<(), &'static str> {
     let ball = physics.add(&Body {
         shape: Shape::Ball(0.6),
         position: middle + Vec3::Z * 6.0,
-        rotation: Quat::IDENTITY,
         restitution: 0.6,
         ..Default::default()
     });
@@ -57,15 +50,10 @@ fn main() -> Result<(), &'static str> {
             "Space: jump",
         );
         Scene {
+            // Else on the ball.
             camera: Camera { target: middle, screen: app.screen, zoom: 1.0, turn: 0.0 },
-            time: app.time,
-            player: at,
             lantern: (middle + vec3(1.5, -1.5, 1.5), 9.0),
-            moonlight: 1.0,
-            dread: 0.0,
-            memory: 0.0,
-            cut_away: 0.0,
-            cut: 0,
+            ..app.scene(at)
         }
     })
 }
@@ -74,7 +62,8 @@ fn main() -> Result<(), &'static str> {
 ## The frame
 
 `app::run` opens the window and calls your function once a frame. You fill `app.layers`, which are empty each time, and
-return a `Scene`: where the camera is, where the lantern is, how bright the moon is. When the window closes, your
+return a `Scene`: where the camera is, where the lantern is, how bright the moon is. `app.scene(player)` is a plain one to
+change from. When the window closes, your
 function is called a last time with `app.closing` set. [Save the game](#saving) there; nothing is drawn.
 
 Units: z is up, 1 is about a metre, angles are in radians and colours go from 0 to 1. `camera::RIGHT` and
@@ -90,7 +79,7 @@ A `Batch` holds shapes: `tube`, `blob`, `block`, `sheet`, `glyph`, `puff`, `wate
 | `Renderer::add`, `remove` | The same, a chunk at a time, for a world too large to load at once (below) |
 | `Renderer::fade` | How much of one of those chunks is drawn, 0 to 1. Its light is still traced, so a room without its roof stays dark |
 | `Camera::turn` | Radians the view is turned about the vertical; `Camera::right()` and `away()` are the screen's directions on the ground. The world and its moon stay put |
-| `layers.actors` | Figures and whatever moves. `Scene::player` pins their characters, so that they do not flicker |
+| `layers.actors` | Figures and whatever moves. Draw each inside `Batch::figure`, and its characters go along with it and do not flicker (`Rig::draw` does so by itself); all else here goes by `Scene::player` |
 | `layers.still` | Things that lie still but may go, such as an item to pick up |
 | `layers.close` | Large pictures near the eye, such as a face |
 | `layers.ui` | Text and marks on the screen, in window pixels with y up; `ui::Ui` draws its menus here ("Menus") |
@@ -173,6 +162,8 @@ well past the window's edge, here three each way: their light is traced over the
 chunk added in view is seen to settle. Anything may stand up to about 61 units high. `load_world` makes the world whole
 again.
 
+A world loaded whole must lie between 0 and 1024 in x and y. One added chunk by chunk may reach from -5000 to 5000.
+
 ## Light and the look
 
 The lantern is `Scene::lantern`: a place and how far it reaches; 0 is out. Rays are traced on another thread and shown
@@ -231,9 +222,18 @@ read like ink on paper. Move `toward` a little each frame: the shadows are trace
 fraction of a second behind. A leap of more than five degrees is traced at once, which costs a frame or two.
 
 `Look::weather` is all 0 to begin with. `rain` and `snow` are how much falls; neither falls through a roof. `wet`
-darkens what lies under the sky and lets it shine, `white` lays snow on what looks up, and both are the game's to raise
-and lower over time. `wind` is the way it blows over the ground, its length the strength (1 is hard): it bends what
+darkens what lies under the sky and lets it shine, and `white` lays snow on what looks up. `Look::settle(app.dt)`, called
+each frame, raises and lowers both by what falls. `wind` is the way it blows over the ground, its length the strength (1 is hard): it bends what
 bends, slants rain and snow, and carries clouds and mist. For lightning, brighten `sky` for a moment.
+
+`Look::puddles` (`gly_set_puddles`) says how much of the open ground can hold a puddle, `density`, and how full they are,
+`filled`: each grows from its deepest place outward, and `settle` fills them in about three minutes of full rain and dries
+them in six. While it is `None` they go by `wet` alone. `app.renderer.underfoot(at)` (`gly_underfoot`) tells the game
+what lies at a point: how deep in a puddle it is, how far snow covers it, how wet it is, how hard it rains there, and whether
+a roof is over it. Splash, slip, crunch and leave prints by that.
+
+![A village in the rain, with puddles before the houses and a fire](rain.png)
+![The same village under snow](snow.png)
 
 ### Plants and wind
 
@@ -496,6 +496,8 @@ the colours.
   should leave the keys, the pad and the mouse alone; they are set by `begin`, so they go stale if it is not called.
 - The mouse is tested against what was drawn last frame, and a page takes input from the frame after it appears.
 - Characters that are not printable ASCII show as `?`.
+- There is one gamepad, `app.pad`: a stick, the D-pad and six buttons. On Windows it must speak XInput, as Xbox's do. No
+  real pad has been tried on macOS and Windows yet.
 - For a modal page draw only its panel: what is not drawn cannot be pressed.
 
 ## Camera flights
@@ -612,7 +614,8 @@ hair.draw(&mut app.layers.actors, dark_red, red, Material::Cloth);
 ```
 
 `Hair` hangs, swings as the head moves and blows in the wind. A mane is a row of roots, a tail a few at one place.
-`stiffness`, `curl`, `thick`, `spread` and `strands` are its fields. Over a coat, add the fur's length to the balls.
+`stiffness`, `curl`, `thick`, `spread` and `strands` are its fields. On a figure with a `Rig::rate`, as every `Human`,
+set `hair.rate = rig.rate`, or the hair flickers while the body holds its pose. Over a coat, add the fur's length to the balls.
 
 Such hair grows straight out of its roots, as a mane does, and then falls. For a person take a `Cut`: it lies along the
 head from the crown or the parting, hangs only from where the head is widest, and keeps out of the head by itself.
@@ -797,6 +800,59 @@ the cape. A capsule does not turn with a figure's facing, so neither does a cape
 It comes to rest only in still air, and a steady wind gives little flutter: vary it. 16 by 16 points is a good size;
 32 by 32 lying on things can take several milliseconds a step, and stretches more when it moves fast.
 
+## People
+
+`human::Human` makes a dressed person in code: no file, no modelling.
+
+![Ten people from a soldier to a small child](people.png)
+
+```rust
+# use glyphlight::prelude::*;
+# fn made() -> Rig {
+let mother = Human {
+    height: 1.68,                    // below 1.8 the head is larger and the legs shorter: a child is 1.25
+    wears: vec![Garment::new(Wear::Dress, vec3(0.2, 0.32, 0.16)), Garment::new(Wear::Boots, vec3(0.3, 0.2, 0.1))],
+    ..Default::default()
+};
+let mut hair = Hair::cut(mother.head(), Vec3::NEG_Y, &glyphlight::hair::CUTS[0].1, 90);
+let rig = mother.rig();
+hair.rate = rig.rate;                // both change at once, so that no letter flickers in between
+let [walk, _run] = mother.speeds();  // units a second its clips are made for
+# let _ = (hair, walk);
+# rig
+# }
+```
+
+The rig is one like any other ("Animation"). It has the clips `idle`, `walk`, `run`, `sneak`, `push`, `carry`, `crouch`, `sit`
+and `block`, which go round, and `jump`, `pick_up`, `attack`, `hit` and `die`, which do not; bones down to the fingers, the
+same for everyone, so that a pose fits all; and places to hang things on: `grip.L`, `grip.R`, `back`, `belt.L`, `belt.R` and
+`head.top`. `head.middle` is where hair is stepped and drawn.
+
+![Fourteen figures, each in another clip](clips.png)
+
+- `human::hand(&rig, &mut pose, Side::Right, Grip::Hold)` shapes a hand in one of twelve ways, seen with `Detail::Close`.
+- `rig.hold(&mut pose)` turns back joints that `reach` or the game bent too far.
+- `Detail::Far` has 750 triangles, `Usual` 1700, `Close` 4300. The view has no perspective: choose by
+  `camera.pixels_per_unit()`, and leave out whom `camera.sees` does not see.
+- Put a thing into a hand, and keep both free of flicker, by drawing them as one figure:
+
+```rust
+# use glyphlight::prelude::*;
+# fn draw(b: &mut Batch, rig: &Rig, pose: &Pose, place: &Place, sword: &Batch) {
+b.figure(place.pos, |b| {
+    rig.draw(pose, place, b);
+    b.put(sword, rig.bone_at(pose, place, rig.bone("grip.R").unwrap()));
+});
+# }
+```
+
+`examples/gallery` has these people, ten animals from one skeleton, monsters, and some thirty things to hold, carry and build
+with, each a function to copy into a game.
+
+![Ten animals](animals.png)
+![Six monsters](monsters.png)
+![Things from a stool to a house](things.png)
+
 ## Animation
 
 `glyphlight::rig` moves a skeleton and models it into a batch each frame: clips, crossfades and two bone IK, skinned on
@@ -821,6 +877,9 @@ fn walker(app: &mut App, rig: &Rig, at: Vec3, velocity: Vec3, time: &mut f32, mo
     rig.draw(&pose, &Place { pos: at, yaw, scale: 1.0 }, &mut app.layers.actors);
 }
 ```
+
+For figures whose characters stay still, set `rig.rate` to 12: `sample` then takes 12 poses a second, and the characters,
+which travel with the figure, change only with the pose. 0, as a rig begins, is every frame.
 
 Keep the yaw of the last movement while the figure stands, or it turns to face +x.
 
@@ -867,7 +926,8 @@ File, Export, glTF 2.0, with:
 - A mesh may follow an armature or be parented to a bone. Morph targets and a second set of joints are left out.
 - A figure faces -y at `yaw` 0, as it does from Blender's front view. One unit is one Blender unit.
 
-Figures throw shadows while `layers.actors` holds no more than 200,000 triangles, all of them together.
+Figures throw shadows while `layers.actors` holds no more than 200,000 triangles, all of them together. Past that, hair
+gives its shadows up first and the bodies keep theirs (before 0.8 all shadows went at once).
 `tools/figure.py` makes a small figure to start from (`tests/figure.glb`, walking at 1 unit a second).
 
 ## Finding a way
@@ -1044,7 +1104,7 @@ first and start afresh over it. `list` gives the slots, newest first; a damaged 
 - 64 MiB a save. Slot: 1 to 32 of `a-z 0-9 - _`. Game: 1 to 64 of `A-Z a-z 0-9 space - _`, no space at either end.
   Neither may be a Windows device name (`con`, `nul`, `com1`...). Others are refused, not altered. A title the player
   types, in any script, belongs in the game's own bytes.
-- The checksum finds accidents, not cheating. Bytes that pass are still to be parsed with care.
+- There is no cloud and no encryption. The checksum finds accidents, not cheating. Bytes that pass are still to be parsed with care.
 - The game name is the folder: pick one no other game has, and never change it. A folder given to `at` belongs to one
   game.
 - A save by a newer version of the game loads as any other: compare `version`, and do not write to that slot, or two

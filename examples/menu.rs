@@ -171,13 +171,9 @@ impl Game {
         Scene {
             camera,
             time: self.clock,
-            player: foot,
             lantern: (foot + vec3(0.6, -0.6, 1.0), 7.0),
             moonlight: self.moonlight,
-            dread: 0.0,
-            memory: 0.0,
-            cut_away: 0.0,
-            cut: 0,
+            ..app.scene(foot)
         }
     }
 }

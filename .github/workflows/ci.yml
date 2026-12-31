@@ -1,4 +1,5 @@
-# Checks Linux and Windows without a window, and on macOS also draws a frame to show that the shaders work there.
+# Checks Linux and Windows without a window, compares the light of card and processor with software drawing, and on macOS
+# also draws a frame to show that the shaders work there.
 name: CI
 on: [push, pull_request, workflow_dispatch]
 permissions:
@@ -25,6 +26,19 @@ jobs:
           g++ $flags -o target/demo-static target/debug/libglyphlight.a -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
       - name: Call the library from Python
         run: python3 examples/physics.py && python3 examples/net.py
+  light:
+    # The card's tracing and the processor's are written twice and must give the same picture; no other job compares them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install a screen and a graphics card made of software
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri libgl1 libglx-mesa0 libx11-6 libxi6 libxcursor1 libxkbcommon0
+      - run: xvfb-run -a -s "-screen 0 1280x1024x24" cargo test --locked --lib the_gpu_draws -- --ignored
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
   macos:
     runs-on: macos-latest
     steps:
@@ -64,7 +78,7 @@ jobs:
   # A new version in Cargo.toml on main goes to crates.io once all of the above has passed. crates.io trusts this file
   # by its name (crate settings, Trusted Publishing), so there is no token to keep.
   publish:
-    needs: [linux, macos, windows]
+    needs: [linux, light, macos, windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
