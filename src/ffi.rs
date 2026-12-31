@@ -2367,13 +2367,14 @@ pub unsafe extern "C" fn gly_coat_new_zoned(
     })
 }
 
-/// Writes the pelt `name` to `out`, for an animal `height` high at the back: "short", "medium", "long", "shaggy", "tufted",
-/// "soft" or "coarse". False, and nothing written, on any other name or bad input.
+/// Writes the pelt `name` to `out`, for an animal `height` high at the back, 0.04 to 100: "short", "medium", "long",
+/// "shaggy", "tufted", "soft" or "coarse". False, and nothing written, on any other name or bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_coat_named(name: *const c_char, height: f32, out: *mut GlyCoat) -> bool {
     done("gly_coat_named", || {
         let (name, out) = (unsafe { words(name) }?, unsafe { get_mut(out) }?);
-        let height = within(height, 0.01, 100.0, "an animal must be 0.01 to 100 high")?;
+        // Any smaller, and the density would be more than `fur_of` takes.
+        let height = within(height, 0.04, 100.0, "an animal must be 0.04 to 100 high")?;
         let pelt = hair::PELTS.iter().find(|p| p.0 == name).ok_or("no pelt of that name")?;
         *out = GlyCoat { fur: fur_out(pelt.1.sized(height)), clump: pelt.2, kind: 0 };
         Ok(())
@@ -4519,6 +4520,9 @@ mod tests {
             let mut coat = gly_coat_default();
             assert!(!gly_coat_named(c"bald".as_ptr(), 1.0, &mut coat));
             assert!(!gly_coat_named(c"long".as_ptr(), 0.0, &mut coat));
+            for (pelt, height) in [(c"soft", 0.04), (c"shaggy", 100.0)] {
+                assert!(gly_coat_named(pelt.as_ptr(), height, &mut coat) && fur_of(&coat.fur).is_ok());
+            }
             assert!(gly_coat_named(c"long".as_ptr(), 1.0, &mut coat) && coat.fur.length > 0.1);
             let zone = GlyZone { centre: UP, reach: 0.5, lie: ONE, length: 2.0 };
             let zoned = |z: GlyZone| gly_coat_new_zoned(b, 0, &coat, &z, 1);
