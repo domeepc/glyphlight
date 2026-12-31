@@ -222,6 +222,9 @@ ids are 64 bits wide.
 | | `gly_cut_default` | A haircut to start from (`GlyCut`) |
 | | `gly_cut_named` | One by name: "bob", "braid", "topknot" |
 | | `gly_hair_cut` | Hair cut and tied for a head, which lies along it |
+| | `gly_beard_default` | A beard to start from (`GlyBeard`) |
+| | `gly_beard_named` | One by name: "stubble", "goatee", "long" |
+| | `gly_hair_beard` | A beard for the same head, stepped, drawn and freed as hair is |
 | | `gly_hair_free` | Frees it |
 | | `gly_hair_style_default` | A style to start from |
 | | `gly_hair_set_style` | Sets how it looks and hangs |
@@ -417,8 +420,8 @@ Refused input includes:
 - a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
 - an emitter's `most` outside 1 to 5000, a life outside 0.01 to 600 seconds, or no characters
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
-- a haircut with a share outside 0 to 1, over 20 heads long or in more than 2000 locks, a head outside 0.01 to 100 a way,
-  a cut or pelt of no such name, more than 256 zones to a coat
+- a haircut or beard with a share outside 0 to 1, `aside` outside -1 to 1, `tails` outside 1 to 12, over 20 heads long or in more than 2000 locks, a head outside 0.01 to 100 a way,
+  a cut, beard or pelt of no such name, more than 256 zones to a coat
 - a coat of more than 200000 strands, scales or rows of scales over its triangles, and `gly_coat_grow` or
   `gly_coat_grow_instanced` on fewer triangles than it was planted on
 - in the menus: a `place` outside 0 to 1, `columns` outside 1 to 200, `cells` outside 1 to 64, `rows` outside 1 to

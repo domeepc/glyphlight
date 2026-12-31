@@ -1,7 +1,7 @@
 //! Fur and scales, grown from solids a batch already holds, and long hair that swings. All are thin solids of their
 //! own, so they are lit and written in characters like everything else.
-pub use crate::hairdo::{CUTS, Cut, Tie};
-use crate::hairdo::{Laid, Skull, lay};
+use crate::hairdo::{BEARDED, HAIRY, Laid, Skull, lay, lay_beard};
+pub use crate::hairdo::{BEARDS, Beard, CUTS, Cut, Tie};
 use crate::mesh::{Batch, Material, Vertex};
 use crate::rand::{Rng, noise};
 use glam::{IVec3, Quat, Vec2, Vec3, ivec3, vec2, vec3};
@@ -766,6 +766,10 @@ struct Lock {
     laid: Option<Laid>,
 }
 
+/// The rings of a `Hair::cap`, and the corners to each.
+const RINGS: usize = 6;
+const AROUND: usize = 24;
+
 /// Hair, a mane or a tail: locks that hang, swing and blow about, each drawn as a few strands. One belongs to one head,
 /// and is kept from frame to frame.
 pub struct Hair {
@@ -787,6 +791,8 @@ pub struct Hair {
     /// The head it was cut for, and the middles of its buns.
     skull: Option<Skull>,
     buns: Vec<(Vec3, f32)>,
+    /// What lies beneath its locks, by rings of `AROUND` and one, from the crown to the hairline.
+    cap: Vec<Vec3>,
 }
 
 impl Hair {
@@ -812,6 +818,7 @@ impl Hair {
             time: 0.0,
             skull: None,
             buns: Vec::new(),
+            cap: Vec::new(),
         }
     }
 
@@ -822,6 +829,31 @@ impl Hair {
         let skull = Skull::new(radii, face);
         let size = skull.size();
         let (laid, buns) = lay(skull, cut, locks);
+        Self {
+            stiffness: 0.3,
+            curl: cut.curl,
+            thick: size * 0.2,
+            buns,
+            cap: skull.cap(RINGS, AROUND, size * 0.05, cut.hairline),
+            ..Self::laid(skull, laid, HAIRY / locks.max(1) as f32, cut.length * 2.0 * radii.z)
+        }
+    }
+
+    /// A beard for the same head, in about `locks` locks: 60 will do. It is a `Hair` of its own beside the one on the
+    /// head, so it may have another colour: step and draw both.
+    pub fn beard(radii: Vec3, face: Vec3, beard: &Beard, locks: usize) -> Self {
+        let skull = Skull::new(radii, face);
+        let laid = lay_beard(skull, beard, locks);
+        Self {
+            stiffness: 0.4,
+            curl: beard.curl,
+            thick: skull.size() * 0.17,
+            ..Self::laid(skull, laid, BEARDED / locks.max(1) as f32, beard.length.max(beard.moustache) * 2.0 * radii.z)
+        }
+    }
+
+    /// Hair that lies on `skull`, each lock with `share` of a ball to cover.
+    fn laid(skull: Skull, laid: Vec<Laid>, share: f32, length: f32) -> Self {
         let lock = |laid: Laid| Lock {
             root: laid.path[0],
             out: skull.out(laid.path[0]),
@@ -830,16 +862,12 @@ impl Hair {
             laid: Some(laid),
         };
         Self {
-            stiffness: 0.3,
-            curl: cut.curl,
-            thick: size * 0.2,
             // As far as from one lock to the next, so that no skin shows between.
-            spread: size * (0.56 * 2.0 * TAU / locks.max(1) as f32).sqrt(),
+            spread: skull.size() * (share * 2.0 * TAU).sqrt(),
             strands: 5,
             locks: laid.into_iter().map(lock).collect(),
             skull: Some(skull),
-            buns,
-            ..Self::new(&[], cut.length * 2.0 * radii.z)
+            ..Self::new(&[], length)
         }
     }
 
@@ -918,18 +946,18 @@ impl Hair {
     /// In three layers: a cap down to the hairline, a broad dark strand to each lock for its body, and thin ones on that.
     fn draw_cut(&self, b: &mut Batch, skull: &Skull, root: Vec3, tip: Vec3, material: Material) {
         let Some((middle, turn)) = self.head else { return };
-        const RINGS: usize = 6;
-        const AROUND: usize = 24;
         let size = skull.size();
         let base = b.vertices.len();
         let shaded = if self.locks.is_empty() { root } else { root * 0.7 }.max(Vec3::splat(0.004));
-        b.vertices.extend(skull.cap(RINGS, AROUND, size * 0.05).into_iter().map(|p| Vertex {
+        b.vertices.extend(self.cap.iter().map(|&p| Vertex {
             pos: middle + turn * p,
             normal: turn * (p / (skull.radii * skull.radii)).normalize_or(Vec3::Z),
             color: shaded,
             material: material as u8 as f32,
         }));
-        b.stitch(base, RINGS + 1, AROUND + 1);
+        if !self.cap.is_empty() {
+            b.stitch(base, RINGS + 1, AROUND + 1);
+        }
         for &(at, radius) in &self.buns {
             b.blob(middle + turn * at, Vec3::splat(radius), 0.0, shaded, material);
         }
@@ -955,7 +983,13 @@ impl Hair {
                 let (k, part) = ((t * last) as usize, (t * last).fract());
                 let next = (k + 1).min(at.len() - 1);
                 let p = at[k].lerp(at[next], part);
-                let out = if on_head { skull.out(p) } else { (p - laid.middle).normalize_or(Vec3::Z) };
+                let out = if laid.stands {
+                    lock.out.any_orthonormal_vector()
+                } else if on_head {
+                    skull.out(p)
+                } else {
+                    (p - laid.middle).normalize_or(Vec3::Z)
+                };
                 let dir = (at[next] - at[next - 1]).normalize_or(Vec3::NEG_Z);
                 let side = dir.cross(out).try_normalize().unwrap_or_else(|| dir.any_orthonormal_vector());
                 (p, out, side)
@@ -1217,6 +1251,20 @@ mod tests {
         let mut again = Batch::default();
         hair.draw(&mut again, Vec3::ONE, Vec3::ONE, Material::Cloth);
         assert!(b.vertices.iter().zip(&again.vertices).all(|(a, b)| a.pos == b.pos));
+    }
+
+    #[test]
+    fn a_beard_and_hair_that_stands_draw_whole() {
+        let radii = vec3(0.16, 0.16, 0.2);
+        let all = BEARDS.iter().map(|b| Hair::beard(radii, Vec3::X, &b.1, 60));
+        for mut hair in all.chain(CUTS.iter().map(|c| Hair::cut(radii, Vec3::X, &c.1, 60))) {
+            let mut b = Batch::default();
+            for _ in 0..30 {
+                hair.step(0.02, Vec3::Z, Quat::IDENTITY, Vec3::Y * 5.0, &[]);
+            }
+            hair.draw(&mut b, Vec3::ONE, Vec3::ONE, Material::Cloth);
+            assert!(!b.indices.is_empty() && b.vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_normalized()));
+        }
     }
 
     #[test]
