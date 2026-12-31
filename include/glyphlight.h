@@ -1523,8 +1523,8 @@ struct GlyCoatState *gly_coat_new_zoned(const struct GlyBatch *batch,
                                         const struct GlyZone *zones,
                                         size_t n);
 
-// Writes the pelt `name` to `out`, for an animal `height` high at the back: "short", "medium", "long", "shaggy", "tufted",
-// "soft" or "coarse". False, and nothing written, on any other name or bad input.
+// Writes the pelt `name` to `out`, for an animal `height` high at the back, 0.04 to 100: "short", "medium", "long",
+// "shaggy", "tufted", "soft" or "coarse". False, and nothing written, on any other name or bad input.
 bool gly_coat_named(const char *name,
                     float height,
                     struct GlyCoat *out);
