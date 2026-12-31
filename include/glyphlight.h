@@ -513,8 +513,6 @@ enum GlyTie
   GLY_TIE_TAIL,
   GLY_TIE_BUN,
   GLY_TIE_BRAID,
-  // One behind each ear.
-  GLY_TIE_BRAIDS,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -846,11 +844,44 @@ typedef struct GlyCut {
   float curl;
   // A `GlyTie`.
   uint32_t tie;
-  // Where it is tied, 0 at the nape to 1 on the crown. Two braids start behind the ears and do not heed it.
+  // Where it is tied, 0 at the nape to 1 on the crown.
   float knot;
+  // How many tails, buns or braids, 1 to 12, spread from behind one ear to behind the other.
+  uint32_t tails;
+  // How far round to a side they sit: -1 at one ear, 0 behind, 1 at the other.
+  float aside;
   // 1 if only the upper half is tied, and the rest hangs loose to the same length. Else 0.
   uint32_t half;
+  // How long the sides and the back are, of `length`, 0 to 1. What is shorter than the rest is not tied, and 0 is
+  // shaved.
+  float sides;
+  float back;
+  // How far from the middle the top goes and the sides begin, 0 to 1 at the ears: 0.6 for an undercut, 0.2 for a
+  // crest.
+  float top;
+  // 0 lies along the head, 1 stands straight out of it and holds. Of loose hair.
+  float up;
+  // How far the hairline has gone back from the forehead: 0 not at all, 1 to the crown.
+  float hairline;
 } GlyCut;
+
+// Hair on a face, for a head of any size. Start from `gly_beard_default` or `gly_beard_named`.
+typedef struct GlyBeard {
+  // How long it is at the chin, in heights of the head, 0 to 20. It is shorter towards the ears.
+  float length;
+  // 1 if it grows on the chin, else 0.
+  uint32_t chin;
+  // How far it goes up the jaw: 0 not at all, 1 to the hair at the ears.
+  float cheeks;
+  // How long the moustache is to each side, in heights of the head, 0 to 20. 0 is none, and above 0.25 its ends hang.
+  float moustache;
+  // How far it stands off the face, 0 to 1.
+  float volume;
+  // 0 is combed, 1 goes every way.
+  float messy;
+  // 0 is straight, 0.3 wavy, 1 ringlets.
+  float curl;
+} GlyBeard;
 
 // How hair looks and hangs. Start from `gly_hair_style_default`.
 typedef struct GlyHairStyle {
@@ -1568,8 +1599,8 @@ struct GlyHair *gly_hair_new(const struct GlyRoot *roots,
 struct GlyCut gly_cut_default(void);
 
 // Writes the cut `name` to `out`: "short", "messy", "parted", "topknot", "samurai", "bun", "shaved", "long", "bob", "tied",
-// "low bun", "braid", "double braid", "half up", "updo", "straight", "wavy", "curly", "thick" or "slicked". False, and
-// nothing written, on any other name or bad input.
+// "low bun", "braid", "double braid", "half up", "updo", "straight", "wavy", "curly", "thick", "slicked", "undercut", "fade",
+// "mohawk", "spiky", "afro", "receding", "side tail", "pigtails", "space buns" or "box braids". False, and nothing written, on any other name or bad input.
 bool gly_cut_named(const char *name,
                    struct GlyCut *out);
 
@@ -1581,6 +1612,21 @@ struct GlyHair *gly_hair_cut(struct GlyVec3 radii,
                              struct GlyVec3 face,
                              const struct GlyCut *cut,
                              size_t locks);
+
+// A full beard of middling length.
+struct GlyBeard gly_beard_default(void);
+
+// Writes the beard `name` to `out`: "stubble", "moustache", "goatee", "sideburns", "full" or "long". False, and nothing
+// written, on any other name or bad input.
+bool gly_beard_named(const char *name,
+                     struct GlyBeard *out);
+
+// A beard for the same head as `gly_hair_cut`, in about `locks` locks, 1 to 2000: 60 will do. It is hair of its own beside
+// that on the head, so step and draw both. The caller's until `gly_hair_free`. NULL on bad input.
+struct GlyHair *gly_hair_beard(struct GlyVec3 radii,
+                               struct GlyVec3 face,
+                               const struct GlyBeard *beard,
+                               size_t locks);
 
 // Frees hair. NULL does nothing.
 void gly_hair_free(struct GlyHair *hair);

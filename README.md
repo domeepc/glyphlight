@@ -28,7 +28,7 @@ from C, C++ and any language that can call C.
 - **Skeletal animation** from Blender's `.glb` files or built in code: clips, crossfades, masks and IK.
 - **Reloading**: figures and other assets are read again when their files change, while the game runs.
 - **Plants** in one call that lean with the wind, let gusts run through them and part round whoever walks.
-- **Fur, scales and hair**: twenty haircuts that lie along the head and swing below it, loose, tied or braided; pelts
+- **Fur, scales and hair**: thirty haircuts and six beards that lie along the head and swing below it, loose, tied or braided; pelts
   combed zone by zone over an animal, and overlapping rows of scales.
 - **Maps of any height**: the game says where its lowest and highest points are, and light, depth and mist follow.
 - **Menus and widgets** drawn in characters: buttons, checkboxes, sliders, lists and text fields, worked by keys, mouse
@@ -48,6 +48,10 @@ from C, C++ and any language that can call C.
 |---|---|
 | ![Twenty heads, each with another haircut: short, parted, tied, braided, curly](docs/hair.png) | ![Six wolves, from sleek to shaggy, one with a mane](docs/wolves.png) |
 
+| More cuts, and beards |
+|---|
+| ![Ten more heads, with an undercut, a mohawk, an afro, pigtails and more, and six with beards](docs/beards.png) |
+
 | The camera editor | The profiler |
 |---|---|
 | ![A dotted path through the yard with four numbered keys, over a list of them and a timeline](docs/flight.png) | ![Tables of milliseconds for the main thread, the tracing and the graphics card](docs/profile.png) |
@@ -60,7 +64,7 @@ cargo run --example demo
 
 Walk with WASD or the arrows, drop a ball with Space. P shows the profiler, O measures what each effect
 costs, C opens the camera editor and V plays what you made. `--example fur` shows fur, scales and hair,
-`--example hair` every haircut, `--example wolves` one wolf in six coats,
+`--example hair` every haircut and beard, `--example wolves` one wolf in six coats,
 `--example menu` a pause menu and settings,
 `--example reload` a figure that is read again when its file changes,
 and `--example coop -- host` opens a yard that friends can join.

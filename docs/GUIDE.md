@@ -624,9 +624,20 @@ let braid = Cut { length: 1.4, fringe: 0.6, tie: Tie::Braid, knot: 0.1, ..Defaul
 hair.step(dt, head, turn, wind, &[(chest, 0.25)]);           // the shoulders alone
 ```
 
-`CUTS` names twenty, and `length`, `fringe`, `part`, `volume`, `messy`, `curl`, `tie`, `knot` and `half` vary them, all in
-shares of the head. It is drawn in three layers: a cap down to the hairline, a broad dark strand to each lock and thin
+`CUTS` names thirty, and the fields of `Cut` vary them, all in shares of the head. `sides`, `back` and `top` make an
+undercut or a crest, `up` lets hair stand, `tails` and `aside` say how many tails, buns or braids there are and to which
+side, and `hairline` thins the forehead. It is drawn in three layers: a cap down to the hairline, a broad dark strand to each lock and thin
 ones over it. `cargo run --example hair` shows them all.
+
+A beard is a second `Hair` on the same head, with a colour of its own. `BEARDS` names six, and it goes with any cut:
+
+```rust,ignore
+use glyphlight::hair::Beard;
+let goatee = Beard { cheeks: 0.0, length: 0.5, ..Default::default() }; // or Beard::named("goatee")
+let mut beard = Hair::beard(vec3(0.16, 0.16, 0.2), face, &goatee, 60);
+beard.step(dt, head, turn, wind, &[(chest, 0.25)]);
+beard.draw(&mut app.layers.actors, black, grey, Material::Cloth);
+```
 
 ## Pelts and zones
 

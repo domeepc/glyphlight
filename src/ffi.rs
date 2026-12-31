@@ -12,7 +12,7 @@ use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::film::Flight;
 use crate::gamepad::PadState;
-use crate::hair::{self, Coat, Cut, Fur, Hair, Kind, Tie, Zone};
+use crate::hair::{self, Beard, Coat, Cut, Fur, Hair, Kind, Tie, Zone};
 use crate::mesh::{Batch, FINE, Material, Vertex};
 use crate::net::{self, Inputs, Net, Track};
 use crate::particles::{self, Emitter, Meets};
@@ -518,8 +518,6 @@ pub enum GlyTie {
     Tail,
     Bun,
     Braid,
-    /// One behind each ear.
-    Braids,
 }
 
 /// A haircut, the same for a head of any size. Start from `gly_cut_default` or `gly_cut_named`.
@@ -542,10 +540,45 @@ pub struct GlyCut {
     pub curl: f32,
     /// A `GlyTie`.
     pub tie: u32,
-    /// Where it is tied, 0 at the nape to 1 on the crown. Two braids start behind the ears and do not heed it.
+    /// Where it is tied, 0 at the nape to 1 on the crown.
     pub knot: f32,
+    /// How many tails, buns or braids, 1 to 12, spread from behind one ear to behind the other.
+    pub tails: u32,
+    /// How far round to a side they sit: -1 at one ear, 0 behind, 1 at the other.
+    pub aside: f32,
     /// 1 if only the upper half is tied, and the rest hangs loose to the same length. Else 0.
     pub half: u32,
+    /// How long the sides and the back are, of `length`, 0 to 1. What is shorter than the rest is not tied, and 0 is
+    /// shaved.
+    pub sides: f32,
+    pub back: f32,
+    /// How far from the middle the top goes and the sides begin, 0 to 1 at the ears: 0.6 for an undercut, 0.2 for a
+    /// crest.
+    pub top: f32,
+    /// 0 lies along the head, 1 stands straight out of it and holds. Of loose hair.
+    pub up: f32,
+    /// How far the hairline has gone back from the forehead: 0 not at all, 1 to the crown.
+    pub hairline: f32,
+}
+
+/// Hair on a face, for a head of any size. Start from `gly_beard_default` or `gly_beard_named`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GlyBeard {
+    /// How long it is at the chin, in heights of the head, 0 to 20. It is shorter towards the ears.
+    pub length: f32,
+    /// 1 if it grows on the chin, else 0.
+    pub chin: u32,
+    /// How far it goes up the jaw: 0 not at all, 1 to the hair at the ears.
+    pub cheeks: f32,
+    /// How long the moustache is to each side, in heights of the head, 0 to 20. 0 is none, and above 0.25 its ends hang.
+    pub moustache: f32,
+    /// How far it stands off the face, 0 to 1.
+    pub volume: f32,
+    /// 0 is combed, 1 goes every way.
+    pub messy: f32,
+    /// 0 is straight, 0.3 wavy, 1 ringlets.
+    pub curl: f32,
 }
 
 /// Where on an animal the coat is of its own kind, as at the ruff, the belly or the tail.
@@ -2507,10 +2540,16 @@ fn cut_out(cut: &Cut) -> GlyCut {
             Tie::Tail => GlyTie::Tail,
             Tie::Bun => GlyTie::Bun,
             Tie::Braid => GlyTie::Braid,
-            Tie::Braids => GlyTie::Braids,
         } as u32,
         knot: cut.knot,
+        tails: cut.tails,
+        aside: cut.aside,
         half: cut.half as u32,
+        sides: cut.sides,
+        back: cut.back,
+        top: cut.top,
+        up: cut.up,
+        hairline: cut.hairline,
     }
 }
 
@@ -2521,8 +2560,8 @@ pub extern "C" fn gly_cut_default() -> GlyCut {
 }
 
 /// Writes the cut `name` to `out`: "short", "messy", "parted", "topknot", "samurai", "bun", "shaved", "long", "bob", "tied",
-/// "low bun", "braid", "double braid", "half up", "updo", "straight", "wavy", "curly", "thick" or "slicked". False, and
-/// nothing written, on any other name or bad input.
+/// "low bun", "braid", "double braid", "half up", "updo", "straight", "wavy", "curly", "thick", "slicked", "undercut", "fade",
+/// "mohawk", "spiky", "afro", "receding", "side tail", "pigtails", "space buns" or "box braids". False, and nothing written, on any other name or bad input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_cut_named(name: *const c_char, out: *mut GlyCut) -> bool {
     done("gly_cut_named", || {
@@ -2539,21 +2578,17 @@ pub unsafe extern "C" fn gly_cut_named(name: *const c_char, out: *mut GlyCut) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gly_hair_cut(radii: GlyVec3, face: GlyVec3, cut: *const GlyCut, locks: usize) -> *mut Hair {
     tried("gly_hair_cut", null_mut(), || {
-        let (radii, face, cut) = (three(radii)?, three(face)?, unsafe { get(cut) }?);
-        if radii.min_element() < 0.01 || radii.max_element() > 100.0 {
-            return Err("a head must be 0.01 to 100 a way");
-        }
-        if !(1..=2000).contains(&locks) {
-            return Err("cut hair has 1 to 2000 locks");
-        }
-        let share = |v| within(v, 0.0, 1.0, "fringe, volume, messy, curl and knot must be 0 to 1");
+        let (radii, face, cut) = (head_of(radii, locks)?, three(face)?, unsafe { get(cut) }?);
+        let share = |v| within(v, 0.0, 1.0, "a share of a cut must be 0 to 1");
         sane(&[cut.part])?;
+        if !(1..=12).contains(&cut.tails) {
+            return Err("a cut has 1 to 12 tails");
+        }
         let tie = match cut.tie {
             0 => Tie::Loose,
             1 => Tie::Tail,
             2 => Tie::Bun,
             3 => Tie::Braid,
-            4 => Tie::Braids,
             _ => return Err("no such GlyTie"),
         };
         let cut = Cut {
@@ -2565,10 +2600,84 @@ pub unsafe extern "C" fn gly_hair_cut(radii: GlyVec3, face: GlyVec3, cut: *const
             curl: share(cut.curl)?,
             tie,
             knot: share(cut.knot)?,
+            tails: cut.tails,
+            aside: within(cut.aside, -1.0, 1.0, "aside must be -1 to 1")?,
             half: cut.half != 0,
+            sides: share(cut.sides)?,
+            back: share(cut.back)?,
+            top: share(cut.top)?,
+            up: share(cut.up)?,
+            hairline: share(cut.hairline)?,
         };
         Ok(given(&HAIRS, Hair::cut(radii, face, &cut, locks)))
     })
+}
+
+fn beard_out(beard: &Beard) -> GlyBeard {
+    GlyBeard {
+        length: beard.length,
+        chin: beard.chin as u32,
+        cheeks: beard.cheeks,
+        moustache: beard.moustache,
+        volume: beard.volume,
+        messy: beard.messy,
+        curl: beard.curl,
+    }
+}
+
+/// A full beard of middling length.
+#[unsafe(no_mangle)]
+pub extern "C" fn gly_beard_default() -> GlyBeard {
+    beard_out(&Beard::default())
+}
+
+/// Writes the beard `name` to `out`: "stubble", "moustache", "goatee", "sideburns", "full" or "long". False, and nothing
+/// written, on any other name or bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_beard_named(name: *const c_char, out: *mut GlyBeard) -> bool {
+    done("gly_beard_named", || {
+        let (name, out) = (unsafe { words(name) }?, unsafe { get_mut(out) }?);
+        *out = beard_out(&Beard::named(&name).ok_or("no beard of that name")?);
+        Ok(())
+    })
+}
+
+/// A beard for the same head as `gly_hair_cut`, in about `locks` locks, 1 to 2000: 60 will do. It is hair of its own beside
+/// that on the head, so step and draw both. The caller's until `gly_hair_free`. NULL on bad input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gly_hair_beard(
+    radii: GlyVec3,
+    face: GlyVec3,
+    beard: *const GlyBeard,
+    locks: usize,
+) -> *mut Hair {
+    tried("gly_hair_beard", null_mut(), || {
+        let (radii, face, beard) = (head_of(radii, locks)?, three(face)?, unsafe { get(beard) }?);
+        let share = |v| within(v, 0.0, 1.0, "a share of a beard must be 0 to 1");
+        let long = |v| within(v, 0.0, 20.0, "a beard must be 0 to 20 heads long");
+        let beard = Beard {
+            length: long(beard.length)?,
+            chin: beard.chin != 0,
+            cheeks: share(beard.cheeks)?,
+            moustache: long(beard.moustache)?,
+            volume: share(beard.volume)?,
+            messy: share(beard.messy)?,
+            curl: share(beard.curl)?,
+        };
+        Ok(given(&HAIRS, Hair::beard(radii, face, &beard, locks)))
+    })
+}
+
+/// The size of a head that is to have `locks` locks.
+fn head_of(radii: GlyVec3, locks: usize) -> Checked<Vec3> {
+    let radii = three(radii)?;
+    if radii.min_element() < 0.01 || radii.max_element() > 100.0 {
+        return Err("a head must be 0.01 to 100 a way");
+    }
+    if !(1..=2000).contains(&locks) {
+        return Err("cut hair has 1 to 2000 locks");
+    }
+    Ok(radii)
 }
 
 /// Frees hair. NULL does nothing.
@@ -4492,7 +4601,12 @@ mod tests {
                 GlyCut { length: 21.0, ..good },
                 GlyCut { fringe: 1.5, ..good },
                 GlyCut { part: f32::NAN, ..good },
-                GlyCut { tie: 5, ..good },
+                GlyCut { tie: 4, ..good },
+                GlyCut { tails: 0, ..good },
+                GlyCut { tails: 13, ..good },
+                GlyCut { aside: -1.5, ..good },
+                GlyCut { sides: 2.0, ..good },
+                GlyCut { up: f32::NAN, ..good },
                 GlyCut { knot: f32::INFINITY, ..good },
             ] {
                 assert!(gly_hair_cut(head, UP, &bad, 90).is_null());
@@ -4503,11 +4617,32 @@ mod tests {
             assert!(!gly_cut_named(c"mullet".as_ptr(), &mut cut) && !gly_cut_named(null(), &mut cut));
             assert!(!gly_cut_named(c"bob".as_ptr(), null_mut()));
             let level = GlyQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
-            for name in [c"half up", c"double braid", c"bun", c"parted", c"curly"] {
+            for name in [c"half up", c"double braid", c"bun", c"parted", c"curly", c"mohawk", c"box braids"] {
                 assert!(gly_cut_named(name.as_ptr(), &mut cut));
                 // The least and the most locks, and a face that looks nowhere level.
                 for locks in [1, 2000] {
                     let hair = gly_hair_cut(head, UP, &cut, locks);
+                    let before = gly_batch_index_count(b);
+                    assert!(gly_hair_step(hair, 0.02, UP, level, ONE, null(), 0));
+                    assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) > before);
+                    gly_hair_free(hair);
+                }
+            }
+            let full = gly_beard_default();
+            for bad in [
+                GlyBeard { length: 21.0, ..full },
+                GlyBeard { cheeks: -0.1, ..full },
+                GlyBeard { moustache: f32::NAN, ..full },
+            ] {
+                assert!(gly_hair_beard(head, UP, &bad, 60).is_null());
+            }
+            assert!(gly_hair_beard(NONE, UP, &full, 60).is_null() && gly_hair_beard(head, UP, null(), 60).is_null());
+            let mut beard = full;
+            assert!(!gly_beard_named(c"bob".as_ptr(), &mut beard) && !gly_beard_named(c"full".as_ptr(), null_mut()));
+            for name in [c"stubble", c"long"] {
+                assert!(gly_beard_named(name.as_ptr(), &mut beard));
+                for locks in [1, 2000] {
+                    let hair = gly_hair_beard(head, UP, &beard, locks);
                     let before = gly_batch_index_count(b);
                     assert!(gly_hair_step(hair, 0.02, UP, level, ONE, null(), 0));
                     assert!(gly_hair_draw(hair, b, ONE, ONE, 4) && gly_batch_index_count(b) > before);

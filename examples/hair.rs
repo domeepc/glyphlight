@@ -1,20 +1,23 @@
-//! Every haircut of `hair::CUTS`, on heads that turn. Escape quits.
-//! `--example hair -- --shot <file.ppm> [<width>x<height>]` saves one frame and exits.
+//! Every haircut of `hair::CUTS` and every beard of `hair::BEARDS`, on heads that turn. Space turns the
+//! page, Escape quits.
+//! `--example hair -- [2] --shot <file.ppm> [<width>x<height>]` saves one frame and exits.
 use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
 use glyphlight::glam::{Quat, Vec3, vec3};
-use glyphlight::hair::{CUTS, Hair};
+use glyphlight::hair::{BEARDS, CUTS, Cut, Hair};
 use glyphlight::mesh::Material::{Cloth, Flesh};
 use glyphlight::miniquad::KeyCode;
 use glyphlight::renderer::Scene;
 
 /// Heads to a row.
 const ROW: usize = 5;
+/// Heads to a page.
+const PAGE: usize = 20;
 /// The frame that is saved, once the hair has come to rest.
 const SHOT_FRAME: u64 = 60;
 const HEAD: Vec3 = vec3(0.32, 0.32, 0.4);
 
-fn frame(app: &mut App, hairs: &mut [Hair], shot: Option<&str>) -> Scene {
+fn frame(app: &mut App, heads: &mut [Vec<Hair>], page: &mut usize, shot: Option<&str>) -> Scene {
     if app.frame == 0 {
         app.renderer.look.antialias = true;
     }
@@ -29,9 +32,13 @@ fn frame(app: &mut App, hairs: &mut [Hair], shot: Option<&str>) -> Scene {
     if app.key_pressed(KeyCode::Escape) {
         app.quit();
     }
-    let rows = hairs.len().div_ceil(ROW);
+    if app.key_pressed(KeyCode::Space) {
+        *page = (*page + 1) % heads.len().div_ceil(PAGE);
+    }
+    let heads = heads.chunks_mut(PAGE).nth(*page).unwrap();
+    let rows = heads.len().div_ceil(ROW);
     let middle = vec3(20.0, 20.0, 0.0);
-    for (i, hair) in hairs.iter_mut().enumerate() {
+    for (i, hairs) in heads.iter_mut().enumerate() {
         let (across, down) = ((i % ROW) as f32 - (ROW - 1) as f32 * 0.5, (i / ROW) as f32);
         let head = middle + RIGHT.extend(0.0) * across * 1.7 + Vec3::Z * (1.2 + (rows as f32 - 1.0 - down) * 2.0);
         // Three quarters on, and slowly round.
@@ -50,8 +57,12 @@ fn frame(app: &mut App, hairs: &mut [Hair], shot: Option<&str>) -> Scene {
             b.blob(head + side * s * 0.32 - Vec3::Z * 0.04, vec3(0.05, 0.05, 0.08), 0.0, skin, Flesh);
         }
         b.blob(head + face * 0.32 - Vec3::Z * 0.09, vec3(0.05, 0.05, 0.07), 0.0, skin, Flesh);
-        hair.step(dt, head, turn, Vec3::ZERO, &shoulders);
-        hair.draw(b, vec3(0.30, 0.13, 0.05), vec3(0.75, 0.38, 0.14), Cloth);
+        for (n, hair) in hairs.iter_mut().enumerate() {
+            hair.step(dt, head, turn, Vec3::ZERO, &shoulders);
+            // The beard darker, to tell it from the face.
+            let shade = if n == 0 { 1.0 } else { 0.25 };
+            hair.draw(b, vec3(0.30, 0.13, 0.05) * shade, vec3(0.75, 0.38, 0.14) * shade, Cloth);
+        }
     }
     let screen = app.screen;
     let zoom = (1.35 * (screen.x / screen.y / 1.2).min(1.0)).max(0.3);
@@ -71,8 +82,13 @@ fn frame(app: &mut App, hairs: &mut [Hair], shot: Option<&str>) -> Scene {
 }
 
 fn main() -> Result<(), &'static str> {
-    const USAGE: &str = "usage: hair [--shot <file.ppm> [<width>x<height>]]";
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    const USAGE: &str = "usage: hair [2] [--shot <file.ppm> [<width>x<height>]]";
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut page = 0;
+    if args.first().is_some_and(|a| a == "2") {
+        page = 1;
+        args.remove(0);
+    }
     let mut config = Config::default();
     let shot = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => None,
@@ -86,6 +102,9 @@ fn main() -> Result<(), &'static str> {
         }
         _ => return Err(USAGE),
     };
-    let mut hairs: Vec<Hair> = CUTS.iter().map(|(_, cut)| Hair::cut(HEAD, -AWAY.extend(0.0), cut, 90)).collect();
-    app::run(config, move |app| frame(app, &mut hairs, shot.as_deref()))
+    let face = -AWAY.extend(0.0);
+    let cut = |cut: &Cut| Hair::cut(HEAD, face, cut, 90);
+    let beards = BEARDS.iter().map(|(_, beard)| vec![cut(&CUTS[0].1), Hair::beard(HEAD, face, beard, 60)]);
+    let mut heads: Vec<Vec<Hair>> = CUTS.iter().map(|(_, c)| vec![cut(c)]).chain(beards).collect();
+    app::run(config, move |app| frame(app, &mut heads, &mut page, shot.as_deref()))
 }
