@@ -1,6 +1,6 @@
 [package]
 name = "glyphlight"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Draws an isometric world out of characters, lit by ray traced light"
 license = "MIT OR Apache-2.0"
