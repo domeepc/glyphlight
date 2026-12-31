@@ -503,6 +503,27 @@ typedef uint32_t GlyRoute;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+// How hair is gathered.
+enum GlyTie
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  GLY_TIE_LOOSE,
+  GLY_TIE_TAIL,
+  GLY_TIE_BUN,
+  GLY_TIE_BRAID,
+  // One behind each ear.
+  GLY_TIE_BRAIDS,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum GlyTie GlyTie;
+#else
+typedef uint32_t GlyTie;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
 // What the caller's function is given each frame.
 typedef struct GlyApp GlyApp;
 
@@ -789,11 +810,47 @@ typedef struct GlyCoat {
   uint32_t kind;
 } GlyCoat;
 
+// Where on an animal the coat is of its own kind, as at the ruff, the belly or the tail.
+typedef struct GlyZone {
+  // Its middle, on the shape at rest, and how far it reaches, 0.001 to 1000. It gives way to its neighbours little by
+  // little.
+  struct GlyVec3 centre;
+  float reach;
+  // The way it is combed there. No length stands on end, 1 leans over halfway, more lies flatter.
+  struct GlyVec3 lie;
+  // How long the hair is there, of the fur's length, 0 to 100.
+  float length;
+} GlyZone;
+
 // Where a lock of hair grows, from the middle of the head, and the way it grows there, of any length above zero.
 typedef struct GlyRoot {
   struct GlyVec3 position;
   struct GlyVec3 out;
 } GlyRoot;
+
+// A haircut, the same for a head of any size. Start from `gly_cut_default` or `gly_cut_named`.
+typedef struct GlyCut {
+  // How far it reaches from the crown, over the head and down, in heights of the head, 0 to 20. Of tied hair, how long
+  // the tail or braid is. 0 is shaved.
+  float length;
+  // How far it comes down the forehead: 0 is combed back, 1 to the eyes.
+  float fringe;
+  // Where it is parted: -1 at one ear, 0 in the middle, 1 at the other. Anything above 1 is no parting: it falls every
+  // way from the crown.
+  float part;
+  // How far it stands off the head, 0 to 1.
+  float volume;
+  // 0 is combed, 1 goes every way.
+  float messy;
+  // 0 is straight, 0.3 wavy, 1 ringlets.
+  float curl;
+  // A `GlyTie`.
+  uint32_t tie;
+  // Where it is tied, 0 at the nape to 1 on the crown. Two braids start behind the ears and do not heed it.
+  float knot;
+  // 1 if only the upper half is tied, and the rest hangs loose to the same length. Else 0.
+  uint32_t half;
+} GlyCut;
 
 // How hair looks and hangs. Start from `gly_hair_style_default`.
 typedef struct GlyHairStyle {
@@ -1458,6 +1515,20 @@ struct GlyCoatState *gly_coat_new(const struct GlyBatch *batch,
                                   size_t from,
                                   const struct GlyCoat *def);
 
+// `gly_coat_new`, but combed and as long as each of `n` `zones` says, at most 256, one flowing into the next, so that one
+// coat covers a whole animal. Scales take no zones.
+struct GlyCoatState *gly_coat_new_zoned(const struct GlyBatch *batch,
+                                        size_t from,
+                                        const struct GlyCoat *def,
+                                        const struct GlyZone *zones,
+                                        size_t n);
+
+// Writes the pelt `name` to `out`, for an animal `height` high at the back: "short", "medium", "long", "shaggy", "tufted",
+// "soft" or "coarse". False, and nothing written, on any other name or bad input.
+bool gly_coat_named(const char *name,
+                    float height,
+                    struct GlyCoat *out);
+
 // Frees a coat. NULL does nothing.
 void gly_coat_free(struct GlyCoatState *coat);
 
@@ -1492,6 +1563,24 @@ size_t gly_scalp(struct GlyVec3 radii,
 struct GlyHair *gly_hair_new(const struct GlyRoot *roots,
                              size_t n,
                              float length);
+
+// A plain cut of middling length with a fringe.
+struct GlyCut gly_cut_default(void);
+
+// Writes the cut `name` to `out`: "short", "messy", "parted", "topknot", "samurai", "bun", "shaved", "long", "bob", "tied",
+// "low bun", "braid", "double braid", "half up", "updo", "straight", "wavy", "curly", "thick" or "slicked". False, and
+// nothing written, on any other name or bad input.
+bool gly_cut_named(const char *name,
+                   struct GlyCut *out);
+
+// Hair cut and combed for a head shaped like an ellipsoid of `radii`, 0.01 to 100, whose face looks along `face`, in about
+// `locks` locks, 1 to 2000: 90 will do. It lies along the head, keeps out of it by itself, and only what hangs from it
+// swings. Its curl is the cut's, and `gly_hair_set_style` takes sizes, not shares of the head. The caller's until
+// `gly_hair_free`. NULL on bad input.
+struct GlyHair *gly_hair_cut(struct GlyVec3 radii,
+                             struct GlyVec3 face,
+                             const struct GlyCut *cut,
+                             size_t locks);
 
 // Frees hair. NULL does nothing.
 void gly_hair_free(struct GlyHair *hair);

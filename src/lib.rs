@@ -13,6 +13,7 @@ mod glb;
 mod glow;
 mod gpu;
 pub mod hair;
+mod hairdo;
 mod lamps;
 pub mod mesh;
 #[cfg(target_os = "macos")]

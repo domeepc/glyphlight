@@ -1,5 +1,7 @@
 //! Fur and scales, grown from solids a batch already holds, and long hair that swings. All are thin solids of their
 //! own, so they are lit and written in characters like everything else.
+pub use crate::hairdo::{CUTS, Cut, Tie};
+use crate::hairdo::{Laid, Skull, lay};
 use crate::mesh::{Batch, Material, Vertex};
 use crate::rand::{Rng, noise};
 use glam::{IVec3, Quat, Vec2, Vec3, ivec3, vec2, vec3};
@@ -327,6 +329,72 @@ pub(crate) fn exceeds(b: &Batch, from: usize, fur: &Fur, kind: Kind, most: f32) 
     long.sum::<f32>() / wide > most
 }
 
+/// Where on an animal the coat is of its own kind, as at the ruff, the belly or the tail: see `Coat::zoned`.
+#[derive(Clone, Copy, Debug)]
+pub struct Zone {
+    /// Its middle, on the shape at rest, and how far it reaches. It gives way to its neighbours little by little.
+    pub at: Vec3,
+    pub reach: f32,
+    /// The way it is combed there, as `Fur::lie`.
+    pub lie: Vec3,
+    /// How long the hair is, of `Fur::length`.
+    // shortcut: short hair sways as far as long, as one length a coat is all the graphics card is told; give a part its own
+    // coat when that shows.
+    pub length: f32,
+}
+
+/// The way the coat lies at `p`, and its length there: of `fur` where no zone reaches, and smoothly from each to the next.
+fn flow(fur: &Fur, zones: &[Zone], p: Vec3) -> (Vec3, f32) {
+    // The coat itself counts a little everywhere, and so is all there is far from every zone.
+    let (mut lie, mut long, mut all) = (fur.lie * 0.05, 0.05, 0.05);
+    for z in zones {
+        let w = (-2.0 * p.distance_squared(z.at) / (z.reach * z.reach).max(1e-9)).exp();
+        (lie, long, all) = (lie + z.lie * w, long + z.length * w, all + w);
+    }
+    (lie / all, long / all)
+}
+
+/// Coats to start from, by name, with how far their locks draw together: `Coat::clump`. For an animal about 1 high at
+/// the back; see `Fur::sized` for others. Soft fur is dense and blends, coarse fur stands in locks.
+pub const PELTS: [(&str, Fur, f32); 7] = {
+    const PLAIN: Fur = Fur {
+        length: 0.09,
+        thick: 0.025,
+        density: 1000.0,
+        lie: vec3(0.0, 0.0, -1.5),
+        unkempt: 0.15,
+        root: Vec3::splat(0.7),
+        tip: Vec3::splat(1.25),
+        wind: Vec3::ZERO,
+        time: 0.0,
+    };
+    [
+        ("short", Fur { length: 0.045, thick: 0.02, density: 1500.0, unkempt: 0.05, ..PLAIN }, 0.4),
+        ("medium", PLAIN, 0.8),
+        ("long", Fur { length: 0.17, density: 900.0, ..PLAIN }, 0.85),
+        ("shaggy", Fur { length: 0.2, thick: 0.03, density: 800.0, unkempt: 0.55, ..PLAIN }, 0.9),
+        ("tufted", Fur { length: 0.15, thick: 0.035, density: 700.0, unkempt: 0.1, ..PLAIN }, 1.0),
+        ("soft", Fur { length: 0.11, thick: 0.022, density: 1500.0, root: Vec3::splat(0.85), ..PLAIN }, 0.3),
+        (
+            "coarse",
+            Fur { length: 0.13, thick: 0.035, density: 700.0, unkempt: 0.35, root: Vec3::splat(0.5), ..PLAIN },
+            1.0,
+        ),
+    ]
+};
+
+impl Fur {
+    /// The same coat for an animal `scale` times as large.
+    pub fn sized(self, scale: f32) -> Self {
+        Self {
+            length: self.length * scale,
+            thick: self.thick * scale,
+            density: self.density / (scale * scale).max(1e-9),
+            ..self
+        }
+    }
+}
+
 /// Fur made of strands, or scales: planted once on a shape and kept, so that every strand stays where it grows however
 /// the shape is bent, and fur swings behind as it moves. One belongs to one body, or better one to each limb, each
 /// combed its own way. Unlike `Batch::fur`, `Fur::wind` and `Fur::time` are not used: `grow` is told both.
@@ -349,6 +417,12 @@ pub struct Coat {
 impl Coat {
     /// Plants a coat on every triangle from the index `from` on, the shape at rest: `fur.lie` is meant for it as it is now.
     pub fn new(b: &Batch, from: usize, fur: Fur, kind: Kind) -> Self {
+        Self::zoned(b, from, fur, kind, &[])
+    }
+
+    /// `new`, but combed and as long as each of `zones` says, one flowing into the next, so that one coat covers a whole
+    /// animal: back along the back, down at the chest and belly, long at the ruff. Scales take no zones.
+    pub fn zoned(b: &Batch, from: usize, fur: Fur, kind: Kind, zones: &[Zone]) -> Self {
         let skin = triangles(b, from);
         let mut coat = Self {
             fur,
@@ -363,13 +437,13 @@ impl Coat {
             kept: None,
         };
         match kind {
-            Kind::Hair => coat.sow(&skin),
+            Kind::Hair => coat.sow(&skin, zones),
             Kind::Scales => coat.tile(&skin),
         }
         coat
     }
 
-    fn sow(&mut self, skin: &[[Vertex; 3]]) {
+    fn sow(&mut self, skin: &[[Vertex; 3]], zones: &[Zone]) {
         let fur = self.fur;
         self.lock_size = (LOCK / fur.density.max(1.0)).sqrt();
         for (n, t) in skin.iter().enumerate().filter(|(_, t)| !bare(t)) {
@@ -384,7 +458,12 @@ impl Coat {
                 let guard = rng.unit() < 0.12;
                 let long = if guard { rng.range(1.2, 1.5) } else { rng.range(0.6, 1.05) };
                 let shade = rng.range(0.85, 1.1) * if guard { 1.25 } else { 1.0 };
-                let (at, comb) = (vec2(u, v), sides_of(fur.lie, t));
+                let (lie, part) = if zones.is_empty() {
+                    (fur.lie, 1.0)
+                } else {
+                    flow(&fur, zones, t[0].pos + (t[1].pos - t[0].pos) * u + (t[2].pos - t[0].pos) * v)
+                };
+                let (at, comb, long) = (vec2(u, v), sides_of(lie, t), long * part);
                 self.roots.push(Root { face: n as u32, at, comb, astray, long, shade, lock: 0, aside: Vec2::ZERO });
             }
         }
@@ -681,8 +760,10 @@ struct Lock {
     /// Where it grows from the head, and which way, as the head has them.
     root: Vec3,
     out: Vec3,
-    at: [Vec3; JOINTS],
-    speed: [Vec3; JOINTS],
+    at: Vec<Vec3>,
+    speed: Vec<Vec3>,
+    /// How it lies on a head it was cut for.
+    laid: Option<Laid>,
 }
 
 /// Hair, a mane or a tail: locks that hang, swing and blow about, each drawn as a few strands. One belongs to one head,
@@ -703,6 +784,9 @@ pub struct Hair {
     /// The head as of the last step, once there was one.
     head: Option<(Vec3, Quat)>,
     time: f32,
+    /// The head it was cut for, and the middles of its buns.
+    skull: Option<Skull>,
+    buns: Vec<(Vec3, f32)>,
 }
 
 impl Hair {
@@ -712,8 +796,9 @@ impl Hair {
         let lock = |&(root, out): &(Vec3, Vec3)| Lock {
             root,
             out: out.normalize_or(Vec3::Z),
-            at: [Vec3::ZERO; JOINTS],
-            speed: [Vec3::ZERO; JOINTS],
+            at: vec![Vec3::ZERO; JOINTS],
+            speed: vec![Vec3::ZERO; JOINTS],
+            laid: None,
         };
         Self {
             stiffness: 0.15,
@@ -725,11 +810,42 @@ impl Hair {
             locks: roots.iter().map(lock).collect(),
             head: None,
             time: 0.0,
+            skull: None,
+            buns: Vec::new(),
+        }
+    }
+
+    /// Hair cut and combed for a head shaped like an ellipsoid of `radii`, whose face looks along `face`, in about
+    /// `locks` locks: 90 will do. It lies along the head as real hair does, keeps out of it by itself, and only what
+    /// hangs from it swings.
+    pub fn cut(radii: Vec3, face: Vec3, cut: &Cut, locks: usize) -> Self {
+        let skull = Skull::new(radii, face);
+        let size = skull.size();
+        let (laid, buns) = lay(skull, cut, locks);
+        let lock = |laid: Laid| Lock {
+            root: laid.path[0],
+            out: skull.out(laid.path[0]),
+            at: vec![Vec3::ZERO; laid.path.len()],
+            speed: vec![Vec3::ZERO; laid.path.len()],
+            laid: Some(laid),
+        };
+        Self {
+            stiffness: 0.3,
+            curl: cut.curl,
+            thick: size * 0.2,
+            // As far as from one lock to the next, so that no skin shows between.
+            spread: size * (0.56 * 2.0 * TAU / locks.max(1) as f32).sqrt(),
+            strands: 5,
+            locks: laid.into_iter().map(lock).collect(),
+            skull: Some(skull),
+            buns,
+            ..Self::new(&[], cut.length * 2.0 * radii.z)
         }
     }
 
     /// Lets `dt` seconds pass, with the head now at `at` and turned by `turn`. The hair stays out of `balls`, each a middle
-    /// and a radius: give it the head itself and the shoulders. A jump farther than its own length, as in a cut to
+    /// and a radius: give it the shoulders, and the head itself unless
+    /// the hair was `cut` for it. A jump farther than its own length, as in a cut to
     /// another place, puts it down there at rest.
     pub fn step(&mut self, dt: f32, at: Vec3, turn: Quat, wind: Vec3, balls: &[(Vec3, f32)]) {
         let near = |h: &(Vec3, Quat)| h.0.distance(at) <= self.length.max(1.0);
@@ -751,7 +867,7 @@ impl Hair {
             for (i, lock) in self.locks.iter_mut().enumerate() {
                 // No two locks catch the same gust, or they would move as one sheet.
                 let gust = 0.3 + 1.4 * noise(vec2(self.time * 1.7 + i as f32 * 0.21, i as f32 * 0.37));
-                lock.swing(h, at, turn, self.length, self.stiffness, wind * gust, balls);
+                lock.swing(h, at, turn, self.length, self.stiffness, wind * gust, balls, self.skull);
             }
         }
     }
@@ -759,6 +875,9 @@ impl Hair {
     /// Models it as of the last `step`, in colours from `root` to `tip`.
     pub fn draw(&self, b: &mut Batch, root: Vec3, tip: Vec3, material: Material) {
         let Some((middle, turn)) = self.head else { return };
+        if let Some(skull) = self.skull {
+            return self.draw_cut(b, &skull, root, tip, material);
+        }
         let last = (JOINTS - 1) as f32;
         // A curl needs more points than the lock it winds about: some six to a turn.
         let rows = if self.curl > 0.0 { JOINTS.max((self.length * COILS) as usize).min(64) } else { JOINTS };
@@ -795,40 +914,157 @@ impl Hair {
             }
         }
     }
+
+    /// In three layers: a cap down to the hairline, a broad dark strand to each lock for its body, and thin ones on that.
+    fn draw_cut(&self, b: &mut Batch, skull: &Skull, root: Vec3, tip: Vec3, material: Material) {
+        let Some((middle, turn)) = self.head else { return };
+        const RINGS: usize = 6;
+        const AROUND: usize = 24;
+        let size = skull.size();
+        let base = b.vertices.len();
+        let shaded = if self.locks.is_empty() { root } else { root * 0.7 }.max(Vec3::splat(0.004));
+        b.vertices.extend(skull.cap(RINGS, AROUND, size * 0.05).into_iter().map(|p| Vertex {
+            pos: middle + turn * p,
+            normal: turn * (p / (skull.radii * skull.radii)).normalize_or(Vec3::Z),
+            color: shaded,
+            material: material as u8 as f32,
+        }));
+        b.stitch(base, RINGS + 1, AROUND + 1);
+        for &(at, radius) in &self.buns {
+            b.blob(middle + turn * at, Vec3::splat(radius), 0.0, shaded, material);
+        }
+        for (i, lock) in self.locks.iter().enumerate() {
+            let Some(laid) = &lock.laid else { continue };
+            let mut rng = seeded(i as u32 + 1);
+            let lock_shade = seeded(i as u32 * 7 + 3).range(0.8, 1.2);
+            let at: Vec<Vec3> = lock.at.iter().map(|p| turn.inverse() * (p - middle)).collect();
+            let last = (at.len() - 1) as f32;
+            let long = at.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>();
+            // Waves are some half a head long, ringlets a third of that.
+            let turns = long / (size * (1.6 - 1.0 * self.curl));
+            let rows = if laid.plait {
+                at.len().max((long / size * 8.0) as usize).min(64)
+            } else if self.curl > 0.0 {
+                at.len().max((turns * 7.0) as usize).min(64)
+            } else {
+                at.len()
+            };
+            let on_head = laid.middle == Vec3::ZERO;
+            // Where the lock is at `t` along it, out of the head there, and across it.
+            let frame = |t: f32| {
+                let (k, part) = ((t * last) as usize, (t * last).fract());
+                let next = (k + 1).min(at.len() - 1);
+                let p = at[k].lerp(at[next], part);
+                let out = if on_head { skull.out(p) } else { (p - laid.middle).normalize_or(Vec3::Z) };
+                let dir = (at[next] - at[next - 1]).normalize_or(Vec3::NEG_Z);
+                let side = dir.cross(out).try_normalize().unwrap_or_else(|| dir.any_orthonormal_vector());
+                (p, out, side)
+            };
+            let phase = rng.range(0.0, TAU);
+            let strands = if laid.plait { 3 } else { self.strands };
+            for n in 0..strands {
+                // The first strand is the body of the lock. A bun has its own.
+                let body = n == 0 && !laid.plait && on_head;
+                let aside = if body { Vec2::ZERO } else { rng.direction() * rng.range(0.3, 1.0) * self.spread };
+                let (shade, long) = (rng.range(0.8, 1.15), if body { 0.92 } else { rng.range(0.85, 1.0) });
+                let path: Vec<Joint> = (0..rows)
+                    .map(|row| {
+                        let t = row as f32 / (rows - 1) as f32;
+                        let (p, out, side) = frame(t * long);
+                        let (off, radius) = if laid.plait {
+                            let a = (t * rows as f32 / 8.0 + n as f32 / 3.0) * TAU;
+                            let slim = (1.0 - 0.6 * t.powi(4)) * size;
+                            (vec2(a.sin() * 0.13, (a * 2.0).sin() * 0.08) * slim, slim * 0.13)
+                        } else {
+                            let coil = Vec2::from_angle(phase + t * turns * TAU) * self.curl.sqrt() * size * 0.16;
+                            let wide = laid.wide.0 + (laid.wide.1 - laid.wide.0) * t;
+                            let fat = if body { 1.4 } else { 0.55 };
+                            // Blunt but for its last bit, or the ends would look moth-eaten.
+                            let thin = 1.0 - 0.7 * t.powi(4);
+                            (
+                                vec2(aside.x, aside.y.abs() * 0.35) * wide + coil * (t * 4.0).min(1.0),
+                                self.thick * fat * thin,
+                            )
+                        };
+                        let mut p = p + side * off.x + out * off.y;
+                        if on_head {
+                            p = skull.clear(p, size * 0.06);
+                        }
+                        let rounded = side * off.x / self.spread.max(1e-4) * 0.5;
+                        (middle + turn * p, radius, turn * (out + rounded).normalize_or(out))
+                    })
+                    .collect();
+                let shade = shade * lock_shade * if body { 0.65 } else { 1.0 };
+                b.strand(&path, root * shade, tip * shade * laid.end, material as u8 as f32);
+            }
+        }
+    }
 }
 
 impl Lock {
-    /// The way the piece that ends in joint `i` lies when the hair is as combed: out of the head, then down.
-    fn combed(&self, i: usize) -> Vec3 {
+    /// The way the piece that ends in joint `i` lies when the hair is as combed, and its length.
+    fn combed(&self, i: usize, length: f32) -> (Vec3, f32) {
+        if let Some(laid) = &self.laid {
+            let piece = laid.path[i] - laid.path[i - 1];
+            return (piece.normalize_or(Vec3::NEG_Z), piece.length());
+        }
+        // Out of the head, then down.
         let t = i as f32 / (JOINTS - 1) as f32;
-        (self.out * (1.0 - t).powi(3) + Vec3::NEG_Z * 1.4 * t).normalize_or(self.out)
+        let way = (self.out * (1.0 - t).powi(3) + Vec3::NEG_Z * 1.4 * t).normalize_or(self.out);
+        (way, length / (JOINTS - 1) as f32)
     }
 
     fn rest(&mut self, at: Vec3, turn: Quat, length: f32) {
         self.at[0] = at + turn * self.root;
-        for i in 1..JOINTS {
-            self.at[i] = self.at[i - 1] + turn * self.combed(i) * length / (JOINTS - 1) as f32;
+        for i in 1..self.at.len() {
+            let (way, seg) = self.combed(i, length);
+            // In this order, for in another it rounds otherwise, and hair would no longer fall just as it always has.
+            let piece = if self.laid.is_some() { turn * way * seg } else { turn * way * length / (JOINTS - 1) as f32 };
+            self.at[i] = self.at[i - 1] + piece;
         }
-        self.speed = [Vec3::ZERO; JOINTS];
+        self.speed.fill(Vec3::ZERO);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn swing(&mut self, h: f32, at: Vec3, turn: Quat, length: f32, stiffness: f32, wind: Vec3, balls: &[(Vec3, f32)]) {
-        let seg = length / (JOINTS - 1) as f32;
-        let was = self.at;
+    fn swing(
+        &mut self,
+        h: f32,
+        at: Vec3,
+        turn: Quat,
+        length: f32,
+        stiffness: f32,
+        wind: Vec3,
+        balls: &[(Vec3, f32)],
+        skull: Option<Skull>,
+    ) {
         self.at[0] = at + turn * self.root;
-        for i in 1..JOINTS {
-            let t = i as f32 / (JOINTS - 1) as f32;
+        let mut free = 0;
+        if let Some(laid) = &self.laid {
+            // What lies on the head goes where the head goes.
+            free = laid.free;
+            for i in 1..=free {
+                self.at[i] = at + turn * laid.path[i];
+            }
+        }
+        let last = (self.at.len() - 1 - free) as f32;
+        for i in free + 1..self.at.len() {
+            let was = self.at[i];
+            let (way, seg) = self.combed(i, length);
+            let t = (i - free) as f32 / last;
             // The air carries it along, the ends more than what is near the head.
             let drag = 1.0 - (-3.0 * h).exp();
-            self.speed[i] += (wind * (0.4 + t) - self.speed[i]) * drag + Vec3::NEG_Z * GRAVITY * h;
-            let mut p = self.at[i] + self.speed[i] * h;
+            let mut speed = self.speed[i];
+            speed += (wind * (0.4 + t) - speed) * drag + Vec3::NEG_Z * GRAVITY * h;
+            let mut p = was + speed * h;
             // It grows out of the head stiffly, and is freer towards its end.
             let hold = 40.0 * stiffness * (1.0 - 0.7 * t) + 90.0 * (1.0 - t).powi(6);
-            let combed = self.at[i - 1] + turn * self.combed(i) * seg;
+            let combed = self.at[i - 1] + turn * way * seg;
             p = p.lerp(combed, 1.0 - (-hold * h).exp());
             // Out of what is in the way, and back to its length, over and over, as each undoes a little of the other.
             for _ in 0..4 {
+                if let Some(skull) = skull {
+                    p = at + turn * skull.clear(turn.inverse() * (p - at), skull.size() * 0.08);
+                }
                 for &(c, r) in balls {
                     let off = p - c;
                     if off.length_squared() < r * r {
@@ -839,7 +1075,7 @@ impl Lock {
             }
             self.at[i] = p;
             // Capped, for a head may be flung about faster than any hair.
-            self.speed[i] = ((p - was[i]) / h).clamp_length_max(30.0);
+            self.speed[i] = ((p - was) / h).clamp_length_max(30.0);
         }
     }
 }
@@ -951,6 +1187,60 @@ mod tests {
             hair.locks[0].at[JOINTS - 1]
         };
         assert!(sway(30).distance(sway(120)) < 0.05, "{} {}", sway(30), sway(120));
+    }
+
+    #[test]
+    fn cut_hair_lies_still_on_the_head_and_swings_below_it() {
+        let radii = vec3(0.16, 0.16, 0.2);
+        let mut hair = Hair::cut(radii, Vec3::X, &Cut::named("long").unwrap(), 60);
+        let shoulders = [(vec3(0.0, 0.0, 1.55), 0.2)];
+        let mut b = Batch::default();
+        hair.draw(&mut b, Vec3::ONE, Vec3::ONE, Material::Cloth);
+        assert!(b.indices.is_empty(), "drawn before the first step");
+        for n in 0..240 {
+            let at = vec3((n as f32 * 0.1).sin() * 0.3, 0.0, 2.0);
+            let turn = Quat::from_rotation_z((n as f32 * 0.05).sin());
+            hair.step([1.0 / 60.0, 0.05, 0.0][n % 3], at, turn, Vec3::Y * 5.0, &shoulders);
+            let (at, turn) = hair.head.unwrap();
+            for lock in &hair.locks {
+                let laid = lock.laid.as_ref().unwrap();
+                for (i, p) in lock.at.iter().enumerate() {
+                    let local = turn.inverse() * (*p - at);
+                    assert!((local / radii).length() > 0.93, "{n} through the head at {local}");
+                    assert!(i > laid.free || local.distance(laid.path[i]) < 1e-3, "{n} slides on the head");
+                }
+            }
+        }
+        hair.draw(&mut b, Vec3::ONE, Vec3::ONE, Material::Cloth);
+        assert!(!b.indices.is_empty() && b.vertices.iter().all(|v| v.pos.is_finite() && v.normal.is_normalized()));
+        // The same every time, or it would flicker.
+        let mut again = Batch::default();
+        hair.draw(&mut again, Vec3::ONE, Vec3::ONE, Material::Cloth);
+        assert!(b.vertices.iter().zip(&again.vertices).all(|(a, b)| a.pos == b.pos));
+    }
+
+    #[test]
+    fn zones_comb_one_coat_many_ways() {
+        let fur = Fur { lie: Vec3::NEG_Z, ..PELTS[1].1 };
+        let zone = |x: f32, lie: Vec3, length: f32| Zone { at: Vec3::X * x, reach: 0.5, lie, length };
+        let (b, zones) = (ball(1.0), [zone(1.0, Vec3::Y * 2.0, 3.0), zone(-1.0, Vec3::NEG_Y * 2.0, 0.5)]);
+        let coat = Coat::zoned(&b, 0, fur, Kind::Hair, &zones);
+        let skin = triangles(&b, 0);
+        let mean = |x: f32| {
+            let near = coat.roots.iter().filter_map(|r| {
+                let s = r.seat(&skin[r.face as usize]);
+                (s.at.distance(Vec3::X * x) < 0.3).then_some((s.along, r.long))
+            });
+            let all: Vec<_> = near.collect();
+            let n = all.len() as f32;
+            (all.iter().map(|a| a.0).sum::<Vec3>() / n, all.iter().map(|a| a.1).sum::<f32>() / n)
+        };
+        let ((front, long), (back, short)) = (mean(1.0), mean(-1.0));
+        assert!(front.y > 0.8 && back.y < -0.8 && long > short * 3.0, "{front} {long} {back} {short}");
+        // With none it is the plain coat.
+        let same = |a: &Root, b: &Root| a.comb == b.comb && a.long == b.long && a.at == b.at;
+        let (plain, none) = (Coat::new(&b, 0, fur, Kind::Hair), Coat::zoned(&b, 0, fur, Kind::Hair, &[]));
+        assert!(plain.roots.iter().zip(&none.roots).all(|(a, b)| same(a, b)));
     }
 
     const COAT: Fur = Fur {

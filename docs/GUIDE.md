@@ -614,7 +614,41 @@ hair.draw(&mut app.layers.actors, dark_red, red, Material::Cloth);
 `Hair` hangs, swings as the head moves and blows in the wind. A mane is a row of roots, a tail a few at one place.
 `stiffness`, `curl`, `thick`, `spread` and `strands` are its fields. Over a coat, add the fur's length to the balls.
 
-All are thin solids: a tuft or strand of fur is 12 triangles, a scale 18, a strand of straight hair 42. Hair throws
+Such hair grows straight out of its roots, as a mane does, and then falls. For a person take a `Cut`: it lies along the
+head from the crown or the parting, hangs only from where the head is widest, and keeps out of the head by itself.
+
+```rust,ignore
+use glyphlight::hair::{Cut, Hair, Tie};
+let mut hair = Hair::cut(vec3(0.16, 0.16, 0.2), face, &Cut::named("bob").unwrap(), 90);
+let braid = Cut { length: 1.4, fringe: 0.6, tie: Tie::Braid, knot: 0.1, ..Default::default() }; // or your own
+hair.step(dt, head, turn, wind, &[(chest, 0.25)]);           // the shoulders alone
+```
+
+`CUTS` names twenty, and `length`, `fringe`, `part`, `volume`, `messy`, `curl`, `tie`, `knot` and `half` vary them, all in
+shares of the head. It is drawn in three layers: a cap down to the hairline, a broad dark strand to each lock and thin
+ones over it. `cargo run --example hair` shows them all.
+
+## Pelts and zones
+
+One `Coat` can cover a whole animal if it is told how the fur flows over it:
+
+```rust,ignore
+let (_, fur, clump) = PELTS[2]; // "long", for an animal about 1 high; fur.sized(2.0) for one twice as large
+let zones = [
+    Zone { at: neck, reach: 0.3, lie: back * 0.8, length: 2.0 },   // a ruff, long and standing off
+    Zone { at: spine, reach: 0.35, lie: back * 2.0, length: 1.0 }, // swept along the back
+    Zone { at: belly, reach: 0.3, lie: Vec3::NEG_Z, length: 0.8 }, // hanging
+];
+let mut coat = Coat::zoned(&batch, from, fur, Kind::Hair, &zones);
+coat.clump = clump;
+```
+
+Zones are places on the shape at rest and blend into one another. Comb it from the nose back to the tail and down the
+legs, short on muzzle and paws, long at ruff, chest and tail: that keeps the outline clear.
+`cargo run --example wolves` puts six coats on one wolf.
+
+All are thin solids: a tuft or strand of fur is 12 triangles, a scale 18, a strand of straight hair 42, a head of long `Cut` hair
+about 35000. Hair throws
 shadows, fur and scales leave that to what they grow on. `cargo run --example fur` shows them.
 
 ## Particles

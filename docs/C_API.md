@@ -212,11 +212,16 @@ ids are 64 bits wide.
 | | `gly_batch_fur` | Grows fur on what was added since |
 | | `gly_coat_default` | A coat of hair to start from (`GlyCoat`; `kind` 1 is scales) |
 | | `gly_coat_new` | Plants strands or scales on a shape at rest, to keep |
+| | `gly_coat_named` | A pelt by name, for an animal of any height |
+| | `gly_coat_new_zoned` | The same as `gly_coat_new`, combed and as long as each `GlyZone` of an animal says |
 | | `gly_coat_grow` | Grows them on the shape as it now is, each frame |
 | | `gly_coat_grow_instanced` | The same, built on the graphics card: for crowds and thick coats |
 | | `gly_coat_free` | Frees it |
 | | `gly_scalp` | Roots for a plain head |
 | | `gly_hair_new` | Hair, a mane or a tail |
+| | `gly_cut_default` | A haircut to start from (`GlyCut`) |
+| | `gly_cut_named` | One by name: "bob", "braid", "topknot" |
+| | `gly_hair_cut` | Hair cut and tied for a head, which lies along it |
 | | `gly_hair_free` | Frees it |
 | | `gly_hair_style_default` | A style to start from |
 | | `gly_hair_set_style` | Sets how it looks and hangs |
@@ -412,6 +417,8 @@ Refused input includes:
 - a plant's size outside 0.1 to 32, a step's strength outside 0 to 1
 - an emitter's `most` outside 1 to 5000, a life outside 0.01 to 600 seconds, or no characters
 - more than 200000 tufts of fur in a call, hair of no locks or more than 4096
+- a haircut with a share outside 0 to 1, over 20 heads long or in more than 2000 locks, a head outside 0.01 to 100 a way,
+  a cut or pelt of no such name, more than 256 zones to a coat
 - a coat of more than 200000 strands, scales or rows of scales over its triangles, and `gly_coat_grow` or
   `gly_coat_grow_instanced` on fewer triangles than it was planted on
 - in the menus: a `place` outside 0 to 1, `columns` outside 1 to 200, `cells` outside 1 to 64, `rows` outside 1 to

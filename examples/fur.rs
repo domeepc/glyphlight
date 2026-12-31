@@ -4,7 +4,7 @@
 use glyphlight::app::{self, App, Config};
 use glyphlight::camera::{AWAY, Camera, RIGHT};
 use glyphlight::glam::{Quat, Vec3, vec3};
-use glyphlight::hair::{Coat, Fur, Hair, Kind, scalp};
+use glyphlight::hair::{Coat, Cut, Fur, Hair, Kind};
 use glyphlight::mesh::{Batch, Material::*, Vertex};
 use glyphlight::miniquad::KeyCode;
 use glyphlight::rand::noise;
@@ -21,7 +21,7 @@ fn at(right: f32, away: f32, up: f32) -> Vec3 {
     MIDDLE + (RIGHT * right + AWAY * away).extend(up)
 }
 
-/// Someone standing at `foot`, whose head is turned by `turn`: what their hair has to keep out of.
+/// Someone standing at `foot`, whose head is turned by `turn`: their head, and what their hair has to keep out of.
 fn person(b: &mut Batch, foot: Vec3, turn: Quat, coat: Vec3) -> [(Vec3, f32); 3] {
     let up = |z: f32| foot + Vec3::Z * z;
     b.tube(&[(up(0.05), 0.30), (up(0.8), 0.22), (up(1.2), 0.27), (up(1.42), 0.12)], coat, Cloth);
@@ -83,9 +83,7 @@ impl Show {
         ground.sheet(MIDDLE.truncate() - 12.0, 24.0, 24, Ground, |p| {
             (0.0, vec3(0.20, 0.19, 0.13) * (0.7 + 0.6 * noise(p)))
         });
-        let head = scalp(vec3(0.16, 0.16, 0.2), -AWAY.extend(0.0), 90);
-        let mut curls = Hair::new(&scalp(vec3(0.16, 0.16, 0.2), -AWAY.extend(0.0), 45), 0.4);
-        (curls.curl, curls.stiffness) = (1.0, 0.5);
+        let cut = |name: &str| Hair::cut(vec3(0.16, 0.16, 0.2), -AWAY.extend(0.0), &Cut::named(name).unwrap(), 90);
         // A mane stands in rows along the neck, a tail grows from one place.
         let nape = |i: usize| {
             (
@@ -97,7 +95,7 @@ impl Show {
         mane.stiffness = 0.4;
         let mut tail = Hair::new(&[(Vec3::ZERO, RIGHT.extend(0.3)); 6], 0.8);
         (tail.spread, tail.strands, tail.thick) = (0.08, 9, 0.06);
-        Self { ground, long: Hair::new(&head, 0.85), curls, mane, tail, coats: Vec::new() }
+        Self { ground, long: cut("long"), curls: cut("curly"), mane, tail, coats: Vec::new() }
     }
 
     fn beast(&mut self, b: &mut Batch, next: &mut usize, dt: f32, time: f32, wind: Vec3) {
@@ -281,7 +279,7 @@ impl Show {
         ] {
             let turn = Quat::from_rotation_z((time * 1.3 + right).sin() * 0.7);
             let body = person(b, at(right, 0.0, 0.0), turn, coat);
-            hair.step(dt, body[0].0, turn, wind, &body);
+            hair.step(dt, body[0].0, turn, wind, &body[1..]);
             hair.draw(b, root, tip, Cloth);
         }
         let mut next = 0;
